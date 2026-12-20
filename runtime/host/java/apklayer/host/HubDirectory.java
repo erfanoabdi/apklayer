@@ -202,7 +202,10 @@ final class HubDirectory extends Binder {
         }
         if (ending.isEmpty()) return;
         System.out.println("[apklayer-hub] " + key(window) + ": the window process replaces its headless host (" + ending.size() + ")");
-        Thread.ofPlatform().daemon().name("hub-replace-host").start(() -> end(ending, 4000));
+        Thread.ofPlatform().daemon().name("hub-replace-host").start(() -> {
+            try { autofill.awaitAuthentications(); } catch (InterruptedException stop) { /* end it now */ }  // the unlock activity of an autofill service reads the host's structure channel
+            end(ending, 4000);
+        });
     }
 
     /** The process that shows activities (not a headless component host) of this key: the package's own, or one of its android:process names. */

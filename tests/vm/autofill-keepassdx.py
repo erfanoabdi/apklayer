@@ -111,8 +111,9 @@ try:
     for attempt in range(6):
         time.sleep(2)
         ui('tap', KP, 'text=Hello form', check=False)
-        if wait_for(lambda: 'unlock gave a dataset' in hub(), 8, 'tapped entry'): break
-    results['locked: the person picks the entry in KeePassDX; its dataset comes back through the hub'] = wait_for(lambda: 'unlock gave a dataset' in hub(), 60, 'dataset')
+        if wait_for(lambda: 'unlock gave' in hub(), 8, 'tapped entry'): break
+    results['locked: the person picks the entry in KeePassDX; its dataset comes back through the hub'] = wait_for(lambda: 'unlock gave' in hub(), 60, 'dataset')
+    if 'unlock gave a dataset' not in hub(): click_dialog(1, None)  # KeePassDX 4.6: the unlock answers with a FillResponse of datasets: the hub's picker asks again
     print('HUB ' + ' | '.join(l[:160] for l in hub().split('\n') if 'autofill for' in l or 'PendingIntent' in l or 'finish from' in l or 'tap' in l.lower()), flush=True)
     kplog = (log / ('app-%s.log' % KP)).read_text(errors='replace').split('\n')
     print('KPLOG ' + ' | '.join(l[:180] for l in kplog if any(k in l for k in ('Autofill', 'autofill', 'Result', 'xception', 'Entry', 'Dataset')))[-2500:], flush=True)
