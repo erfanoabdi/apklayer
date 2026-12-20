@@ -65,7 +65,7 @@ final class HostUiTree {
         CharSequence cls = v.getAccessibilityClassName();
         n.className = cls != null ? cls.toString() : v.getClass().getName();
         n.pkg = v.getContext().getPackageName();
-        if (v.getId() != View.NO_ID) try { n.resourceId = v.getResources().getResourceName(v.getId()); } catch (RuntimeException noName) { }
+        if (v.getId() != View.NO_ID && (v.getId() >>> 24) != 0) try { /* a generated id has no resource name, and Resources logs the miss */ n.resourceId = v.getResources().getResourceName(v.getId()); } catch (RuntimeException noName) { }
         if (v.getContentDescription() != null) n.desc = v.getContentDescription().toString();
         if (v instanceof android.widget.TextView t) {
             int type = t.getInputType(), kind = type & android.text.InputType.TYPE_MASK_CLASS, variation = type & android.text.InputType.TYPE_MASK_VARIATION;
@@ -120,18 +120,17 @@ final class HostUiTree {
 
     /** The view node a point names: the deepest one whose center is the point (a tap's target), else the deepest that holds it; the frontmost window first. */
     static Node at(List<Node> roots, int x, int y) {
-        for (int w = roots.size() - 1; w >= 0; w--) {
-            Node hit = deepest(roots.get(w), x, y, true);
-            if (hit == null) hit = deepest(roots.get(w), x, y, false);
-            if (hit != null) return hit;
-        }
+        for (boolean centered : new boolean[] {true, false})
+            for (int w = roots.size() - 1; w >= 0; w--) {
+                Node hit = deepest(roots.get(w), x, y, centered);
+                if (hit != null) return hit;
+            }
         return null;
     }
 
     private static Node deepest(Node n, int x, int y, boolean centered) {
-        if (!n.bounds.contains(x, y)) return null;
-        for (Node c : n.children) { Node hit = deepest(c, x, y, centered); if (hit != null) return hit; }
-        return n.view != null && (!centered || n.centerX() == x && n.centerY() == y) ? n : null;
+        for (Node c : n.children) { Node hit = deepest(c, x, y, centered); if (hit != null) return hit; }  // a scrolled child lies outside its parent's bounds
+        return n.view != null && n.bounds.contains(x, y) && (!centered || n.centerX() == x && n.centerY() == y) ? n : null;
     }
 
     private static void add(Node parent, Node child) {

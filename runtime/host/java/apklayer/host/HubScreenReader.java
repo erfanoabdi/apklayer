@@ -51,7 +51,7 @@ final class HubScreenReader {
 
     private void start(String name) {
         try {
-            ProcessBuilder builder = new ProcessBuilder(HostLocation.helper("atspi.py", "--auto", name)).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD);
+            ProcessBuilder builder = new ProcessBuilder(HostLocation.helper("atspi.py", "--auto", name)).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.INHERIT);
             if (System.getenv("DBUS_SESSION_BUS_ADDRESS") == null && System.getenv("XDG_RUNTIME_DIR") != null)
                 builder.environment().put("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + System.getenv("XDG_RUNTIME_DIR") + "/bus");
             builder.environment().put("APKLAYER_CLI", System.getProperty("apklayer.cli", ""));

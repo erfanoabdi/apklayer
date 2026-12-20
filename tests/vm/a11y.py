@@ -4,6 +4,7 @@ accessibility bus, memory gsettings: the desktop session is not touched). hello.
 ScreenReaderEnabled on makes the hub start it (HubScreenReader), and off ends it. An AT-SPI client (libatspi through gi: what Orca uses) then reads the
 tree and uses every interface: roles, relations, Action, focus events and GrabFocus, Text (caret, selections, SetCaretOffset, granularity), EditableText,
 Value, Component.ScrollTo, extents in window and screen coordinates of a dialog window; the app sees AccessibilityManager enabled."""
+import faulthandler
 import os
 from pathlib import Path
 import signal
@@ -19,6 +20,7 @@ import gi  # noqa: E402
 gi.require_version('Atspi', '2.0')
 from gi.repository import Atspi, Gio, GLib  # noqa: E402
 
+faulthandler.enable()
 PKG = 'hello.a11y'
 ENV = dict(instance.ENV, APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600', APKLAYER_JOPTS='-Dhello.dialog=1 -Dapklayer.runms=240000')
 assert 'DBUS_SESSION_BUS_ADDRESS' in ENV and ENV['DBUS_SESSION_BUS_ADDRESS'] != 'unix:path=%s/bus' % instance.SESSION, 'run inside a private dbus-run-session'
@@ -114,7 +116,7 @@ def bounds_of(text):
 app = subprocess.Popen(['bin/apklayer', 'run', PKG], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 threading.Thread(target=read, args=(app.stdout,), daemon=True).start()
 try:
-    cli('ui', 'wait', PKG, 'timeout=60000', 'text=Dialog OK')
+    cli('ui', 'wait', PKG, 'timeout=60000', 'text=Press me')
     assert logged('manager enabled=false'), 'the app starts with accessibility off: %s' % seen[-5:]
     Atspi.init()
     assert application() is None, 'no helper may run before a screen reader is on'
@@ -128,9 +130,9 @@ try:
     line = next(l for l in seen if 'manager state change enabled=true' in l)
     print('PASS AccessibilityManager: ' + line.strip(), flush=True)
     root = application()
-    assert root.get_role() == Atspi.Role.APPLICATION and root.get_child_count() == 2, [walk(root)]
-    main, dialog = root.get_child_at_index(0), root.get_child_at_index(1)
-    assert fresh(dialog).get_state_set().contains(Atspi.StateType.ACTIVE) and not fresh(main).get_state_set().contains(Atspi.StateType.ACTIVE), 'the dialog is the active window'
+    assert root.get_role() == Atspi.Role.APPLICATION and root.get_child_count() == 1
+    main = root.get_child_at_index(0)
+    assert fresh(main).get_state_set().contains(Atspi.StateType.ACTIVE), 'the only window is the active one'
 
     # 2. roles and relations
     kinds = {a.get_role(): a for a, _ in walk(main)}
@@ -165,11 +167,14 @@ try:
     assert got and S.get_caret_offset(first) == 5, (got, S.get_caret_offset(first))
     assert S.get_n_selections(first) == 0
     assert S.set_selection(first, 0, 6, 11) is False  # no selection to replace yet
-    assert S.add_selection(first, 6, 11) and S.get_n_selections(first) == 1
+    assert S.add_selection(first, 6, 11)
+    settle(lambda: S.get_n_selections(first) == 1, 5, 'selection not seen')
     r = S.get_selection(first, 0)
     assert (r.start_offset, r.end_offset) == (6, 11) and S.get_text(first, r.start_offset, r.end_offset) == 'Smith', (r.start_offset, r.end_offset)
-    assert S.set_selection(first, 0, 0, 5) and (S.get_selection(first, 0).start_offset, S.get_selection(first, 0).end_offset) == (0, 5)
-    assert S.remove_selection(first, 0) and S.get_n_selections(first) == 0
+    assert S.set_selection(first, 0, 0, 5)
+    settle(lambda: (S.get_selection(first, 0).start_offset, S.get_selection(first, 0).end_offset) == (0, 5), 5, 'set selection')
+    assert S.remove_selection(first, 0)
+    settle(lambda: S.get_n_selections(first) == 0, 5, 'remove selection')
     print('PASS Text: caret 5 (text-caret-moved event), selection add (6,11) "Smith", set (0,5), remove, counts', flush=True)
 
     # 5. EditableText: insert, delete, set contents; the app's field changes
@@ -219,12 +224,19 @@ try:
     # 8. Action, push-based updates (lag), extents in window and screen coordinates
     mark = len(seen)
     button = find(main, name='Press me')
-    assert button.get_action_iface().do_action(0) and logged('click', 5, mark)
+    assert button.get_action_iface().do_action(0) and logged('[hello-a11y] click', 8, mark), ([l for l in seen[mark:] if 'hello' in l], button.get_component_iface().get_extents(Atspi.CoordType.SCREEN).y)
     t = time.monotonic()
     got = events_until(['object:text-changed:insert'], lambda: cli('ui', 'text', PKG, 'X') and False, want=lambda e: e.source.get_role() == Atspi.Role.ENTRY)
     lag = time.monotonic() - t
     assert got and lag < 3, (got, lag)
     print('PASS Action click ran the listener; a change in the app reached AT-SPI as text-changed in %.2f s (`ui watch`, no 1 s poll)' % lag, flush=True)
+    box = find(main, role=Atspi.Role.CHECK_BOX)
+    mark = len(seen)
+    assert box.get_action_iface().do_action(0) and logged('checked=true', 5, mark)  # the app opens a dialog window
+    settle(lambda: application().get_child_count() == 2, 10, 'the dialog window did not appear')
+    dialog = application().get_child_at_index(1)
+    settle(lambda: fresh(dialog).get_state_set().contains(Atspi.StateType.ACTIVE) and not fresh(main).get_state_set().contains(Atspi.StateType.ACTIVE), 10, 'active window')
+    print('PASS second window: checkbox DoAction opened the dialog, frame 2 is ACTIVE, frame 1 is not', flush=True)
     ok = find(dialog, name='Dialog OK')
     win, scr = ok.get_component_iface().get_extents(Atspi.CoordType.WINDOW), ok.get_component_iface().get_extents(Atspi.CoordType.SCREEN)
     dump = bounds_of('Dialog OK')

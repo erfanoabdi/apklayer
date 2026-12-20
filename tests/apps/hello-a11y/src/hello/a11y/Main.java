@@ -26,9 +26,23 @@ public class Main extends Activity {
         button.setText("Press me");
         button.setOnClickListener(v -> log("click"));
         box.addView(button, new LinearLayout.LayoutParams(-1, (int) (48 * dp)));
+        Button focusable = new Button(this);
+        focusable.setText("Focus me");
+        focusable.setFocusableInTouchMode(true);  // a screen reader can focus it (a tap on it only focuses)
+        box.addView(focusable, new LinearLayout.LayoutParams(-1, (int) (48 * dp)));
         CheckBox check = new CheckBox(this);
         check.setText("Accept");
-        check.setOnCheckedChangeListener((v, on) -> log("checked=" + on));
+        check.setOnCheckedChangeListener((v, on) -> {
+            log("checked=" + on);
+            if (on && System.getProperty("hello.dialog") != null) {  // a second window (it covers the first: taps reach it)
+                android.app.Dialog dialog = new android.app.Dialog(this);
+                Button ok = new Button(this);
+                ok.setText("Dialog OK");
+                ok.setOnClickListener(x -> log("dialog click"));
+                dialog.setContentView(ok);
+                dialog.show();
+            }
+        });
         box.addView(check);
         SeekBar seek = new SeekBar(this);
         seek.setMax(100);
@@ -63,14 +77,6 @@ public class Main extends Activity {
             log("manager enabled=" + am.isEnabled() + " touchExploration=" + am.isTouchExplorationEnabled()
                     + " services=" + am.getEnabledAccessibilityServiceList(android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK).size()
                     + " installed=" + am.getInstalledAccessibilityServiceList().size());
-            if (System.getProperty("hello.dialog") != null) {
-                android.app.Dialog dialog = new android.app.Dialog(this);
-                Button ok = new Button(this);
-                ok.setText("Dialog OK");
-                ok.setOnClickListener(v -> log("dialog click"));
-                dialog.setContentView(ok);
-                dialog.show();
-            }
         }, 500);
     }
 

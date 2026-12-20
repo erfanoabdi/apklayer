@@ -78,6 +78,9 @@ final class HostConfiguration {
         }
         android.animation.ValueAnimator.setDurationScale(settings.getFloat("animatorScale", 1f));  // WindowManagerGlobal sets it from the system's on a device
         locked(settings.getBoolean("locked"));
+        android.view.accessibility.AccessibilityManager a11y = RuntimeEnvironment.getApplication().getSystemService(android.view.accessibility.AccessibilityManager.class);
+        if (a11y != null && a11y.isEnabled() != settings.getBoolean("screenReader"))  // a desktop screen reader runs: isEnabled and the state listeners follow (docs/SCREEN-READER.md)
+            org.robolectric.Shadows.shadowOf(a11y).setEnabled(settings.getBoolean("screenReader"));
         HostAutofill.configure(settings.getString("autofillService"));
         Boolean night = night();
         android.app.UiModeManager modes = RuntimeEnvironment.getApplication().getSystemService(android.app.UiModeManager.class);

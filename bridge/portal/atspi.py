@@ -6,6 +6,7 @@ client read it. Changes between two dumps become events (focus, text, window and
 `apklayer ui tap` (a finger tap on the node's center: ACTION_CLICK / focus as the app's own input path). Prints `ready` once exported.
 `atspi.py [--auto] <package>`: --auto (the hub's HubScreenReader starts it) keeps running while the app has no window yet. Not covered: see docs/SCREEN-READER.md."""
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -149,16 +150,29 @@ def at(path):
     return STATE['nodes'].get(path)
 
 
-def tap(node):
-    x1, y1, x2, y2 = node.bounds
-    ok = subprocess.run([CLI, 'ui', 'tap', PACKAGE, str((x1 + x2) // 2), str((y1 + y2) // 2)], capture_output=True).returncode == 0
-    return ok
+ACTIONS = queue.Queue()
 
 
 def act(node, name, *args):
-    """An accessibility action on the node's view (`apklayer ui act`: select, insert, delete, settext, value, reveal, focus)."""
+    """An accessibility action on the node's view (`apklayer ui act`: select, insert, delete, settext, value, reveal, focus). Queued and run in order: the CLI
+    takes longer than libatspi waits for a reply (800 ms), so the call answers True at once and the change comes back as the next update."""
     x1, y1, x2, y2 = node.bounds
-    return subprocess.run([CLI, 'ui', 'act', PACKAGE, str((x1 + x2) // 2), str((y1 + y2) // 2), name, *map(str, args)], capture_output=True).returncode == 0
+    ACTIONS.put([CLI, 'ui', 'act', PACKAGE, str((x1 + x2) // 2), str((y1 + y2) // 2), name, *map(str, args)])
+    return True
+
+
+def tap(node):
+    """A finger tap on the node's center, queued like act (the app's own input path: ACTION_CLICK, focus)."""
+    x1, y1, x2, y2 = node.bounds
+    ACTIONS.put([CLI, 'ui', 'tap', PACKAGE, str((x1 + x2) // 2), str((y1 + y2) // 2)])
+    return True
+
+
+def run_actions():
+    while True:
+        command = ACTIONS.get()
+        r = subprocess.run(command, capture_output=True, text=True)
+        if r.returncode != 0: print('atspi: %s failed: %s' % (command[3:], r.stderr.strip().replace('\n', ' | ')[-600:] + r.stdout), file=sys.stderr, flush=True)
 
 
 def origin(node, coord):
@@ -401,5 +415,6 @@ embed = conn.call_sync('org.a11y.atspi.Registry', ROOT, 'org.a11y.atspi.Socket',
                        Gio.DBusCallFlags.NONE, 5000, None)
 STATE['parent'] = embed.unpack()[0]
 threading.Thread(target=worker, daemon=True).start()
+threading.Thread(target=run_actions, daemon=True).start()
 print('ready', flush=True)
 GLib.MainLoop().run()

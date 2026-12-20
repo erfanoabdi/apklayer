@@ -101,11 +101,11 @@ final class HostUiAutomation {
                 case "select" -> { String[] se = arg.split(" "); b.putInt(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, Integer.parseInt(se[0]));
                     b.putInt(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, Integer.parseInt(se[1])); action = android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_SELECTION; }
                 case "settext" -> { b.putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, arg); action = android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT; }
-                case "value" -> { b.putFloat(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, Float.parseFloat(arg)); action = android.R.id.accessibilityActionSetProgress; }
+                case "value" -> { if (!(v instanceof android.widget.ProgressBar bar)) return "ERROR: not a range\n"; bar.setProgress(Integer.parseInt(arg)); return "act value ok\n"; }
                 case "scrollf" -> action = android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
                 case "scrollb" -> action = android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
                 case "focus" -> { return v.requestFocus() ? "act focus ok\n" : "ERROR: focus refused\n"; }
-                case "reveal" -> { return v.requestRectangleOnScreen(new android.graphics.Rect(0, 0, v.getWidth(), v.getHeight()), true) ? "act reveal ok\n" : "ERROR: nothing scrolled\n"; }
+                case "reveal" -> { return v.requestRectangleOnScreen(new android.graphics.Rect(0, 0, v.getWidth(), v.getHeight()), true) ? "act reveal ok\n" : "ERROR: nothing scrolled for " + v.getClass().getSimpleName() + " in " + v.getParent() + " at " + n.bounds + " size " + v.getWidth() + "x" + v.getHeight() + "\n"; }
                 case "insert", "delete" -> {
                     if (!(v instanceof android.widget.EditText e)) return "ERROR: not an editable text\n";
                     String[] a = arg.split(" ", 2);
