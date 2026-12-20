@@ -43,7 +43,9 @@ try:
     app.expect('ready'); app.expect('size')
     instance.inject(PKG, 'focus')
     # the compositor resizes the new window once more (480x600 -> the work area's fit) at a time of its own: fix the size here, smaller than any fit, and wait for it
-    app.step('resize:400,500', wait='size 400x500')
+    # (the app's size is in its pixels: the logical size times the window's scale, 150% on a HiDPI desktop)
+    scale = int(re.findall(r'configure content \d+x\d+ @(\d+)%', (Path(instance.LOGDIR) / 'shell.log').read_text())[-1])
+    app.step('resize:400,500', wait='size %dx%d' % (400 * scale // 100, 500 * scale // 100))
     # the window's size is the compositor's, and it may change after the app started (the first configure is 480x600, a later one fits the work area):
     # every position is taken from the latest configure at the moment it is used, every overlay is probed by its own size
     def size():

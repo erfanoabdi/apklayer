@@ -84,7 +84,8 @@ rich_seen = [0]
 def press_until(text):
     """A real key until the app logs `text`: the desktop is shared and its keyboard focus may sit in another window for a moment (the key press is lost then)."""
     for _ in range(8):
-        instance.keys('key:30', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        if os.environ.get('APKLY_NESTED_KEYS'): instance.inject('hello.clip', 'focus', 'key:30')  # a private compositor (no libinput): the shell's own key path
+        else: instance.keys('key:30', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         try: return wait('app', text, 4)
         except AssertionError: pass
     return wait('app', text, 4)

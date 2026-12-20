@@ -109,7 +109,9 @@ try:
     print('PASS the mapping stays on for its window across a focus change; fingers lift at the loss', flush=True)
 
     # resize: the same shares
-    n, _ = app.step('resize:360,500', wait='size 360')
+    # the app's size is in its pixels: the logical 360 times the window's scale (150% on a HiDPI desktop)
+    scale = int(re.findall(r'configure content \d+x\d+ @(\d+)%', (Path(instance.LOGDIR) / 'shell.log').read_text())[-1])
+    n, _ = app.step('resize:360,500', wait='size %d' % (360 * scale // 100))
     for attempt in range(8):  # the app's view settles to the new size a moment after its size line: the share is 0.25, 0.5 once it has
         n, _ = app.step('key:%d' % Q, wait='ACTION_UP')
         got = pointers(next(l for l in app.seen[n:] if 'ACTION_DOWN' in l))[0]

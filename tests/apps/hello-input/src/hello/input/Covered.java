@@ -60,12 +60,13 @@ public class Covered extends Activity {
             } catch (android.content.ActivityNotFoundException e) {
                 System.out.println("[hello-input] unhandled start threw");
             }
+            if (getIntent().getBooleanExtra("finish", false)) finish();  // Sheet's stage 5: the tap is what the test waits for, however long its screen capture took
         });
         setContentView(button);
         if (getIntent().getBooleanExtra("finish", false)) { // Sheet's stage 5: a round trip; red, and above the sheet of the activity below
             button.setBackgroundColor(android.graphics.Color.RED);
             button.postDelayed(() -> System.out.println("[hello-input] covering activity shown"), 500);
-            button.postDelayed(this::finish, 1800);
+            button.postDelayed(this::finish, 6000);  // the test captures the screen first (a slow capture, 1.5 s or more on a HiDPI desktop, must not outlast it), then taps
         }
     }
 

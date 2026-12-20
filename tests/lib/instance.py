@@ -19,6 +19,7 @@ SESSION = '/run/user/%d' % os.getuid()  # the desktop session: Wayland, D-Bus, a
 ENV = dict(os.environ)
 ENV.setdefault('XDG_RUNTIME_DIR', SESSION)
 ENV.setdefault('WAYLAND_DISPLAY', SESSION + '/wayland-0')
+ENV.setdefault('APKLAYER_NAVBAR', 'off')  # desktop windows get the navigation bar where the compositor draws the title bar (KDE): tests measure the whole window (kde-navbar.py drops this)
 ENV.setdefault('APKLAYER_TEST_INPUT', '1')  # the shell takes test input (inject) from this instance's tests
 # the native dir `meson install` made beside the tree (tests/run: <repo>/inst), as the CLI finds it (cli/layout.cpp)
 ENV.setdefault('APKLAYER_NATIVE', str(ROOT / 'inst/lib/apklayer/native') if (ROOT / 'inst/lib/apklayer/native').is_dir() else str(Path.home() / 'arm64-native'))
