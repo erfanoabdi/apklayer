@@ -60,7 +60,9 @@ void km_finger(struct kmw *k, int action, int slot, double nx, double ny)
     window_app_size(w, &aw, &ah);
     k->fdown[slot] = action != 1;
     k->fx[slot] = nx; k->fy[slot] = ny;
-    int32_t v[5] = { W_ID(w), action, 1000 + slot, window_px(w, (int)(fmin(fmax(nx, 0), 1) * aw)), window_px(w, (int)(fmin(fmax(ny, 0), 1) * ah)) };
+    int pw, ph;  /* the size the app was told, in its pixels: not window_px (the buffer's width, stale until the app draws again after a resize) */
+    window_output_px(w, aw, ah, &pw, &ph);
+    int32_t v[5] = { W_ID(w), action, 1000 + slot, (int)(fmin(fmax(nx, 0), 1) * pw), (int)(fmin(fmax(ny, 0), 1) * ph) };
     send_msg(W_TARGET(w), MSG_TOUCH, v, 5);
 }
 
