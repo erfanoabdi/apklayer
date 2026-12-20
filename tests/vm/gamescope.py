@@ -4,7 +4,8 @@ doesn't support VK_EXT_physical_device_drm", llvmpipe), so a nested Weston (dock
 gm-gamescope: --net=host and the session's /run/user/<uid>) stands in for it: its socket is named gamescope-0, its output is fixed at 1280x800, and the
 app is started as gamescope starts its child: WAYLAND_DISPLAY and GAMESCOPE_WAYLAND_DISPLAY set to that socket, plain `apklayer run` (no `gamemode`, no
 APKLAYER_GAMEMODE). The window must fill the whole output (fullscreen, no title bar) and draw (frames, screenshot). The same script is run with the real
-gamescope on a GPU: GAMESCOPE=1 starts `gamescope -W 1280 -H 800 -- sleep` on the host instead."""
+gamescope on a GPU: where `gamescope` is on PATH it is started instead (`gamescope -W 1280 -H 800 -- sleep`), in the instance's private runtime dir; GAMESCOPE_ARGS adds
+options; GAMESCOPE_CHILD=run|gamemode makes `apklayer run|gamemode <pkg>` gamescope's own child (the environment is then gamescope's: nothing preset) (--backend headless: no compositor around it; --prefer-vk-device 8086:3e9b: the GPU it takes). Without GAMESCOPE_ARGS it is nested in the session's compositor."""
 import os
 from pathlib import Path
 import re
@@ -26,9 +27,15 @@ DOCKER = ['sudo', '-n', 'docker']
 RT = '/run/user/%d' % UID
 
 instance.stop()
+CHILD = None
 REAL = shutil.which('gamescope')  # the real one where installed (a GPU host); else the weston stand-in below
-if REAL:  # nested in the session's compositor; its socket (gamescope-0) and GAMESCOPE_WAYLAND_DISPLAY for children; `sleep` is the child that keeps it up
-    comp = subprocess.Popen([REAL, '-W', str(W), '-H', str(H), '--', 'sleep', '300'], env=dict(os.environ, XDG_RUNTIME_DIR=RT, WAYLAND_DISPLAY=os.environ.get('WAYLAND_DISPLAY', 'wayland-0')),
+if REAL:  # its socket (gamescope-0) and GAMESCOPE_WAYLAND_DISPLAY for children; `sleep` is the child that keeps it up
+    args = os.environ.get('GAMESCOPE_ARGS', '').split()
+    if args: RT = instance.ENV['XDG_RUNTIME_DIR']  # headless etc.: no session needed, the socket lives in the instance's private dir
+    CHILD = os.environ.get('GAMESCOPE_CHILD')
+    cenv = dict(instance.ENV, WAYLAND_DISPLAY=os.environ.get('WAYLAND_DISPLAY', 'wayland-0')) if CHILD else dict(os.environ, XDG_RUNTIME_DIR=RT, WAYLAND_DISPLAY=os.environ.get('WAYLAND_DISPLAY', 'wayland-0'))
+    if CHILD: cenv.update(XDG_RUNTIME_DIR=RT, APKLAYER_JOPTS='-Dapklayer.runms=25000')
+    comp = subprocess.Popen([REAL, *args, '-W', str(W), '-H', str(H), '--', *(['bin/apklayer', CHILD, PKG] if CHILD else ['sleep', '300'])], env=cenv,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 else:
   subprocess.run(DOCKER + ['exec', 'gm-gamescope', 'true'], check=True)  # the container with weston
@@ -44,7 +51,7 @@ try:
     end = time.monotonic() + 30
     while not Path(RT, SOCKET).exists() and time.monotonic() < end: time.sleep(0.5)
     assert Path(RT, SOCKET).exists(), 'the nested compositor made no %s: %s' % (SOCKET, comp.stdout.read1(2000) if comp.poll() is not None else '')
-    app = subprocess.Popen(['bin/apklayer', 'run', PKG], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    if not (REAL and CHILD): app = subprocess.Popen(['bin/apklayer', 'run', PKG], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     shot = instance.OUT / 'gamescope.png'
     end = time.monotonic() + 90
     sl = ''
@@ -66,8 +73,8 @@ try:
     # the compositor's own view: weston's output is filled by the window (screen-capture of the output through weston-screenshooter is not in kiosk mode),
     # so the frame count and the configure size are the proof here
     frames = len(re.findall(r'frame', sl))
-    print('PASS gamescope-path: plain `apklayer run` under GAMESCOPE_WAYLAND_DISPLAY=%s: fullscreen, no title bar, window %sx%s px = the %dx%d output, '
-          'app screenshot %dx%d with %d colours' % (SOCKET, c[-1][3], c[-1][4], W, H, im.width, im.height, colours), flush=True)
+    print('PASS gamescope-path: plain `apklayer %s` under GAMESCOPE_WAYLAND_DISPLAY=%s: fullscreen, no title bar, window %sx%s px = the %dx%d output, '
+          'app screenshot %dx%d with %d colours' % (CHILD or 'run', SOCKET, c[-1][3], c[-1][4], W, H, im.width, im.height, colours), flush=True)
 finally:
     instance.stop()
     for p in (app, comp):

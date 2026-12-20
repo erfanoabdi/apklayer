@@ -180,6 +180,12 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t cw, int32_t c
         case XDG_TOPLEVEL_STATE_SUSPENDED: suspended = 1; break;
 #endif
     }
+    /* gamescope (Game Mode) configures a client toplevel 0x0 with no fullscreen state (it scales the client's buffer to its output): the window is
+     * the output, fullscreen, no title bar, as asked in window_create */
+    if (gamemode_wanted() && !w->shell_surface && !fullscreen && (cw <= 0 || ch <= 0) && output_mode_w > 0) {
+        fullscreen = maximized = constrained = 1;
+        cw = output_mode_w; ch = output_mode_h;
+    }
     /* a test drives this window's focus: another window opening on the shared desktop (a parallel group) must not deactivate it, which ends
      * a long press as on Android (View.onWindowFocusChanged) */
     if (w->test_focus && !injecting) activated = w->activated;

@@ -140,7 +140,7 @@ static void window_opaque(struct wl_surface *s)
 /* SteamOS Game Mode: gamescope shows one fullscreen window. On from the environment (gamescope sets GAMESCOPE_WAYLAND_DISPLAY) or from `apklayer
  * gamemode` (MSG_GAMEMODE: also to a shell that started before it, the setting is not read once at the shell's start). */
 static int gamemode_flag = -1;
-static int gamemode_wanted(void)
+int gamemode_wanted(void)
 {
     if (getenv("GAMESCOPE_WAYLAND_DISPLAY")) return 1;
     if (gamemode_flag < 0) gamemode_flag = getenv("APKLAYER_GAMEMODE") != NULL;
