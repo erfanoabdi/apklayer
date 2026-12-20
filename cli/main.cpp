@@ -12,6 +12,7 @@
 #include "daemon.h"
 #include "desktop.h"
 #include "flatpak.h"
+#include "gamemode.h"
 #include "gpus.h"
 #include "halium.h"
 #include "setup.h"
@@ -50,7 +51,9 @@ int usage() {
           "  run <package|app.apk>  run an installed app (an .apk path is installed first)\n"
           "  open <package> [file]  run it with a host file as an ACTION_VIEW (a read-only content Uri, the file's type and name; a running app gets it\n"
           "                         in onNewIntent): what the desktop's \"Open with\" runs for the files an app's manifest declares (docs/FILE-ASSOCIATIONS.md)\n"
-          "  list [--tsv]           installed apps (--tsv: package, label, version, dir, uid, running in this instance, system app, in the app drawer, stale)\n"
+          "  gamemode [<package> | --steam-shortcut <package>]  SteamOS Game Mode: run fullscreen without a title bar (gamescope forces it anyway); no argument:\n"
+          "                         the manager; --steam-shortcut prints Steam's Target and Launch Options (docs/GAMEMODE.md)\n"
+          "  list [--tsv]         installed apps (--tsv: package, label, version, dir, uid, running in this instance, system app, in the app drawer, stale)\n"
           "  launcher show|hide <package>  the app's launcher in the desktop's app drawer (system apps are hidden by default)\n"
           "  info <package>         the app's description, sizes and directories (key<TAB>value)\n"
           "  clear-data <package>   remove the app's files in this instance\n"
@@ -126,6 +129,13 @@ int main(int argc, char** argv) {
     if (args[0] == "--version") {  // defaultInstance: the instance commands without --instance use (a Halium device's is "ut", cli/halium.cpp)
         printf("version\t%s\nconverterAbi\t%d\ndataFormat\t%d\ndefaultInstance\t%s\n", kVersion, kConverterAbi, kDataFormat, id.c_str());
         return 0;
+    }
+    if (args[0] == "gamemode") {  // SteamOS Game Mode (cli/gamemode.cpp): a fullscreen `run`; the forwarded request carries the variable to the daemon's child
+        if (args.size() == 3 && args[1] == "--steam-shortcut") return steamShortcut(args[2]);
+        if (args.size() == 1) return gamemodeManager();
+        if (args.size() != 2) return usage();
+        setenv("APKLAYER_GAMEMODE", "1", 1);
+        full[full.size() - args.size()] = args[0] = "run";
     }
     if (args[0] == "vulkan-probe") return vulkanProbe();  // internal: the host Vulkan level, no layout needed (cli/vkprobe.cpp)
     Layout layout = Layout::detect(args[0] != "setup" && args[0] != "config");  // setup sets the runtime up itself, after replacing a broken one; config needs none

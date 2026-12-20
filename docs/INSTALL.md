@@ -275,6 +275,21 @@ apklayer-manager or run `apklayer setup` (section "Installed package: first run"
 Fedora 43, 44, 45 (x86_64, aarch64): `sudo dnf install ./apklayer-X.Y.Z-1.fc<N>.<cpu>.rpm` from the release (it pulls `java-25-openjdk-devel` and
 the libraries), then open apklayer-manager or run `apklayer setup`. Built by `tools/release/fedora-rpm.sh` (docs/RELEASES.md "The Fedora RPMs").
 
+## SteamOS (Steam Deck)
+
+The root file system of SteamOS is read-only and replaced by updates: install into the home directory. Untested on a Deck (docs/GAMEMODE.md).
+Desktop Mode (Konsole), then either way:
+
+- **Flatpak** (the recommended path: Discover has Flatpak on SteamOS): `flatpak install --user apklayer-*-x86_64.flatpak`, then
+  `flatpak override --user --device=all io.github.erfanoabdi.Apklayer` (gamepads), and run `alias apklayer='flatpak run --command=apklayer io.github.erfanoabdi.Apklayer'`
+  (put it in `~/.bashrc`). Details: "Flatpak" below.
+- **Per-user prefix** (no root, nothing under `/usr`): build as in "Build and install" with `meson setup b --prefix ~/.local/apklayer ...`,
+  `meson install -C b`, and put `~/.local/apklayer/bin` on the PATH; the packages the build needs come from `distrobox`/`toolbox` (the Arch
+  container) because `pacman` on the host is reset by updates. The Arch package (`arch/`) is for the container, not the host.
+
+Then `apklayer setup`, `apklayer install <app.apk>`, and add the app to Steam: `apklayer gamemode --steam-shortcut <package>` prints the Target and
+Launch Options. Steam's Game Mode runs it under gamescope, fullscreen.
+
 ## Flatpak
 
 **New (2026-11-08): run end to end on aarch64 and x86_64; see docs/history/PLAN-2026-11-10.md "Flatpak".** The release's `apklayer-<version>-<cpu>.flatpak` (aarch64, x86_64; app id `io.github.erfanoabdi.Apklayer`, runtime `org.freedesktop.Platform` 26.08 from Flathub):

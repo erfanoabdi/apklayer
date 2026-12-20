@@ -214,6 +214,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
     if (!ensureStack(l, inst, early)) return 1;
     early = early && !stackReady(l, ne);
     trace(early ? "stack loaded" : "stack ready");
+    if (getenv("APKLAYER_GAMEMODE")) ne.env["APKLAYER_GAMEMODE"] = "1";  // read by the shell at its start (bridge/shell/window.c)
     if (!ensureShell(l, inst, ne)) return 1;
     // a process for another android:process is always a new one (the hub starts it only when that process is not running)
     std::string process = getenvOr("APKLAYER_PROCESS", "");

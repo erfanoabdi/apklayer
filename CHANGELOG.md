@@ -6,6 +6,9 @@
 ## 2026-12-20: screen reader support through AT-SPI (bridge/portal/atspi.py, docs/SCREEN-READER.md)
 - `atspi.py <package>`: the tree of `apklayer ui dump` exported as an AT-SPI application on the accessibility bus (Accessible, Component, Action, Text, Application, Cache; Socket.Embed into the registry), refreshed once a second, events for text changes, focus, checked, name and window changes; DoAction and GrabFocus tap the node's center through `apklayer ui tap`. `settings.py` reports org.a11y.Status ScreenReaderEnabled as `screen-reader`; the hub writes it to Settings.Secure accessibility_enabled.
 - Test group `a11y` (tests/vm/a11y.py, hello-input): libatspi client reads application, frame, labels, button (role, extents, DoAction runs the click listener), text field (state, GetText, text-changed event). Passes on UTM. Orca itself was not run (no speech check).
+## 2026-12-20: Steam Deck / SteamOS Game Mode (untested on hardware)
+- `apklayer gamemode <package>` (a fullscreen `run`: cli/gamemode.cpp, main.cpp; the shell asks for fullscreen at window creation when APKLAYER_GAMEMODE or GAMESCOPE_WAYLAND_DISPLAY is set, bridge/shell/window.c), `gamemode` alone (the manager), `gamemode --steam-shortcut <package>` (Steam's Target and Launch Options). docs/GAMEMODE.md, docs/INSTALL.md "SteamOS (Steam Deck)".
+- Test group `gamemode` (tests/vm/gamemode.py): shortcut output; fullscreen with no title bar from the first configure. gamescope (apt, installed and removed again) does not start on the UTM VM (vkCreateComputePipelines fails on llvmpipe), so the gamescope path and the Deck's controller are untested.
 
 ## 2026-12-20: PGR and Modern Combat 3 work (owner)
 - The owner reports both games work; the older entries (2026-11-17 ACE crash, 2026-12-16 Modern Combat 3 black window) are history. README no longer lists them as failing; docs/PGR-STATUS.md (the 2026-11-17 crash analysis) is removed.
