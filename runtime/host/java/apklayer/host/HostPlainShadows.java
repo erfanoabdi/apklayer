@@ -46,4 +46,6 @@ final class HostPlainShadows {
     @Implements(className = "android.hardware.usb.UsbDevice", callNativeMethodsByDefault = true, isInAndroidSdk = false) public static final class UsbDevice {}
     @Implements(className = "android.hardware.usb.UsbDeviceConnection", callNativeMethodsByDefault = true, isInAndroidSdk = false) public static final class UsbDeviceConnection {}
     @Implements(className = "android.hardware.usb.UsbRequest", callNativeMethodsByDefault = true, isInAndroidSdk = false) public static final class UsbRequest {}
+    /** libhwui's Skia PDF document (printing: PrintedPdfDocument, PdfDocument): nativeCreateDocument answered 0 ("document is closed!") through Robolectric's default. */
+    @Implements(className = "android.graphics.pdf.PdfDocument", callNativeMethodsByDefault = true, isInAndroidSdk = false) public static final class PdfDocument {}
 }

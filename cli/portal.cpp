@@ -58,7 +58,7 @@ int portalCommand(const Layout& l, const Instance& inst, const std::vector<std::
         return 2;
     }
     if (args.size() >= 2 && args[0] == "helper") {  // a D-Bus helper of bridge/portal, as the user: sandboxed processes reach no bus themselves
-        if (args[1] != "geoclue.py" && args[1] != "bluez.py" && args[1] != "settings.py" && args[1] != "atspi.py") { fprintf(stderr, "apklayer: no portal helper %s\n", args[1].c_str()); return 2; }
+        if (args[1] != "geoclue.py" && args[1] != "bluez.py" && args[1] != "settings.py" && args[1] != "atspi.py" && args[1] != "print.py") { fprintf(stderr, "apklayer: no portal helper %s\n", args[1].c_str()); return 2; }
         std::vector<std::string> argv = {"python3", join(l.root, "bridge/portal/" + args[1])};
         argv.insert(argv.end(), args.begin() + 2, args.end());
         std::vector<char*> pointers;

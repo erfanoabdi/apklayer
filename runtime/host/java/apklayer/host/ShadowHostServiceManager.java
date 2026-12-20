@@ -25,6 +25,7 @@ public class ShadowHostServiceManager extends ShadowServiceManager {
         // the tree's Settings: Utils.isBandwidthControlEnabled, LockPatternUtils.isSecure (no credential: CREDENTIAL_TYPE_NONE)
         addBinderService(binderServices, "network_management", android.os.INetworkManagementService.class);
         addBinderService(binderServices, "lock_settings", com.android.internal.widget.ILockSettings.class);
+        addBinderService(binderServices, "print", android.print.IPrintManager.class);  // PrintManager exists; its jobs are ShadowHostPrintManager's
         addBinderService(binderServices, "device_state", android.hardware.devicestate.IDeviceStateManager.class);  // the tree's SystemUI: DeviceStateManager
     }
 
