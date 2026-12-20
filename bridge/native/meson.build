@@ -28,7 +28,7 @@ executable('btload', ['bionic_tls.c', 'btload.c', 'android_platform.c', 'propert
   c_args: native_cargs, override_options: native_opts, install: true, install_dir: native_dir / 'bin')
 # the LD_PRELOAD library (first in symbol lookup for every library of the process, first static TLS module): the path layer and bionic's TLS slots
 # and the userspace binder's route (binder_route.c: bionic_translation's fd hooks find it here, one copy per process)
-apklayer_preload = shared_module('apklayer-preload', ['paths.c', 'paths_preload.c', 'proc_view.c', 'proc_task.c', 'raw_syscall.c', 'seq_read.c', 'exec_preload.c', 'guest_exec_environment.c', 'bionic_tls.c', 'binder_route.c', 'broker.c', '../binderd/wire.c'],
+apklayer_preload = shared_module('apklayer-preload', ['paths.c', 'paths_preload.c', 'peer_cred.c', 'proc_view.c', 'proc_task.c', 'raw_syscall.c', 'seq_read.c', 'exec_preload.c', 'guest_exec_environment.c', 'bionic_tls.c', 'binder_route.c', 'broker.c', '../binderd/wire.c'],
   link_args: ['-ldl', '-lpthread'], c_args: native_cargs, override_options: native_opts, install: true, install_dir: native_dir)
 executable('aprop', ['aprop.c', 'properties.c'], c_args: native_cargs, override_options: native_opts, install: true, install_dir: native_dir / 'bin')
 # the lock screen's password check: any PAM stack (HubDesktopPassword)

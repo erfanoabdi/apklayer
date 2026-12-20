@@ -59,8 +59,28 @@ public class ShadowHostWebViewFactory {
     @Implementation protected static android.webkit.WebViewFactoryProvider getProvider() throws ClassNotFoundException {
         String type = android.os.Build.TYPE;
         org.robolectric.util.ReflectionHelpers.setStaticField(android.os.Build.class, "TYPE", "userdebug");
-        try { return org.robolectric.shadow.api.Shadow.directlyOn(Class.forName("android.webkit.WebViewFactory"), "getProvider"); }
+        android.webkit.WebViewFactoryProvider provider;
+        try { provider = org.robolectric.shadow.api.Shadow.directlyOn(Class.forName("android.webkit.WebViewFactory"), "getProvider"); }
         finally { org.robolectric.util.ReflectionHelpers.setStaticField(android.os.Build.class, "TYPE", type); }
+        if (Boolean.getBoolean("apklayer.webview.debug")) debugging(provider);
+        return provider;
+    }
+
+    private static boolean debugging;
+
+    /**
+     * -Dapklayer.webview.debug=true (jvm-options, also per app): every WebView of the process can be inspected, as if the app called
+     * WebView.setWebContentsDebuggingEnabled(true) (Chromium's DevTools socket @webview_devtools_remote_&lt;pid&gt;; docs/WEBVIEW-DEBUG.md). For pages an app
+     * does not open for debugging itself (Play services' sign-in). Posted to the main thread: getStatics starts Chromium, which needs the UI thread,
+     * and getProvider also runs from other threads (CookieManager).
+     */
+    private static synchronized void debugging(android.webkit.WebViewFactoryProvider provider) {
+        if (debugging) return;
+        debugging = true;
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            provider.getStatics().setWebContentsDebuggingEnabled(true);
+            System.out.println("[apklayer] WebView debugging on: DevTools socket @webview_devtools_remote_" + android.os.Process.myPid());
+        });
     }
 
     @Implementation protected static synchronized Class<?> getProviderClass() {
