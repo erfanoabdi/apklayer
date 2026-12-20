@@ -760,6 +760,10 @@ run = ["python3 -u tests/vm/resize-frame.py"]
 apps = ["hello-input"]
 run = ["python3 -u tests/vm/input-wheel-pen.py"]
 
+[keymap]  # touch-only games on a keyboard: keys bound to taps, swipes, holds and a joystick finger, the toggle, the editor and `apklayer keymap` (docs/KEYMAP.md)
+apps = ["hello-keymap"]
+run = ["python3 -u tests/vm/keymap.py"]
+
 [open-files]
 # the files an app's manifest opens, from the desktop: .desktop MimeType= and mime package, `apklayer open` (a content Uri, onNewIntent), docs/FILE-ASSOCIATIONS.md
 apps = ["hello-openfile"]

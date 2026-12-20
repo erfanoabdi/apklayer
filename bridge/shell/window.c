@@ -244,6 +244,7 @@ void window_drop_proxy(struct client *c)
 void window_destroy(struct window *w)
 {
     pointer_forget_window(w);
+    keymap_window_gone(w);
     text_input_forget_window(w);
     if (keyboard_focus == w) keyboard_focus = NULL;
     for (int i = 0; i < NBUF; i++) if (w->buffers[i]) wl_buffer_destroy(w->buffers[i]);
