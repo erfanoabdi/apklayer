@@ -321,6 +321,9 @@ final class AppEnvironment {
 
     /** Every Android device has the package "android" (the framework); androidx.media and others look it up. */
     static void installSystemPackage(Application app) {
+        // ShadowSigningInfo parcels the signers its own way and sets SigningInfo.CREATOR to its reader only when it writes: a JVM that reads a SigningInfo before it
+        // ever wrote one (a credential provider's request, an activity's intent extras) read the real format and lost the signers and the rest of the parcel
+        org.robolectric.util.ReflectionHelpers.setStaticField(android.content.pm.SigningInfo.class, "CREATOR", org.robolectric.shadows.ShadowSigningInfo.CREATOR);
         android.content.pm.PackageInfo info = new android.content.pm.PackageInfo();
         info.packageName = "android";
         android.content.pm.Signature[] platformCert = HostCertificate.signatures();

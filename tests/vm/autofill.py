@@ -69,8 +69,8 @@ def run(wait_for, answers, seconds, extras=None):
 def service_log():
     """What the service's process printed (its log in the instance's state dir)."""
     out = ''
-    for f in Path(LOGDIR).glob('*'):
-        if f.is_file() and f.stat().st_size < 5_000_000: out += f.read_text(errors='replace')
+    for f in Path(LOGDIR).glob('*%s.log' % SERVICE):  # the service's component host and activity process of this run (not the rotated .log.1)
+        out += f.read_text(errors='replace')
     return out
 
 

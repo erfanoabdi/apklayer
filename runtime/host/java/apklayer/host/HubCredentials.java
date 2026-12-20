@@ -60,15 +60,33 @@ final class HubCredentials extends ICredentialManager.Stub {
     private ComponentName provider() { return autofill.resolve(HubHostSettings.setting("credential-provider"), ACTION, PERMISSION); }
 
     private CallingAppInfo info(HubDirectory.Peer caller, String origin) {
-        return new CallingAppInfo(caller.name(), new SigningInfo(new android.content.pm.SigningDetails(HostCertificate.of(caller.name()), 2, new android.util.ArraySet<>(), null)), origin);
+        android.content.pm.SigningDetails details = HostCertificate.details(caller.name());
+        SigningInfo signing = new SigningInfo();  // Robolectric's shadow of SigningInfo keeps the signers and parcels them itself (ShadowHostPackageManager)
+        org.robolectric.Shadows.shadowOf(signing).setSignatures(details.getSignatures());
+        org.robolectric.Shadows.shadowOf(signing).setPastSigningCertificates(details.getPastSigningCertificates());
+        return new CallingAppInfo(caller.name(), signing, origin);
+    }
+
+    /** A request as its own parcel gives it back: the Bundles in it stay lazy views of the transaction's parcel, which is gone once the call returns (the work runs in a thread of its own). */
+    private static <T extends android.os.Parcelable> T own(T request, android.os.Parcelable.Creator<T> creator) {
+        android.os.Parcel parcel = android.os.Parcel.obtain();
+        try {
+            request.writeToParcel(parcel, 0);
+            parcel.setDataPosition(0);
+            T copy = creator.createFromParcel(parcel);
+            if (copy instanceof GetCredentialRequest get) { get.getData().size(); for (android.credentials.CredentialOption o : get.getCredentialOptions()) { o.getCredentialRetrievalData().size(); o.getCandidateQueryData().size(); } }
+            if (copy instanceof CreateCredentialRequest create) { create.getCredentialData().size(); create.getCandidateQueryData().size(); }
+            return copy;
+        } finally { parcel.recycle(); }
     }
 
     private static void daemon(String name, Runnable work) { Thread t = new Thread(work, name); t.setDaemon(true); t.start(); }
 
     @Override public ICancellationSignal executeGetCredential(GetCredentialRequest request, IGetCredentialCallback callback, String callingPackage) {
         HubDirectory.Peer caller = directory.peerByPid(Binder.getCallingPid());
+        GetCredentialRequest mine = own(request, GetCredentialRequest.CREATOR);
         daemon("hub-credential-get", () -> {
-            try { get(caller, request, callback); }
+            try { get(caller, mine, callback); }
             catch (Exception failed) { System.out.println("[apklayer-hub] credential get: " + failed); fail(callback, GET_NONE, String.valueOf(failed)); }
         });
         return null;
@@ -76,8 +94,9 @@ final class HubCredentials extends ICredentialManager.Stub {
 
     @Override public ICancellationSignal executeCreateCredential(CreateCredentialRequest request, ICreateCredentialCallback callback, String callingPackage) {
         HubDirectory.Peer caller = directory.peerByPid(Binder.getCallingPid());
+        CreateCredentialRequest mine = own(request, CreateCredentialRequest.CREATOR);
         daemon("hub-credential-create", () -> {
-            try { create(caller, request, callback); }
+            try { create(caller, mine, callback); }
             catch (Exception failed) { System.out.println("[apklayer-hub] credential create: " + failed); fail(callback, CREATE_NONE, String.valueOf(failed)); }
         });
         return null;
@@ -92,10 +111,7 @@ final class HubCredentials extends ICredentialManager.Stub {
             options.add(new BeginGetCredentialOption(String.valueOf(options.size()), option.getType(), option.getCandidateQueryData()));
         BeginGetCredentialRequest begin = new BeginGetCredentialRequest.Builder().setCallingAppInfo(info).setBeginGetCredentialOptions(options).build();
         try (HubAutofill.Link link = autofill.new Link(provider, ACTION)) {
-            System.out.println("[apklayer-hub] credential: provider bound " + link.binder);
             CompletableFuture<BeginGetCredentialResponse> answer = new CompletableFuture<>();
-            try { android.os.Parcel p = android.os.Parcel.obtain(); begin.writeToParcel(p, 0); p.setDataPosition(0); BeginGetCredentialRequest.CREATOR.createFromParcel(p); p.recycle(); System.out.println("[apklayer-hub] credential: request round trip ok"); }
-            catch (Throwable bad) { System.out.println("[apklayer-hub] credential: request round trip " + bad); bad.printStackTrace(System.out); }
             ICredentialProviderService.Stub.asInterface(link.binder).onBeginGetCredential(begin, new IBeginGetCredentialCallback.Stub() {
                 @Override public void onSuccess(BeginGetCredentialResponse response) { answer.complete(response); }
                 @Override public void onFailure(String type, CharSequence message) { answer.complete(null); }
@@ -132,7 +148,6 @@ final class HubCredentials extends ICredentialManager.Stub {
         CallingAppInfo info = info(caller, request.getOrigin());
         BeginCreateCredentialRequest begin = new BeginCreateCredentialRequest(request.getType(), request.getCandidateQueryData(), info);
         try (HubAutofill.Link link = autofill.new Link(provider, ACTION)) {
-            System.out.println("[apklayer-hub] credential: provider bound " + link.binder);
             CompletableFuture<BeginCreateCredentialResponse> answer = new CompletableFuture<>();
             ICredentialProviderService.Stub.asInterface(link.binder).onBeginCreateCredential(begin, new IBeginCreateCredentialCallback.Stub() {
                 @Override public void onSuccess(BeginCreateCredentialResponse response) { answer.complete(response); }

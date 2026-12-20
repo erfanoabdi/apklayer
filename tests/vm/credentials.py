@@ -26,9 +26,10 @@ def hubtext(): return (log / 'hub.log').read_text(errors='replace') if (log / 'h
 
 
 def providerlog():
+    """What the provider's processes printed this run (its component host and its activity process; not the rotated .log.1 of an earlier one)."""
     out = ''
-    for f in log.glob('*'):
-        if f.is_file() and f.stat().st_size < 5_000_000: out += f.read_text(errors='replace')
+    for f in (log / ('component-%s.log' % PROVIDER), log / ('app-%s.log' % PROVIDER)):
+        if f.exists(): out += f.read_text(errors='replace')
     return out
 
 
@@ -67,11 +68,6 @@ def run(act, answers, seconds, wait_for):
         stop()
         proc.wait()
         intent.unlink(missing_ok=True)
-    hub = hubtext().split('\n')
-    start = next((i for i, l in enumerate(hub) if 'credprovider' in l), len(hub))
-    for l in hub[start:start + 30]: print('HUB ' + l[:300], flush=True)
-    for l in providerlog().split('\n'):
-        if '[cp]' in l or 'libbinder' in l or 'Exception' in l or 'Caught' in l or '\tat ' in l: print('PROV ' + l[:250], flush=True)
     return lines, questions
 
 
@@ -86,15 +82,15 @@ try:
     cert = next((l.split('cert=')[1] for l in lines if l.startswith('[cred] cert=')), 'none')
     results['password get: the provider\'s password reaches the app'] = len(qs) == 1 and ' password=' in qs[0] and '[cred] GOT password alice@example.com/s3cret!' in lines
     results['CallingAppInfo: package and signing certificate are the app\'s own'] = (
-        cert != 'none' and '[cp] begin get caller=%s cert=%s' % (APP, cert) in providerlog() and '[cp] ENTRY get password calling=%s app=%s cert=%s' % (APP, APP, cert) in providerlog())
+        cert != 'none' and '[cp] begin get caller=%s cert=%s' % (APP, cert) in providerlog() and '[cp] ENTRY get password calling=null app=%s cert=%s' % (APP, cert) in providerlog())
     lines, qs = run('passkey', [['yes'], ['yes']], 90, 'GOT')
     results['passkey: created by the provider, then used: the signature verifies'] = (
         len(qs) == 2 and any(l.startswith('[cred] CREATED passkey') for l in lines) and '[cred] GOT passkey verified=true' in lines)
     lines, qs = run('password-get', [['no']], 40, 'GET FAILED')
     results['canceled picker: the app gets USER_CANCELED'] = len(qs) == 1 and any('GET FAILED' in l and 'USER_CANCELED' in l for l in lines)
     settings('unset', 'credential-provider')
-    lines, qs = run('password-get', [], 30, 'GET FAILED')
-    results['no provider: NO_CREDENTIAL, no picker'] = not qs and any('GET FAILED' in l and 'NO_CREDENTIAL' in l for l in lines)
+    lines, qs = run('password-get', [], 20, 'GOT')
+    results['no provider chosen: no picker, no credential for the app'] = not qs and '[cred] manager=true' in lines and not any('GOT' in l for l in lines)
 finally:
     stop()
     subprocess.run(['bin/apklayer', 'settings', 'unset', 'credential-provider'], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

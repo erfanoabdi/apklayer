@@ -36,7 +36,7 @@ public class Entry extends Activity {
             StringBuilder hex = new StringBuilder();
             for (byte b : MessageDigest.getInstance("SHA-256").digest(der)) hex.append(String.format("%02x", b));
             return hex.toString();
-        } catch (Exception unreadable) { return "none"; }
+        } catch (Exception unreadable) { android.content.pm.SigningInfo si = info.getSigningInfo(); return "none " + unreadable + " scheme=" + (si == null ? "null" : si.getSchemeVersion() + " signers=" + java.util.Arrays.toString(si.getApkContentsSigners()) + " multi=" + si.hasMultipleSigners()); }
     }
 
     @Override protected void onCreate(Bundle state) {

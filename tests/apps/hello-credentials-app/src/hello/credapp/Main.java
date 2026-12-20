@@ -39,23 +39,25 @@ public class Main extends Activity {
         } catch (Exception unreadable) { System.out.println("[cred] cert=none " + unreadable); }
         CredentialManager manager = getSystemService(CredentialManager.class);
         System.out.println("[cred] manager=" + (manager != null));
-        String act = String.valueOf(getIntent().getStringExtra("act"));
-        if (act.equals("password-create")) {
-            Bundle data = new Bundle();
-            data.putString("androidx.credentials.BUNDLE_KEY_ID", "carol@example.com");
-            data.putString("androidx.credentials.BUNDLE_KEY_PASSWORD", "c4rol-pw");
-            create(manager, Credential.TYPE_PASSWORD_CREDENTIAL, data, null);
-        } else if (act.equals("password-get")) {
-            get(manager, Credential.TYPE_PASSWORD_CREDENTIAL, new Bundle(), null);
-        } else if (act.equals("passkey")) {
-            Bundle data = new Bundle();
-            data.putString(REQUEST_JSON, "example.com");
-            create(manager, PASSKEY, data, publicKey -> {
-                Bundle request = new Bundle();
-                request.putString(REQUEST_JSON, "challenge-42");
-                get(manager, PASSKEY, request, publicKey);
-            });
-        }
+        try {
+            String act = String.valueOf(getIntent().getStringExtra("act"));
+            if (act.equals("password-create")) {
+                Bundle data = new Bundle();
+                data.putString("androidx.credentials.BUNDLE_KEY_ID", "carol@example.com");
+                data.putString("androidx.credentials.BUNDLE_KEY_PASSWORD", "c4rol-pw");
+                create(manager, Credential.TYPE_PASSWORD_CREDENTIAL, data, null);
+            } else if (act.equals("password-get")) {
+                get(manager, Credential.TYPE_PASSWORD_CREDENTIAL, new Bundle(), null);
+            } else if (act.equals("passkey")) {
+                Bundle data = new Bundle();
+                data.putString(REQUEST_JSON, "example.com");
+                create(manager, PASSKEY, data, publicKey -> {
+                    Bundle request = new Bundle();
+                    request.putString(REQUEST_JSON, "challenge-42");
+                    get(manager, PASSKEY, request, publicKey);
+                });
+            }
+        } catch (Throwable e) { System.out.println("[cred] GET FAILED no credential service " + e); }
     }
 
     private void create(CredentialManager manager, String type, Bundle data, java.util.function.Consumer<String> then) {

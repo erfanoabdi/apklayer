@@ -28,10 +28,7 @@ import java.util.List;
 public class Provider extends CredentialProviderService {
     static final String PASSWORD = Credential.TYPE_PASSWORD_CREDENTIAL, PASSKEY = "androidx.credentials.TYPE_PUBLIC_KEY_CREDENTIAL";
 
-    @Override public void onCreate() { super.onCreate(); System.out.println("[cp] onCreate"); }
-
     @Override public void onBeginGetCredential(BeginGetCredentialRequest request, CancellationSignal signal, OutcomeReceiver<BeginGetCredentialResponse, GetCredentialException> receiver) {
-        System.out.println("[cp] begin get called");
         System.out.println("[cp] begin get caller=" + request.getCallingAppInfo().getPackageName() + " cert=" + Entry.cert(request.getCallingAppInfo()) + " options=" + request.getBeginGetCredentialOptions().size());
         BeginGetCredentialResponse.Builder out = new BeginGetCredentialResponse.Builder();
         for (BeginGetCredentialOption option : request.getBeginGetCredentialOptions()) {
