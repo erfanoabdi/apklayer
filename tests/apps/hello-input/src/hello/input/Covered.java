@@ -60,6 +60,7 @@ public class Covered extends Activity {
             } catch (android.content.ActivityNotFoundException e) {
                 System.out.println("[hello-input] unhandled start threw");
             }
+            if (getIntent().getBooleanExtra("finish", false)) finish();  // Sheet's stage 5: the tap is what the test waits for, however long its screen capture took
         });
         setContentView(button);
         if (getIntent().getBooleanExtra("finish", false)) { // Sheet's stage 5: a round trip; red, and above the sheet of the activity below
