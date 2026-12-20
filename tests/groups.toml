@@ -376,6 +376,13 @@ apps = ["hello-wvprobe"]
 needs = ["com.android.webview"]  # tools/host-setup/webview.sh <the provider APK>, in the data home the runner uses
 run = ["python3 -u tests/vm/hub.py webview probe"]
 
+[webgpu]
+# navigator.gpu and requestAdapter() in the Chromium WebView with --enable-unsafe-webgpu (WEBGPU_FLAGS overrides); needs a real Vulkan GPU, UTM has none
+apps = ["hello-wvprobe"]
+needs = ["com.android.webview"]
+optional = true
+run = ["python3 -u tests/vm/hub.py webgpu probe"]
+
 [webview-input]
 apps = ["hello-wvprobe"]
 needs = ["com.android.webview"]
