@@ -131,6 +131,7 @@ public final class HostShadowProvider implements ShadowProvider {
                 Map.entry("android.hardware.usb.UsbRequest", HostPlainShadows.UsbRequest.class.getName()),
                 Map.entry("android.graphics.pdf.PdfDocument", HostPlainShadows.PdfDocument.class.getName()),
                 Map.entry("android.print.PrintManager", ShadowHostPrintManager.class.getName()),  // printing without a spooler: the adapter's PDF to the desktop (HostPrint)
+                Map.entry("android.graphics.pdf.PdfProcessor", ShadowHostPdfProcessor.class.getName()),  // PdfRenderer on poppler: the framework's pdfclient library is not in the runtime
                 Map.entry("android.os.SystemProperties", ShadowHostSystemProperties.class.getName()),
                 Map.entry("android.os.HwBinder", HostPlainShadows.HwBinder.class.getName()),  // HIDL's Java side over the real HwBinder JNI (docs/HIDL.md)
                 Map.entry("android.os.HwRemoteBinder", HostPlainShadows.HwRemoteBinder.class.getName()),

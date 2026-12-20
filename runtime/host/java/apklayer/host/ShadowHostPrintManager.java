@@ -27,6 +27,11 @@ public class ShadowHostPrintManager {
 
     @Implementation protected void cancelPrintJob(PrintJobId id) { HostPrint.cancel(id); }
 
+    /** Hidden API: the framework's PrinterDiscoverySession over CupsPrintService's CUPS printers. */
+    @Implementation protected android.print.PrinterDiscoverySession createPrinterDiscoverySession() {
+        return HostCups.discoverySession(ReflectionHelpers.getField(real, "mContext"));
+    }
+
     @Implementation protected void restartPrintJob(PrintJobId id) {}
 
     @Implementation protected PrintJob getPrintJob(PrintJobId id) {

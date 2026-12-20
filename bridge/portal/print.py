@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A finished print job's PDF to the desktop (HostPrint). Usage: print.py FILE.pdf TITLE.
+"""A finished print job's PDF to the desktop (HostPrint). Usage: print.py FILE.pdf|- TITLE (- : the PDF on stdin).
 Order: the Print portal (PreparePrint: the desktop's print dialog, then Print with the PDF's fd), else `lp` (CUPS' default printer), else xdg-open of the PDF.
 Last line printed: `printed portal|lp|xdg-open`, `cancelled` (the person closed the dialog) or `unavailable <why>`."""
 import os
@@ -8,6 +8,14 @@ import subprocess
 import sys
 
 pdf, title = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else 'apklayer'
+if pdf == '-':  # a sandboxed app's path is not the user's: the PDF comes on stdin (apklayer portal helper passes it on)
+    import tempfile
+    keep = tempfile.NamedTemporaryFile(prefix='apklayer-print-', suffix='.pdf', delete=False)
+    keep.write(sys.stdin.buffer.read())
+    keep.close()
+    pdf = keep.name
+    import atexit
+    atexit.register(os.unlink, pdf)
 
 
 def portal():
@@ -26,7 +34,7 @@ def portal():
             answer['code'], answer['results'] = parameters.unpack()
             loop.quit()
         subscription = bus.signal_subscribe('org.freedesktop.portal.Desktop', 'org.freedesktop.portal.Request', 'Response', handle, None, Gio.DBusSignalFlags.NONE, on_response, None)
-        signature = '(ssa{sv}a{sv}a{sv})' if method == 'PreparePrint' else '(sha{sv})'
+        signature = '(ssa{sv}a{sv}a{sv})' if method == 'PreparePrint' else '(ssha{sv})'
         bus.call_with_unix_fd_list_sync('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop', 'org.freedesktop.portal.Print', method,
                                         GLib.Variant(signature, tuple(params)), None, Gio.DBusCallFlags.NONE, -1, fds, None)
         loop.run()
@@ -37,10 +45,8 @@ def portal():
     if code != 0:
         return 'cancelled'
     fd = os.open(pdf, os.O_RDONLY)
-    try:
-        code, _ = request('Print', ['', title, 0, {'token': GLib.Variant('u', prepared['token'])}], Gio.UnixFDList.new_from_array([fd]))
-    finally:
-        os.close(fd)
+    # the fd list owns the descriptor once made (it closes it): no os.close here
+    code, _ = request('Print', ['', title, 0, {'token': GLib.Variant('u', prepared['token'])}], Gio.UnixFDList.new_from_array([fd]))
     return 'printed portal' if code == 0 else 'cancelled'
 
 

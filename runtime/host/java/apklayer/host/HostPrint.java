@@ -49,6 +49,7 @@ final class HostPrint {
         File pdf;
         ParcelFileDescriptor out;
         volatile ICancellationSignal cancel;
+        Context context;
 
         void state(int state, String why) {
             synchronized (this) {
@@ -73,6 +74,7 @@ final class HostPrint {
         if (name == null || name.isEmpty()) throw new IllegalArgumentException("printJobName cannot be empty");
         if (adapter == null) throw new NullPointerException("documentAdapter cannot be null");
         Job job = new Job();
+        job.context = context;
         job.info.setId(new PrintJobId());
         job.info.setLabel(name);
         job.info.setPrinterName("Desktop");
@@ -112,7 +114,7 @@ final class HostPrint {
             @Override public void onWriteStarted(ICancellationSignal signal, int sequence) { job.cancel = signal; }
             @Override public void onWriteFinished(PageRange[] pages, int sequence) {
                 Thread desktop = new Thread(() -> {
-                    String result = deliver(job.pdf, job.info.getLabel());
+                    String result = deliver(job.pdf, job.info.getLabel(), job.context, job.info.getAttributes());
                     if (result.startsWith("printed")) job.end(PrintJobInfo.STATE_COMPLETED, result);
                     else if (result.startsWith("cancelled")) job.end(PrintJobInfo.STATE_CANCELED, "dialog cancelled");
                     else job.end(PrintJobInfo.STATE_FAILED, result);
@@ -127,8 +129,10 @@ final class HostPrint {
 
     /** What the print dialog would have chosen where the app named nothing: A4 (Letter for a US locale), 300 dpi, colour, no margins, one side. */
     private static PrintAttributes complete(PrintAttributes asked) {
-        PrintAttributes.MediaSize size = asked != null && asked.getMediaSize() != null ? asked.getMediaSize()
+        // an UNKNOWN_PORTRAIT/LANDSCAPE size (PrintHelper's: 1 x 1 mil) is "the printer's default": the dialog would pick a real one, its orientation kept
+        PrintAttributes.MediaSize size = asked != null && asked.getMediaSize() != null && !asked.getMediaSize().getId().startsWith("UNKNOWN_") ? asked.getMediaSize()
                 : "US".equals(java.util.Locale.getDefault().getCountry()) ? PrintAttributes.MediaSize.NA_LETTER : PrintAttributes.MediaSize.ISO_A4;
+        if (asked != null && asked.getMediaSize() != null && asked.getMediaSize().getId().equals("UNKNOWN_LANDSCAPE")) size = size.asLandscape();
         return new PrintAttributes.Builder().setMediaSize(size)
                 .setResolution(asked != null && asked.getResolution() != null ? asked.getResolution() : new PrintAttributes.Resolution("apklayer", "300 dpi", 300, 300))
                 .setMinMargins(asked != null && asked.getMinMargins() != null ? asked.getMinMargins() : PrintAttributes.Margins.NO_MARGINS)
@@ -137,9 +141,15 @@ final class HostPrint {
     }
 
     /** The finished PDF to the desktop: "printed ...", "cancelled" or why not. */
-    private static String deliver(File pdf, String name) {
+    private static String deliver(File pdf, String name, Context context, PrintAttributes attributes) {
         String sink = System.getenv("APKLAYER_PRINT_SINK");
+        String printer = System.getenv("APKLAYER_PRINTER");  // a CUPS queue: straight to it through CupsPrintService, no desktop dialog (docs/PRINTING.md)
         try {
+            if (printer != null && !printer.isEmpty() && (sink == null || sink.isEmpty())) {
+                String result = HostCups.submit(context, pdf, name, printer, attributes);
+                System.out.println("[apklayer] print: desktop said '" + result + "'");
+                return result;
+            }
             if (sink != null && !sink.isEmpty()) {
                 File target = new File(sink);
                 if (target.isDirectory()) target = new File(target, name.replaceAll("[^A-Za-z0-9._-]", "_") + ".pdf");
@@ -148,9 +158,10 @@ final class HostPrint {
                 return "printed sink";
             }
             boolean sandboxed = "1".equals(System.getenv("APKLAYER_SANDBOX"));  // the app's uid reaches no bus: the CLI runs the helper as the user (cli/portal.cpp)
-            List<String> command = sandboxed ? List.of(System.getProperty("apklayer.cli"), "portal", "helper", "print.py", pdf.getPath(), name)
+            List<String> command = sandboxed ? List.of(System.getProperty("apklayer.cli"), "portal", "helper", "print.py", "-", name)  // the PDF on stdin: the app's cache path is not the user's
                     : List.of("python3", HostFilePortal.helper("print.py"), pdf.getPath(), name);
             Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+            if (sandboxed) try (java.io.OutputStream stdin = process.getOutputStream()) { Files.copy(pdf.toPath(), stdin); }
             String last = "unavailable no output";
             try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.InputStreamReader(process.getInputStream()))) {
                 for (String line; (line = reader.readLine()) != null; ) if (!line.isBlank()) last = line;
