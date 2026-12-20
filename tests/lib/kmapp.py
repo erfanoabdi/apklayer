@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import instance  # noqa: E402  (changes into the repo root)
 
 PKG = 'hello.keymap'
-ENV = dict(instance.ENV, APKLAYER_DEBUG_INPUT='1', APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600', APKLAYER_JOPTS='-Dapklayer.runms=90000',
+ENV = dict(instance.ENV, APKLAYER_NAVBAR='off', APKLAYER_DEBUG_INPUT='1', APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600', APKLAYER_JOPTS='-Dapklayer.runms=90000',
            XDG_CONFIG_HOME=str(instance.OUT / 'config'))  # the mapping files of this group only: groups run in parallel
 Q, E, W, A, S, D, X, R, G, H, Z, M, P, SPACE, F8, ESC, TAB, F9 = 16, 18, 17, 30, 31, 32, 45, 19, 34, 35, 44, 50, 25, 57, 66, 1, 15, 67
 
