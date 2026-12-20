@@ -15,7 +15,7 @@ import sys
 
 EV_SYN, EV_KEY, EV_ABS, EV_FF, EV_UINPUT = 0, 1, 3, 0x15, 0x101
 FF_RUMBLE = 0x50
-BUTTONS = [304, 305, 307, 308, 310, 311, 314, 315, 316, 317, 318]  # A B X Y L1 R1 select start mode thumbl thumbr
+BUTTONS = [304, 305, 307, 308, 310, 311, 314, 315, 316, 317, 318, 548, 549, 550, 551]  # A B X Y L1 R1 select start mode thumbl thumbr, the back paddles (GRIPL GRIPR GRIPL2 GRIPR2)
 STICK = (-32768, 32767, 16)
 # ABS_X, Y, Z (left trigger), RX, RY, RZ (right trigger), HAT0X, HAT0Y: the xpad driver's
 ABS = {0: STICK, 1: STICK, 2: (0, 255, 0), 3: STICK, 4: STICK, 5: (0, 255, 0), 16: (-1, 1, 0), 17: (-1, 1, 0)}

@@ -29,6 +29,7 @@ void km_edit_draw(cairo_t *cr, int lw, int lh, void *ctx)
     cairo_fill(cr);
     cairo_set_source_rgb(cr, 1, 1, 1);
     if (k->need) snprintf(head, sizeof head, "now press the key%s for this %s", k->need > 1 ? "s" : "", TOOLS[k->tool]);
+    else if (k->pad) snprintf(head, sizeof head, "%s: D-pad/stick moves, A places or grabs, Y deletes, X: %s, RB profile, B/Start ends", k->prof[0] ? k->prof : "default", TOOLS[k->tool]);
     else snprintf(head, sizeof head, "%s: click for a %s, Tab changes, drag moves, F9 profile, Esc ends", k->prof[0] ? k->prof : "default", TOOLS[k->tool]);
     text(cr, lw / 2.0, 11, head, 11);
     cairo_set_line_width(cr, 2);
@@ -52,6 +53,17 @@ void km_edit_draw(cairo_t *cr, int lw, int lh, void *ctx)
             for (int j = 0; j < 4; j++) { km_key_name(b->key[j], name, sizeof name); text(cr, b->x * lw + D[j][0] * r * 0.65, b->y * lh + D[j][1] * r * 0.65, name, 12); }
         } else if (b->type == B_LOOK || b->type == B_STICK) text(cr, b->x * lw, b->y * lh, b->type == B_LOOK ? (b->key[0] ? "look R" : "look") : (b->key[0] ? "stick R" : "stick L"), 12);
         else { km_key_name(b->key[0], name, sizeof name); text(cr, b->x * lw, b->y * lh, name, 12); }
+    }
+    if (k->pad) {  /* the pad's cursor: a white cross with a black edge */
+        double cx = k->cx * lw, cy = k->cy * lh;
+        for (int pass = 0; pass < 2; pass++) {
+            cairo_set_source_rgba(cr, pass, pass, pass, 1);
+            cairo_set_line_width(cr, pass ? 2 : 5);
+            cairo_move_to(cr, cx - 12, cy); cairo_line_to(cr, cx + 12, cy);
+            cairo_move_to(cr, cx, cy - 12); cairo_line_to(cr, cx, cy + 12);
+            cairo_stroke(cr);
+        }
+        cairo_set_line_width(cr, 2);
     }
     cairo_set_source_rgba(cr, 1, 0.2, 0.2, 0.9);
     for (int i = 0; i < k->npt; i++) { cairo_new_sub_path(cr); cairo_arc(cr, k->pt[i][0] * lw, k->pt[i][1] * lh, 18, 0, 2 * M_PI); cairo_stroke(cr); }
@@ -111,11 +123,10 @@ static int hit(struct kmw *k, double nx, double ny, int aw, int ah, int *mode)
     return -1;
 }
 
-int km_edit_button(struct kmw *k, uint32_t b, int pressed, int x, int y)
+/* b 0x110 a click (the left button), 0x111 the delete; the spot nx, ny in 0..1 of the app area */
+static void click(struct kmw *k, uint32_t b, int pressed, double nx, double ny, int aw, int ah)
 {
-    double nx, ny;
-    int aw, ah, mode = D_MOVE;
-    area(k, x, y, &nx, &ny, &aw, &ah);
+    int mode = D_MOVE;
     if (b == 0x110 && !pressed && k->drag >= 0) {  /* a click without a move selects the mark for a new key; a drag was saved as it moved */
         if (k->moved) km_save(k); else k->sel = k->drag;
         k->drag = -1;
@@ -139,16 +150,22 @@ int km_edit_button(struct kmw *k, uint32_t b, int pressed, int x, int y)
         if (best >= 0) { memmove(&k->b[best], &k->b[best + 1], (size_t)(k->n - best - 1) * sizeof k->b[0]); k->n--; km_save(k); }
         clear_pending(k);
     }
+}
+
+int km_edit_button(struct kmw *k, uint32_t b, int pressed, int x, int y)
+{
+    double nx, ny;
+    int aw, ah;
+    area(k, x, y, &nx, &ny, &aw, &ah);
+    k->pad = 0;
+    click(k, b, pressed, nx, ny, aw, ah);
     km_redraw(k);
     return 1;
 }
 
-int km_edit_motion(struct kmw *k, int x, int y)
+static int drag_to(struct kmw *k, double nx, double ny, int aw, int ah)
 {
     if (k->drag < 0) return 0;
-    double nx, ny;
-    int aw, ah;
-    area(k, x, y, &nx, &ny, &aw, &ah);
     struct bind *b = &k->b[k->drag];
     if (hypot((nx - k->ox) * aw, (ny - k->oy) * ah) > 3) k->moved = 1;
     if (!k->moved) return 1;
@@ -159,6 +176,58 @@ int km_edit_motion(struct kmw *k, int x, int y)
         if (b->type == B_SWIPE) { b->x2 += nx - b->x; b->y2 += ny - b->y; }
         b->x = nx; b->y = ny;
     }
+    return 1;
+}
+
+int km_edit_motion(struct kmw *k, int x, int y)
+{
+    double nx, ny;
+    int aw, ah;
+    if (k->drag < 0) return 0;
+    area(k, x, y, &nx, &ny, &aw, &ah);
+    drag_to(k, nx, ny, aw, ah);
     km_redraw(k);
     return 1;
+}
+
+/* The pad in the editor (no keyboard, no mouse): the cursor is moved by the D-pad (8 px) and the left stick (keymap_tick), A is the left click (down places
+ * or grabs a mark, held and moved it drags, up lets go), Y deletes the mark under the cursor, X the next tool, RB the next profile, B (Esc) cancels or ends.
+ * While the editor waits for a key (a placed control, a selected mark) every button of the pad is that key. */
+void km_edit_cursor(struct kmw *k, double dx, double dy)
+{
+    int aw, ah;
+    window_app_size(k->win, &aw, &ah);
+    if (aw <= 0 || ah <= 0) return;
+    k->pad = 1;
+    k->cx = fmin(fmax(k->cx + dx / aw, 0), 1); k->cy = fmin(fmax(k->cy + dy / ah, 0), 1);
+    drag_to(k, k->cx, k->cy, aw, ah);
+    km_redraw(k);
+}
+
+int km_edit_pad(struct kmw *k, int code)
+{
+    int aw, ah;
+    window_app_size(k->win, &aw, &ah);
+    k->pad = 1;
+    if (code >= KM_PAD_DU && code <= KM_PAD_DR) {
+        km_edit_cursor(k, code == KM_PAD_DL ? -8 : code == KM_PAD_DR ? 8 : 0, code == KM_PAD_DU ? -8 : code == KM_PAD_DD ? 8 : 0);
+        return 1;
+    }
+    if (k->need || k->sel >= 0) return km_edit_key(k, code);  /* a button binds; B only after the control has its key */
+    if (code == 0x130) click(k, 0x110, 1, k->cx, k->cy, aw, ah);
+    else if (code == 0x134) click(k, 0x111, 1, k->cx, k->cy, aw, ah);
+    else if (code == 0x133) return km_edit_key(k, 15);
+    else if (code == 0x137) return km_edit_key(k, 67);
+    else if (code == 0x131) return km_edit_key(k, 1);
+    km_redraw(k);
+    return 1;
+}
+
+void km_edit_pad_up(struct kmw *k, int code)
+{
+    int aw, ah;
+    window_app_size(k->win, &aw, &ah);
+    if (code != 0x130 || k->drag < 0) return;
+    click(k, 0x110, 0, k->cx, k->cy, aw, ah);
+    km_redraw(k);
 }
