@@ -7,5 +7,8 @@
   "aare": {"version": "1.6.0", "license": "GPL-3.0, test only, never bundled",
     "apk": {"url": "https://github.com/prototux/AARE/releases/download/v1.6.0/aare-1.6.0.apk", "sha256": "75d5a6778980bdc34f3545f984396ad9b591cc22909a3e0e22e0cc8e9ec4f281"},
     "headunit": {"url": "https://github.com/prototux/AARE/releases/download/v1.6.0/aare-headunit-1.6.0.zip", "sha256": "88afb6be720e9dcbfe110b8a33e628b824af7344ee727bfdbe1d1d74b9163a6f"}},
+  "webview": {"162": {"license": "Chromium, BSD-3-Clause; Google can purge snapshots, nothing is mirrored (docs/WEBGPU.md)",
+    "arm64": {"url": "https://storage.googleapis.com/chromium-browser-snapshots/Android_Arm64/1778699/chrome-android.zip", "size": 449634632, "sha256": "c5b47ef5832006ab338943ed53d6b6f6e9fdb80e7cf7b3042eb0c151e8165e95"},
+    "amd64": {"url": "https://storage.googleapis.com/chromium-browser-snapshots/AndroidDesktop_x64/1778696/chrome-android-desktop.zip", "size": 518245980, "sha256": "58b3d7fd32fd9ad37301f35f19636b3343bf5d72cf1db0d50c9477dcc9da4ec7"}}},
   "fdroid": {"index": "https://f-droid.org/repo/index-v1.json", "packages": ["org.fdroid.fdroid"]}
 }
