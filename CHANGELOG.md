@@ -1,3 +1,7 @@
+## 2026-12-21: Android Auto touch proven, audio analysed (docs/ANDROID-AUTO.md "Touch", "Audio"); group `android-auto-touch`
+- Touch from the head unit needed no runtime change: AARE dispatches the mapped touch straight to the Presentation's decor view. `tests/vm/android-auto-touch.py` (shared helpers in `tests/lib/aare.py`): the headless head unit taps a dead spot (no change) and then the rail's music button (content area changes by 29 grey levels; 0.00/0.11 for no tap/dead spot); BACK after it still arrives. AARE 1.6.0 logs nothing per touch, so the check is the decoded picture.
+- Audio not proven: AARE has no capture method in apklayer (needs a remote-submix HAL module (AOSP build), a real IAudioService policy registration and a media_projection service); exact chain and a cheaper tee route are in the doc. Nothing was built on the build server.
+- Parallels (own tree, prebuilts hardlinked from a lock-matching copy): `android-auto-touch` PASS; regression `android-auto`, `android-auto-usb`, `input`: see the run result in the report.
 ## 2026-12-21: wireless Android Auto (docs/ANDROID-AUTO.md "Wireless"); group `android-auto-wireless`
 - Hub ACL broadcasts from BlueZ, device UUIDs/isConnected shadows, WifiNetworkSpecifier joins through the hub (`HubWifi`: nmcli, or `APKLAYER_WIFI=test` loopback), `tests/vm/aaw_car.py` (bumble car on /dev/vhci).
 - Parallels: `android-auto-wireless` PASS (pairing, SDP UUID, RFCOMM WPP, WifiInfo, join, TCP 5288, protocol 1.7, video, non-black frame). nmcli route untested.
