@@ -77,9 +77,11 @@ bool driveAccess(const Layout& l, const Instance& inst, const std::string& packa
 // What of the user's files the app's view shows that it may reach as the user: the granted home without apklayer's own trees there (appView empties
 // them), the drives' mount points
 struct Home {
-    std::vector<std::string> roots, closed;
+    std::vector<std::string> roots, closed, shielded;
     Home(const Layout& l, const Instance& inst, const std::string& package) :
         closed({realPath(join(l.dataHome, "apklayer")), realPath(join(l.stateHome, "apklayer")), realPath(l.runtimeHome)}) {
+        shielded = closed;
+        for (const std::string& raw : {join(l.dataHome, "apklayer"), join(l.stateHome, "apklayer"), l.runtimeHome}) shielded.push_back(raw);
         if (homeAccess(l, inst, package)) roots.push_back(realPath(homeDir()));
         if (driveAccess(l, inst, package))
             for (const std::string& dir : driveRoots()) if (!realPath(dir).empty()) roots.push_back(realPath(dir));
@@ -101,6 +103,13 @@ struct Home {
         std::string p = fdPath(dir);
         if ((!root(p) && !inside(p)) || name->empty() || *name == "." || *name == "..") { close(dir); return -EACCES; }
         return dir;
+    }
+    // dir/name is a closed tree or one of its folders above: renamed, exchanged, removed or changed, it would move the closed tree out of `closed`
+    // (a rename of ~/.local/share/apklayer to ~/x opens every app's data to this one)
+    bool shields(int dir, const std::string& name) const {
+        std::string p = fdPath(dir), full = (p == "/" ? "" : p) + "/" + name;
+        for (const std::string& c : shielded) if (!c.empty() && under(c, full)) return true;
+        return false;
     }
 };
 
@@ -191,6 +200,7 @@ int changeFor(const Layout& l, const std::vector<std::string>& r, uid_t hostUid,
     else if (endsWith(op, "xattr")) follow = (op == "listxattr" ? r.size() > 2 && r[2] == "0" : r.size() > 3 && r[3] == "0");
     int dir = home.parent(r[1], follow, &name);  // never through a link as the last name: the link itself is what goes
     if (dir < 0) return dir;
+    if (op != "access" && op != "getxattr" && op != "listxattr" && home.shields(dir, name)) { close(dir); return -EACCES; }
     int rc = -EINVAL;
     if (op == "mkdir" && r.size() == 3) rc = mkdirat(dir, name.c_str(), atoi(r[2].c_str()) & 07777);
     else if (op == "unlink" && r.size() == 2) rc = unlinkat(dir, name.c_str(), 0);
@@ -208,6 +218,7 @@ int changeFor(const Layout& l, const std::vector<std::string>& r, uid_t hostUid,
     else if ((op == "rename" || op == "link") && r.size() == 4) {
         int to = home.parent(r[2], false, &name2);
         if (to < 0) { close(dir); return to; }
+        if (home.shields(to, name2)) { close(to); close(dir); return -EACCES; }
         rc = op == "link" ? linkat(dir, name.c_str(), to, name2.c_str(), 0)
                           : (int)syscall(SYS_renameat2, dir, name.c_str(), to, name2.c_str(), (unsigned)atoi(r[3].c_str()));
         int err = errno;
