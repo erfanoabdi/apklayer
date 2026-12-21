@@ -86,7 +86,7 @@ int main(int argc, char **argv) {
     unsigned char buf[16384];
     for (ssize_t n; (n = recv(client, buf, sizeof buf, 0)) > 0; ) {  // head unit to phone: bulk OUT
         for (int off = 0, w; off < n; off += w) {
-            int r = libusb_bulk_transfer(h, ep_out, buf + off, n - off, &w, 5000);
+            int r = libusb_bulk_transfer(h, ep_out, buf + off, n - off, &w, 60000);
             if (r < 0) { fprintf(stderr, "car: bulk out: %s\n", libusb_error_name(r)); goto end; }
         }
     }

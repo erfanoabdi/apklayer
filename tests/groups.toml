@@ -958,3 +958,9 @@ run = ["python3 -u tests/vm/x11.py"]
 # DisplayManager.createVirtualDisplay made real (HostVirtualDisplays, display_runtime.c): a Presentation on a VirtualDisplay over an ImageReader's Surface, its colour read back (docs/ANDROID-AUTO.md)
 apps = ["hello-vdisplay"]
 run = ["python3 -u tests/vm/vdisplay.py"]
+
+[android-auto-usb]
+# docs/ANDROID-AUTO.md "Wired": AARE over a USB accessory without a phone: apklayer-aoa (configfs + FunctionFS gadget on usbip's virtual controller, `apklayer car usb on`), the hub's UsbAccessory support, a libusb car shim (tests/vm/aoa-car.c) bridging the accessory's bulk endpoints to AARE's headless head unit. Needs sudo -n, usbip tools, libusb-1.0-0-dev, gcc, java, ffmpeg.
+apps = []
+alone = true
+run = ["python3 -u tests/vm/android-auto-usb.py"]

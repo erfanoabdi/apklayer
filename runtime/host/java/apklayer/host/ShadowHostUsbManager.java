@@ -43,6 +43,34 @@ public class ShadowHostUsbManager extends ShadowUsbManager {
         asking.start();
     }
 
+    @Implementation @Override protected android.hardware.usb.UsbAccessory[] getAccessoryList() {
+        String[] strings = HubClient.connected() ? HubClient.current().usbAccessory() : null;
+        return strings == null ? super.getAccessoryList() : new android.hardware.usb.UsbAccessory[] {HubUsbAccessory.make(strings)};
+    }
+
+    @Implementation @Override protected boolean hasPermission(android.hardware.usb.UsbAccessory accessory) {
+        return super.hasPermission(accessory) || (HubClient.connected() && HubClient.current().usbAccessoryPermission(false));
+    }
+
+    /** As requestPermission for a device: the person's answer goes to the PendingIntent with the accessory and EXTRA_PERMISSION_GRANTED. */
+    @Implementation protected void requestPermission(android.hardware.usb.UsbAccessory accessory, PendingIntent pi) {
+        Thread asking = new Thread(() -> {
+            boolean granted = super.hasPermission(accessory) || (HubClient.connected() && HubClient.current().usbAccessoryPermission(true));
+            try { pi.send(RuntimeEnvironment.getApplication(), 0, new Intent().putExtra(UsbManager.EXTRA_ACCESSORY, accessory).putExtra(UsbManager.EXTRA_PERMISSION_GRANTED, granted)); }
+            catch (PendingIntent.CanceledException cancelled) { System.out.println("[apklayer] usb: the permission result's PendingIntent was cancelled"); }
+        }, "usb-accessory-permission");
+        asking.setDaemon(true);
+        asking.start();
+    }
+
+    /** The accessory's byte stream (the hub relays it to apklayer-aoa); null without permission or an accessory. */
+    @Implementation @Override protected ParcelFileDescriptor openAccessory(android.hardware.usb.UsbAccessory accessory) {
+        if (!HubClient.connected()) return super.openAccessory(accessory);
+        ParcelFileDescriptor stream = HubClient.current().usbAccessoryOpen();
+        if (stream == null) System.out.println("[apklayer] usb: cannot open the accessory (no permission, or no accessory attached)");
+        return stream;
+    }
+
     /** The node read-write (the person's own access: uaccess or a udev rule), handed to UsbDeviceConnection.open as UsbService does; null without permission or access. */
     @Implementation @Override protected UsbDeviceConnection openDevice(UsbDevice device) {
         if (!hasPermission(device)) {
