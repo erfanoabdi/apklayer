@@ -31,7 +31,7 @@ component GlesSettingsRow {
             spacing: MaterialStyleMetrics.spacing_16;
             MaterialText {
                 horizontal-stretch: 1;
-                text: "GLES: Automatic prefers ANGLE on NVIDIA. Switch on to prefer ANGLE on any GPU, or off for native GLES. ANGLE uses its OpenGL ES backend when Vulkan is off or unavailable. Applies at the next instance start.";
+                text: Metrics.cramped ? "Prefer ANGLE for GLES (automatic: on NVIDIA). Next start." : "GLES: Automatic prefers ANGLE on NVIDIA. Switch on to prefer ANGLE on any GPU, or off for native GLES. ANGLE uses its OpenGL ES backend when Vulkan is off or unavailable. Applies at the next instance start.";
                 style: MaterialTypography.body_medium;
                 color: MaterialPalette.on_surface_variant;
                 wrap: word-wrap;
@@ -108,11 +108,11 @@ component BinderRow {
 }
 
 
-component DomainCard {
+// a domain card's two halves: what is chosen (header, menu, Apply) and what explains it (notes, unavailable choices, options). Stacked in the card;
+// side by side on a phone turned on its side, which has no height for both
+component DomainChoice {
     in property <HwDomain> domain;
-    property <int> chosen: root.domain.current;  // the menu's choice until Apply
-    changed domain => { root.chosen = root.domain.current; }
-
+    in-out property <int> chosen;
     function icon(name: string) -> image {
         if name == "sensors" { return AppIcons.sensors; }
         if name == "gnss" { return AppIcons.location; }
@@ -124,10 +124,8 @@ component DomainCard {
         AppIcons.board
     }
 
-    VerticalLayout { OutlinedCard {
-        VerticalLayout {
-            padding: MaterialStyleMetrics.padding_16;
-            spacing: MaterialStyleMetrics.spacing_12;
+    VerticalLayout {
+        spacing: MaterialStyleMetrics.spacing_12;
             HorizontalLayout {
                 spacing: MaterialStyleMetrics.spacing_16;
                 VerticalLayout {
@@ -154,21 +152,6 @@ component DomainCard {
                 enabled: !Backend.busy;
                 selected(i) => { root.chosen = i; }
             }
-            // what the selected choice is, or why it cannot be picked (the CLI's note)
-            if root.chosen >= 0 && root.chosen < root.domain.notes.length && root.domain.notes[root.chosen] != "" : MaterialText {
-                text: root.domain.notes[root.chosen];
-                style: MaterialTypography.body_small;
-                color: MaterialPalette.on_surface_variant;
-                wrap: word-wrap;
-            }
-            if root.domain.unavailable != "" : MaterialText {
-                text: "Not available here:\n" + root.domain.unavailable;
-                style: MaterialTypography.body_small;
-                color: MaterialPalette.on_surface_variant;
-                wrap: word-wrap;
-            }
-            if root.domain.name == "graphics" : GlesSettingsRow { }
-            for o in root.domain.backends[root.chosen].options : OptionField { option: o; domain: root.domain.name; backend: root.chosen; }
             HorizontalLayout {
                 alignment: start;
                 spacing: MaterialStyleMetrics.spacing_8;
@@ -185,8 +168,53 @@ component DomainCard {
                     clicked => { Backend.test-provider(root.domain.name); }
                 }
             }
+    }
+}
+
+component DomainNotes {
+    in property <HwDomain> domain;
+    in property <int> chosen;
+    VerticalLayout {
+        spacing: MaterialStyleMetrics.spacing_12;
+        alignment: start;
+            // what the selected choice is, or why it cannot be picked (the CLI's note)
+            if root.chosen >= 0 && root.chosen < root.domain.notes.length && root.domain.notes[root.chosen] != "" : MaterialText {
+                text: root.domain.notes[root.chosen];
+                style: MaterialTypography.body_small;
+                color: MaterialPalette.on_surface_variant;
+                wrap: word-wrap;
+            }
+            if root.domain.unavailable != "" : MaterialText {
+                text: "Not available here:\n" + root.domain.unavailable;
+                style: MaterialTypography.body_small;
+                color: MaterialPalette.on_surface_variant;
+                wrap: word-wrap;
+                overflow: Metrics.cramped ? TextOverflow.elide : TextOverflow.clip;  // little room: the first lines only
+                height: Metrics.cramped ? min(self.preferred-height, 56px) : self.preferred-height;
+            }
+            if root.domain.name == "graphics" : GlesSettingsRow { }
+            for o in root.domain.backends[root.chosen].options : OptionField { option: o; domain: root.domain.name; backend: root.chosen; }
+    }
+}
+
+component DomainCard {
+    in property <HwDomain> domain;
+    property <int> chosen: root.domain.current;  // the menu's choice until Apply
+    changed domain => { root.chosen = root.domain.current; }
+    VerticalLayout { OutlinedCard { VerticalLayout {  // the layout around the choice: the card takes its height from it
+        if !Metrics.short : VerticalLayout {
+            padding: MaterialStyleMetrics.padding_16;
+            spacing: MaterialStyleMetrics.spacing_12;
+            DomainChoice { domain: root.domain; chosen <=> root.chosen; }
+            DomainNotes { domain: root.domain; chosen: root.chosen; }
         }
-    } }
+        if Metrics.short : HorizontalLayout {
+            padding: MaterialStyleMetrics.padding_16;
+            spacing: MaterialStyleMetrics.spacing_16;
+            DomainChoice { domain: root.domain; chosen <=> root.chosen; min-width: 200px; horizontal-stretch: 0; }
+            DomainNotes { domain: root.domain; chosen: root.chosen; horizontal-stretch: 1; }
+        }
+    } } }
 }
 
 // The binder row and one card per domain, each at the place C++ gave it (src/hardware.cpp, from the heights the cards report): as many on a
@@ -195,6 +223,11 @@ export component HardwarePage {
     in-out property <int> index;
     property <length> gap: MaterialStyleMetrics.spacing_16;
     property <length> col-w: (body.width - (Metrics.cols - 1) * root.gap) / Metrics.cols;
+    // what the cards may take: a window with less than this per page cuts their long texts short (Metrics.cramped)
+    function cramp() { Metrics.cramped = Metrics.short || body.height < 460px; }
+    changed width => { root.cramp(); }
+    changed height => { root.cramp(); }
+    init => { root.cramp(); }
     property <[HwPlace]> place: Backend.hw-place(Backend.hw-heights, body.height, Metrics.cols);
     property <int> pages: root.place.length > 0 ? root.place[0].pages : 1;
     function at(i: int) -> HwPlace { root.place.length > i ? root.place[i] : { page: 0, col: 0, y: 0px, bottom: 0px, pages: 1 } }

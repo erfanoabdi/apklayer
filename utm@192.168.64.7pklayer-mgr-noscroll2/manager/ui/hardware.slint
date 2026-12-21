@@ -1,0 +1,245 @@
+// Hardware: the selected instance's hardware providers (`apklayer providers`): per domain what it uses (automatic: the best the host has, or the
+// user's choice), every choice with its probe() answer (unavailable ones with why, not selectable), the options, Apply, and a live test against
+// the running instance. A change restarts only that domain's service.
+import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, OutlinedCard, DropDownMenu, TextField, FilledButton,
+         TonalButton, Icon, Switch } from "@material";
+import { Backend, AppIcons, HwDomain, HwOption, HwPlace } from "backend.slint";
+import { PagerBar, Metrics, PageBody, Overlay } from "widgets.slint";
+
+// one option's field: follows its value (a chosen file) unless being typed into
+component OptionField {
+    in property <HwOption> option;
+    in property <string> domain;
+    in property <int> backend;
+    changed option => { if !field.has-focus { field.text = root.option.value; } }
+    // a layout fills the component (a bare TextField would keep its preferred width)
+    HorizontalLayout { field := TextField {
+        label: root.option.key;
+        accessible-label: root.domain + " " + root.option.key;
+        supporting_text: root.option.default-value != "" ? "Default: " + root.option.default-value : root.option.file ? "A file" : "";
+        text: root.option.value;
+        trailing_icon: root.option.file ? AppIcons.folder : @image-url("");
+        trailing_icon_clicked => { Backend.provider-file(root.domain, root.backend, root.option.key); }
+        edited(t) => { Backend.provider-option(root.domain, root.backend, root.option.key, t); }
+    } }
+}
+
+component GlesSettingsRow {
+    VerticalLayout {
+        spacing: MaterialStyleMetrics.spacing_8;
+        HorizontalLayout {
+            spacing: MaterialStyleMetrics.spacing_16;
+            MaterialText {
+                horizontal-stretch: 1;
+                text: "GLES: Automatic prefers ANGLE on NVIDIA. Switch on to prefer ANGLE on any GPU, or off for native GLES. ANGLE uses its OpenGL ES backend when Vulkan is off or unavailable. Applies at the next instance start.";
+                style: MaterialTypography.body_medium;
+                color: MaterialPalette.on_surface_variant;
+                wrap: word-wrap;
+            }
+            VerticalLayout {
+                alignment: start;
+                Switch {
+                    width: MaterialStyleMetrics.size_52;
+                    height: MaterialStyleMetrics.size_32;
+                    checked: Backend.gles-angle-enabled;
+                    enabled: !Backend.busy;
+                    accessible-label: "Use ANGLE for GLES";
+                    checked-state-changed(on) => { Backend.set-config("", "gles-angle", on ? "on" : "off"); }
+                }
+            }
+        }
+        if Backend.gles-angle-mode != "auto" : HorizontalLayout {
+            spacing: MaterialStyleMetrics.spacing_8;
+            MaterialText {
+                horizontal-stretch: 1;
+                text: Backend.gles-angle-enabled ? "ANGLE preferred" : "Native GLES forced on";
+                style: MaterialTypography.body_medium;
+                color: MaterialPalette.on_surface_variant;
+            }
+            TonalButton {
+                text: "Reset to automatic";
+                enabled: !Backend.busy;
+                clicked => { Backend.set-config("", "gles-angle", "auto"); }
+            }
+        }
+    }
+}
+
+// the page's introduction and the instance's binder: userspace (the default, no kernel devices) or the kernel's driver; a change restarts
+// the instance (as its GPU). Beside the text, so that the first provider's card (and its Apply) stays in view
+component BinderRow {
+    VerticalLayout {
+        spacing: MaterialStyleMetrics.spacing_8;
+        HorizontalLayout {
+            spacing: MaterialStyleMetrics.spacing_16;
+            MaterialText {
+                horizontal-stretch: 1;
+                text: "What instance " + Backend.instance + " runs on and offers its apps. Binder: " +
+                      (Backend.binder-kernel ? "the kernel's (binder_linux devices, made by an administrator)" : "userspace, apklayer's own (the default)") +
+                      "; the switch picks the kernel's. Hardware: Automatic uses the best this device has; Apply restarts only that service (audio, graphics and codecs: from the next start).";
+                style: MaterialTypography.body_medium;
+                color: MaterialPalette.on_surface_variant;
+                wrap: word-wrap;
+            }
+            VerticalLayout {
+                alignment: start;
+                Switch {
+                    width: MaterialStyleMetrics.size_52;
+                    height: MaterialStyleMetrics.size_32;
+                    checked: Backend.binder-kernel;
+                    enabled: !Backend.busy;
+                    accessible-label: "Kernel binder";
+                    checked-state-changed(on) => { Backend.set-binder(on); }
+                }
+            }
+        }
+        if Backend.binder-kernel && Backend.binder-kernel-setup != "" : MaterialText {
+            text: "Its kernel binder devices are missing. An administrator makes them with:";
+            style: MaterialTypography.body_small;
+            color: MaterialPalette.on_surface_variant;
+            wrap: word-wrap;
+        }
+        if Backend.binder-kernel && Backend.binder-kernel-setup != "" : HorizontalLayout { TextField {
+            read-only: true;
+            text: Backend.binder-kernel-setup;
+            accessible-label: "Kernel binder setup command";
+        } }
+    }
+}
+
+
+component DomainCard {
+    in property <HwDomain> domain;
+    property <int> chosen: root.domain.current;  // the menu's choice until Apply
+    changed domain => { root.chosen = root.domain.current; }
+
+    function icon(name: string) -> image {
+        if name == "sensors" { return AppIcons.sensors; }
+        if name == "gnss" { return AppIcons.location; }
+        if name == "vibrator" { return AppIcons.vibration; }
+        if name == "camera" { return AppIcons.camera; }
+        if name == "audio" { return AppIcons.audio; }
+        if name == "graphics" { return AppIcons.memory; }
+        if name == "media" { return AppIcons.play; }
+        AppIcons.board
+    }
+
+    VerticalLayout { OutlinedCard {
+        VerticalLayout {
+            padding: MaterialStyleMetrics.padding_16;
+            spacing: MaterialStyleMetrics.spacing_12;
+            HorizontalLayout {
+                spacing: MaterialStyleMetrics.spacing_16;
+                VerticalLayout {
+                    alignment: center;
+                    Icon { width: MaterialStyleMetrics.icon_size_24; source: root.icon(root.domain.name); colorize: MaterialPalette.on_surface_variant; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    MaterialText { text: root.domain.title; style: MaterialTypography.body_large; color: MaterialPalette.on_surface; overflow: elide; }
+                    MaterialText {
+                        text: root.domain.configured;
+                        style: MaterialTypography.body_medium;
+                        color: MaterialPalette.on_surface_variant;
+                        overflow: elide;
+                    }
+                }
+            }
+            DropDownMenu {
+                // DropDownMenu shows no text of its own before a selection
+                label: "Backend" + (root.chosen >= 0 && root.chosen < root.domain.menu.length ? ": " + root.domain.menu[root.chosen].text : "");
+                items: root.domain.menu;
+                current_index: root.chosen;
+                enabled: !Backend.busy;
+                selected(i) => { root.chosen = i; }
+            }
+            // what the selected choice is, or why it cannot be picked (the CLI's note)
+            if root.chosen >= 0 && root.chosen < root.domain.notes.length && root.domain.notes[root.chosen] != "" : MaterialText {
+                text: root.domain.notes[root.chosen];
+                style: MaterialTypography.body_small;
+                color: MaterialPalette.on_surface_variant;
+                wrap: word-wrap;
+            }
+            if root.domain.unavailable != "" : MaterialText {
+                text: "Not available here:\n" + root.domain.unavailable;
+                style: MaterialTypography.body_small;
+                color: MaterialPalette.on_surface_variant;
+                wrap: word-wrap;
+            }
+            if root.domain.name == "graphics" : GlesSettingsRow { }
+            for o in root.domain.backends[root.chosen].options : OptionField { option: o; domain: root.domain.name; backend: root.chosen; }
+            HorizontalLayout {
+                alignment: start;
+                spacing: MaterialStyleMetrics.spacing_8;
+                FilledButton {
+                    text: "Apply";
+                    accessible-label: "Apply " + root.domain.name;
+                    enabled: !Backend.busy;
+                    clicked => { Backend.set-provider(root.domain.name, root.chosen); }
+                }
+                if root.domain.test != "" : TonalButton {
+                    text: root.domain.test;
+                    icon: AppIcons.play;
+                    enabled: Backend.instance-running && root.chosen == root.domain.current;
+                    clicked => { Backend.test-provider(root.domain.name); }
+                }
+            }
+        }
+    } }
+}
+
+// The binder row and one card per domain, each at the place C++ gave it (src/hardware.cpp, from the heights the cards report): as many on a
+// page as fill the window, in as many columns as it has. The scroll view is the net for a card taller than the window.
+export component HardwarePage {
+    in-out property <int> index;
+    property <length> gap: MaterialStyleMetrics.spacing_16;
+    property <length> col-w: (body.width - (Metrics.cols - 1) * root.gap) / Metrics.cols;
+    property <[HwPlace]> place: Backend.hw-place(Backend.hw-heights, body.height, Metrics.cols);
+    property <int> pages: root.place.length > 0 ? root.place[0].pages : 1;
+    function at(i: int) -> HwPlace { root.place.length > i ? root.place[i] : { page: 0, col: 0, y: 0px, bottom: 0px, pages: 1 } }
+holder := Rectangle {
+    HorizontalLayout {
+        padding-left: Metrics.side(holder.width);
+        padding-right: Metrics.side(holder.width);
+        VerticalLayout {
+            padding: MaterialStyleMetrics.padding_16;
+            spacing: MaterialStyleMetrics.spacing_8;
+            body := PageBody { }
+            pager := PagerBar { count: root.pages; per-page: 1; page <=> root.index; title: root.pages > 1 ? "Page " + (root.index + 1) + " of " + root.pages : ""; fab: false; }
+        }
+    }
+Overlay {
+  x: body.absolute-position.x - holder.absolute-position.x; y: body.absolute-position.y - holder.absolute-position.y; width: body.width; height: body.height;
+  
+                vertical-stretch: 1;
+                ScrollView {
+                    width: parent.width;
+                    height: parent.height;
+                    viewport-width: self.visible_width;
+                    viewport-height: max(parent.height, Backend.hw-extent(root.place, root.index));
+                    init => { self.content_y = -Backend.scroll-y; }
+                    Rectangle {
+                        binder := BinderRow {
+                            x: root.at(0).col * (root.col-w + root.gap);
+                            y: root.at(0).y;
+                            width: root.col-w;
+                            visible: root.at(0).page == root.index;
+                            init => { Backend.hw-heights[0] = self.preferred-height; }
+                            changed preferred-height => { Backend.hw-heights[0] = self.preferred-height; }
+                        }
+                        for d[i] in Backend.hardware : card := DomainCard {
+                            domain: d;
+                            x: root.at(i + 1).col * (root.col-w + root.gap);
+                            y: root.at(i + 1).y;
+                            width: root.col-w;
+                            visible: root.at(i + 1).page == root.index;
+                            init => { Backend.hw-heights[i + 1] = self.preferred-height; }
+                            changed preferred-height => { Backend.hw-heights[i + 1] = self.preferred-height; }
+                        }
+                    }
+                }
+            
+}
+}
+}

@@ -186,12 +186,13 @@ public:
         for (const auto& r : s.settings) if (field(r, 0) == "navbar") navbar = field(r, 1);
         b.set_navbar_setting(slint::SharedString(navbar));
         auto serviceModel = [](const Rows& found) {
-            auto model = std::make_shared<slint::VectorModel<ServiceEntry>>();
-            for (const auto& r : found) model->push_back(ServiceEntry{slint::SharedString(field(r, 0)), slint::SharedString(field(r, 1))});
-            return model;
+            std::vector<ServiceEntry> all;
+            for (const auto& r : found) all.push_back(ServiceEntry{slint::SharedString(field(r, 0)), slint::SharedString(field(r, 1))});
+            return all;
         };
-        b.set_autofill_services(serviceModel(s.autofillServices));
-        b.set_credential_providers(serviceModel(s.credentialProviders));
+        allAutofill_ = serviceModel(s.autofillServices);
+        allCredential_ = serviceModel(s.credentialProviders);
+        applyServiceFilter();
         std::string autofill, credential;
         for (const auto& r : s.settings) { if (field(r, 0) == "autofill-service") autofill = field(r, 1); if (field(r, 0) == "credential-provider") credential = field(r, 1); }
         b.set_autofill_service_setting(slint::SharedString(autofill.substr(0, autofill.find('/'))));
@@ -318,6 +319,21 @@ private:
         b.set_apps(apps);
     }
     std::vector<AppEntry> allApps_;
+    // the Autofill tab's two lists, filtered by its search text (the label or the package)
+    void applyServiceFilter() {
+        auto& b = ui_->global<Backend>();
+        auto lower = [](std::string t) { for (auto& c : t) c = static_cast<char>(tolower(static_cast<unsigned char>(c))); return t; };
+        std::string q = lower(std::string(b.get_service_query()));
+        auto filtered = [&](const std::vector<ServiceEntry>& all) {
+            auto m = std::make_shared<slint::VectorModel<ServiceEntry>>();
+            for (const auto& e : all)
+                if (q.empty() || lower(std::string(e.label) + " " + std::string(e.package)).find(q) != std::string::npos) m->push_back(e);
+            return m;
+        };
+        b.set_autofill_services(filtered(allAutofill_));
+        b.set_credential_providers(filtered(allCredential_));
+    }
+    std::vector<ServiceEntry> allAutofill_, allCredential_;
 
     static std::shared_ptr<slint::VectorModel<InfoEntry>> info(const Rows& rows) {
         auto m = std::make_shared<slint::VectorModel<InfoEntry>>();
@@ -556,6 +572,7 @@ private:
             action("Saving", manager::configArgs(std::string(pkg), std::string(key), std::string(value)));
         });
         b.on_apps_filter_changed([this] { applyAppFilter(); });
+        b.on_service_filter_changed([this] { applyServiceFilter(); });
         b.on_select_app([this](slint::SharedString pkg) {
             current_ = std::string(pkg);
             auto& b = ui_->global<Backend>();

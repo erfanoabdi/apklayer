@@ -85,4 +85,4 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 ## x86_64 (2026-12-15)
 - arm32 apps on x86_64 (docs/ARM32.md): JNI, GL, Vulkan, sound, codec, camera, touch, keyboard and Back work (group arm32-input, Intel and AMD), NativeActivity and host name lookup too (runtime 0.5.19, in the prebuilts, not released yet: 0.5.18 lacks them); open: gamepads, large video.
 - Two builds on one machine delete each other's AOT cache, and it is not made again (CHANGELOG 2026-12-15).
-- Manager: phone click and screenshot of the paged manager (screen locked); cards taller than a landscape phone still scroll; 3840x2160 not shot.
+- Manager: phone click and screenshot of the paged manager (screen locked). Still cut at 320x568: the Graphics card's GLES row (hardware, long texts cut to 2-3 lines), Window chips "Autom…"; the Hardware card's right border is cut at 360 and up; run tests/ui.sh once on the VM (not run in the 2026-12-21 round).

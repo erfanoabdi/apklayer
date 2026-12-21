@@ -1,0 +1,4 @@
+#!/bin/sh
+# apklayer: thin wrapper around the C++ tool (cli/); build it with `meson setup b && ninja -C b`.
+root="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+exec "${APKLAYER_BUILD:-$root/b}/cli/apklayer" "$@"

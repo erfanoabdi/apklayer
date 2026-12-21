@@ -12,7 +12,7 @@ import { HardwarePage } from "hardware.slint";
 import { SettingsPage } from "settings.slint";
 import { FirstRunPage, UpdateBanner } from "setup.slint";
 import { PageDialog } from "dialog.slint";
-import { BottomBar, Metrics } from "widgets.slint";
+import { BottomBar, SideRail, Metrics } from "widgets.slint";
 
 export { Backend }
 
@@ -39,8 +39,9 @@ export component AppWindow inherits MaterialWindow {
     function classify() {
         root.wide = root.width >= 600px && root.height >= 480px;
         root.expanded = root.wide && root.width >= 840px;
-        Metrics.content-width = root.width - (root.wide ? 96px : 0px);
+        Metrics.content-width = root.width - (root.wide ? 96px : root.height < 420px ? 56px : 0px);
         Metrics.compact = !root.wide;
+        Metrics.short = root.height < 420px;
         Metrics.cols = Math.max(1, Math.min(3, Math.floor(Metrics.content-width / 640px)));
         Metrics.col-width = Math.min(840px, Metrics.content-width / Metrics.cols);
         Metrics.page-max = Metrics.cols * 840px;
@@ -93,6 +94,11 @@ export component AppWindow inherits MaterialWindow {
         confirm-dialog.show();
     }
 
+    property <bool> note-open;
+    property <int> note-serial: Backend.message-serial;
+    changed note-serial => { root.note-open = true; note-timer.running = false; note-timer.running = true; }
+    note-timer := Timer { interval: 6s; running: false; triggered => { root.note-open = false; self.running = false; } }
+
     if Backend.first-run : FirstRunPage { width: root.width; height: root.height; }
     if !Backend.first-run : HorizontalLayout {
         if root.wide : NavigationRail {
@@ -103,8 +109,13 @@ export component AppWindow inherits MaterialWindow {
             index-changed(i) => { root.page = i; }
             fab-clicked => { root.fab-clicked(); }
         }
+        if root.short && !(root.page == 0 && root.app-detail-open && Backend.has-current-app) : SideRail {  // an app's detail has its own Back: the room goes to it
+            items: root.nav;
+            current-index: root.page;
+            index-changed(i) => { root.page = i; }
+        }
         VerticalLayout {
-            if !root.short : HorizontalLayout {
+            if !root.short && !(root.page == 0 && !root.wide && root.app-detail-open && Backend.has-current-app) : HorizontalLayout {  // an app's detail has its own header
                 padding-left: MaterialStyleMetrics.padding_12;  // M3: 16 dp to the title; the bar without a leading button has 4
                 SmallAppBar {
                     title: root.titles[root.page] + "  ·  " + Backend.instance;
@@ -128,6 +139,28 @@ export component AppWindow inherits MaterialWindow {
                 padding-right: MaterialStyleMetrics.padding_16;
                 padding-top: MaterialStyleMetrics.padding_8;
                 banner := UpdateBanner { horizontal-stretch: 1; }
+            }
+            // the latest result (and the CLI's "older than the manager" notice): a slim row in the layout, never over a page; it goes after 6 s or on a tap
+            if root.note-open && Backend.message != "" : Rectangle {
+                height: 40px;
+                background: MaterialPalette.inverse_surface;
+                accessible-role: text;
+                accessible-label: Backend.message;
+                HorizontalLayout {
+                    padding-left: MaterialStyleMetrics.padding_16;
+                    padding-right: MaterialStyleMetrics.padding_16;
+                    spacing: MaterialStyleMetrics.spacing_8;
+                    MaterialText {
+                        text: Backend.message;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        style: MaterialTypography.body_medium;
+                        color: MaterialPalette.inverse_on_surface;
+                    }
+                    MaterialText { width: 24px; text: "×"; accessible-label: "Dismiss"; vertical-alignment: center; horizontal-alignment: center;
+                                   style: MaterialTypography.title_large; color: MaterialPalette.inverse_on_surface; }
+                }
+                TouchArea { clicked => { root.note-open = false; } }
             }
             Rectangle {
                 vertical-stretch: 1;
@@ -155,33 +188,9 @@ export component AppWindow inherits MaterialWindow {
                     accessible-label: root.fab-text;
                     clicked => { root.fab-clicked(); }
                 }
-                // M3 snackbar: the latest result for four seconds
-                snackbar := Rectangle {
-                    property <int> serial: Backend.message-serial;
-                    changed serial => { self.opacity = 1; snack-timer.running = false; snack-timer.running = true; }
-                    x: (parent.width - self.width) / 2;
-                    y: parent.height - self.height - (root.wide ? MaterialStyleMetrics.padding_16 : 88px);
-                    width: min(parent.width - 2 * MaterialStyleMetrics.padding_16, 560px);
-                    height: snack-text.preferred-height + 2 * MaterialStyleMetrics.padding_14;
-                    opacity: 0;
-                    visible: self.opacity > 0;
-                    border-radius: MaterialStyleMetrics.border_radius_4;
-                    background: MaterialPalette.inverse_surface;
-                    animate opacity { duration: 150ms; }
-                    snack-text := MaterialText {
-                        x: MaterialStyleMetrics.padding_16;
-                        width: parent.width - 2 * MaterialStyleMetrics.padding_16;
-                        text: Backend.message;
-                        wrap: word-wrap;
-                        style: MaterialTypography.body_medium;
-                        color: MaterialPalette.inverse_on_surface;
-                    }
-                    snack-timer := Timer { interval: 4s; running: false; triggered => { snackbar.opacity = 0; self.running = false; } }
-                    TouchArea { clicked => { snackbar.opacity = 0; } }
-                }
             }
-            if !root.wide : BottomBar {
-                short: root.short;
+            if !root.wide && !root.short : BottomBar {
+                short: false;
                 items: root.nav;
                 current-index: root.page;
                 index-changed(i) => { root.page = i; }

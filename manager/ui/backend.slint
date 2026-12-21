@@ -66,6 +66,8 @@ export global Backend {
     in property <[PropEntry]> props;
     in property <[ServiceEntry]> autofill-services;  // the installed apps with an autofill service
     in property <[ServiceEntry]> credential-providers;  // the installed apps with a credential provider (Credential Manager, passkeys)
+    in-out property <string> service-query;       // the Autofill tab's search text (applied in C++ to both lists, like app-query)
+    callback service-filter-changed();
     in property <string> autofill-service-setting;  // the chosen autofill service (`apklayer settings` autofill-service): "" none, else a package
     in property <string> credential-provider-setting;  // the chosen credential provider (credential-provider)
     in property <[InfoEntry]> status;
