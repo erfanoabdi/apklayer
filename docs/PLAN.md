@@ -12,7 +12,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
-- x11 on a real KDE X11 desktop at 200 %: weston's x11 backend shows the desktop but not the app window (12to11 fine); find out why (KWin compositing? weston at 100 % output).
 - Drag and drop: desktop -> app works; hover feedback (DRAG_LOCATION before the drop) and app -> desktop drags are not done.
 - X11: 150 % untried on a real 150 % desktop; a hub dialog's owner app is guessed (HubInstallDialog should name it), untried in mobile style.
 - Ubuntu Touch haydn: release the camera/codec libs (av 0001-0009); X23 recheck (also its codec list with the CLI's `ro.media.xml_variant.` copy).

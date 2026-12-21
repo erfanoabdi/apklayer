@@ -2,6 +2,7 @@
 
 #include "stack.h"
 
+#include <algorithm>
 #include <sstream>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -34,6 +35,8 @@ std::string nestedDir(const Layout& l) { return join(l.runtimeHome, "apklayer-ne
 std::string x11Socket(const Layout& l) { return join(nestedDir(l), "wayland-0"); }
 std::string westonSocket(const Layout& l) { return join(nestedDir(l), "wl"); }
 std::string nestedSocket(const Layout& l) { return listening(x11Socket(l)) ? x11Socket(l) : westonSocket(l); }
+int xftDpi();
+int windowScale();
 std::string requested() { return getenvOr("APKLAYER_BACKEND", "auto"); }
 
 // In order of preference: 12to11 makes each Wayland window a real X window under the desktop's window manager (packaged only in the AUR: found on
@@ -50,7 +53,11 @@ std::vector<std::vector<std::string>> compositorCommands(const std::string& own)
             if (dir.empty() || !isExecutable(join(dir, name))) continue;
             std::vector<std::string> argv = {join(dir, name)};
             if (name == "weston") {
-                argv.insert(argv.end(), {"--backend=x11", "--socket=wl", "--width=1280", "--height=800", "--idle-time=0", "--no-config"});
+                // the output follows the desktop's whole window scale (Xft DPI, 192 = 200 %), else the app is drawn at 100 % in a small box; the X window is
+                // physical pixels, so the logical size stays 1280x800 at 100 % and 1100x720 above (fits a 3072x1920 screen at 200 %)
+                int scale = windowScale();
+                argv.insert(argv.end(), {"--backend=x11", "--socket=wl", "--width=" + std::to_string((scale > 1 ? 1100 : 1280) * scale),
+                                         "--height=" + std::to_string((scale > 1 ? 720 : 800) * scale), "--scale=" + std::to_string(scale), "--idle-time=0", "--no-config"});
                 if (renderer == "gl" || renderer == "pixman") argv.push_back("--renderer=" + renderer);
             }
             found.push_back(argv);
@@ -99,6 +106,14 @@ int xftDpi() {
     for (std::string line; std::getline(conf, line);)
         if (line.rfind("Xft/DPI ", 0) == 0) return atoi(line.c_str() + 8) / 1024;
     return 0;
+}
+
+// The desktop's whole window scale: XSETTINGS Gdk/WindowScalingFactor (KDE X11), else Xft DPI / 96 rounded; 1 when unknown.
+int windowScale() {
+    std::stringstream conf(readFile(join(getenvOr("HOME", ""), ".config/xsettingsd/xsettingsd.conf")).value_or(""));
+    for (std::string line; std::getline(conf, line);)
+        if (line.rfind("Gdk/WindowScalingFactor ", 0) == 0) return std::max(1, atoi(line.c_str() + 24));
+    return std::max(1, (xftDpi() + 48) / 96);
 }
 
 bool startNested(const Layout& l) {
