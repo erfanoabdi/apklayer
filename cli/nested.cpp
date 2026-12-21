@@ -87,6 +87,7 @@ std::string displayBackend(const Layout& l) {
     if (wayland || want == "wayland" || !x) return chosen = listening(waylandSocket(l)) ? "wayland" : "none";
     if (!startNested(l)) return chosen = "none";
     setenv("WAYLAND_DISPLAY", nestedSocket(l).c_str(), 1);
+    setenv("APKLAYER_XCLIP", "1", 0);  // APKLAYER_XCLIP=0 turns it off;  // the shell bridges the X CLIPBOARD (bridge/shell/xclip.c): weston's x11 backend does not
     return chosen = "nested";
 }
 

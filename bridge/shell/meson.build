@@ -5,6 +5,8 @@ cairo_dep = dependency('cairo', required: host_machine.system() == 'linux')
 xkb_dep = dependency('xkbcommon', required: host_machine.system() == 'linux')
 wl_cursor_dep = dependency('wayland-cursor', required: host_machine.system() == 'linux')
 scanner = find_program('wayland-scanner', required: host_machine.system() == 'linux')
+xcb_deps = [dependency('xcb', required: false), dependency('xcb-xfixes', required: false)]  # the X CLIPBOARD bridge of the nested route (xclip.c)
+xcb_ok = xcb_deps[0].found() and xcb_deps[1].found()
 gio_shell_dep = dependency('gio-2.0', required: host_machine.system() == 'linux')  # Maliit's D-Bus: the on-screen keyboard of Lipstick and Lomiri (maliit.c)
 if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo_dep.found() and scanner.found() and gio_shell_dep.found()
   protodir = wl_protos_dep.get_variable(pkgconfig: 'pkgdatadir')
@@ -69,9 +71,9 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
       dependencies: [cairo_dep, gio_shell_dep, wl_client_dep, wl_cursor_dep, xkb_dep, meson.get_compiler('c').find_library('m')], link_args: ['-Wl,--unresolved-symbols=ignore-all']),
     suite: 'shell', timeout: 30)  # WM_AUTO by session and panel (issue #8), meson test -C b --suite shell
   executable('apklayer-shell',
-    ['main.c', 'client.c', 'window.c', 'geometry.c', 'pointer.c', 'pointerlock.c', 'keyboard.c', 'registry.c', 'clipboard.c', 'clipboard_rich.c', 'textinput.c', 'touch.c', 'decor.c', 'decor_draw.c', 'navbar.c', 'mobile.c', 'appinfo.c', 'dmabuf.c', 'dmabuf_shm.c', 'feedback.c', 'splash.c', 'vsync.c', 'testinput.c', 'activation.c', 'decoration.c', 'wlegl.c', 'wlshell.c', 'maliit.c', 'tablet.c', 'gamepad.c', 'keymap.c', 'keymap_edit.c', 'keymap_overlay.c', 'perf.c', 'sharpen_win.c', 'framegen.c', 'framegen_clock.c', sharpen_src, generated],
-    dependencies: [dependency('threads'), cairo_dep, gio_shell_dep, wl_client_dep, wl_cursor_dep, xkb_dep, sharpen_deps, meson.get_compiler('c').find_library('m')],  # hypot (splash.c): glibc 2.39 (Ubuntu 24.04) does not pull libm in by itself
-    c_args: ['-Werror=incompatible-pointer-types', '-Werror=implicit-function-declaration', sharpen_args],
+    ['main.c', 'client.c', 'window.c', 'geometry.c', 'pointer.c', 'pointerlock.c', 'keyboard.c', 'registry.c', 'clipboard.c', 'clipboard_rich.c', 'xclip.c', 'textinput.c', 'touch.c', 'decor.c', 'decor_draw.c', 'navbar.c', 'mobile.c', 'appinfo.c', 'dmabuf.c', 'dmabuf_shm.c', 'feedback.c', 'splash.c', 'vsync.c', 'testinput.c', 'activation.c', 'decoration.c', 'wlegl.c', 'wlshell.c', 'maliit.c', 'tablet.c', 'gamepad.c', 'keymap.c', 'keymap_edit.c', 'keymap_overlay.c', 'perf.c', 'sharpen_win.c', 'framegen.c', 'framegen_clock.c', sharpen_src, generated],
+    dependencies: [dependency('threads'), cairo_dep, gio_shell_dep, wl_client_dep, wl_cursor_dep, xkb_dep, sharpen_deps, xcb_ok ? xcb_deps : [], meson.get_compiler('c').find_library('m')],  # hypot (splash.c): glibc 2.39 (Ubuntu 24.04) does not pull libm in by itself
+    c_args: ['-Werror=incompatible-pointer-types', '-Werror=implicit-function-declaration', sharpen_args] + (xcb_ok ? ['-DHAVE_XCB'] : []),
     override_options: ['cpp_std=c++20'],
     install: true, install_dir: pkg_lib / 'bridge/shell')
 endif
