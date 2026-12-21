@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Drag and drop from the desktop into an app on a real Wayland compositor (GNOME's Mutter): wl_data_device's own drag source (a GTK3 Wayland client,
+tests/vm/dnd-source.py) -> the shell -> Android's DragEvent, with no 12to11 (dnd.py is the X11 route). Real pointer input (uinput) on the desktop, so it
+runs alone. Super+Left / Super+Right tile the source and the app into the screen's halves: no window geometry is needed, boxes and targets are fractions
+of the screen (the top panel is ~4 %). Same checks as dnd.py. Needs python3-gi with Gtk 3, GNOME's tiling shortcuts."""
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import struct
+import tempfile
+import threading
+import time
+import zlib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
+import instance  # noqa: E402  (changes into the repo root)
+
+if subprocess.run([sys.executable, '-c', 'import gi'], capture_output=True).returncode: sys.exit('SKIP needs python3-gi')
+ENV = dict(instance.ENV, APKLAYER_RUNTIME_DEBUG='1', APKLAYER_DEBUG_INPUT='1', APKLAYER_JOPTS='-Dapklayer.runms=120000')
+SHELL_LOG = Path(instance.LOGDIR) / 'shell.log'
+seen, src_out = [], []
+procs = []
+tmp = Path(tempfile.mkdtemp(prefix='apklayer-dnd-'))
+KEY_LEFT, KEY_RIGHT = 105, 106
+
+
+def until(what, cond, timeout=20):
+    end = time.monotonic() + timeout
+    while not cond():
+        assert time.monotonic() < end, 'timeout: ' + what
+        time.sleep(0.2)
+
+
+def png():
+    w = 64
+    raw = b''.join(b'\0' + os.urandom(w * 3) for _ in range(w))
+
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, w, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
+
+
+def log():
+    return SHELL_LOG.read_text(errors='replace') if SHELL_LOG.exists() else ''
+
+
+def pump(proc, into):
+    threading.Thread(target=lambda: [into.append(l.rstrip()) for l in proc.stdout], daemon=True).start()
+
+
+def drag(box, down, expect):
+    """From the source's box (0 text, 1 file, 2 png; the left half) to the app (the right half), `down` of the screen's height; then a line of the app with `expect`."""
+    enters, mark = log().count('dnd enter'), len(seen)
+    y0 = 40 + 960 * (2 * box + 1) // 6
+    instance.keys('drag:250,%d,750,%d' % (y0, 40 + int(960 * down)))
+    until('the drag entering the app', lambda: log().count('dnd enter') > enters, 5)
+    until('the app logging ' + expect, lambda: any(expect in l for l in seen[mark:]), 10)
+
+
+try:
+    instance.stop()
+    assert subprocess.run(['sh', '-c', 'loginctl show-session $(loginctl show-user $(id -u) --value -p Display) --value -p LockedHint'], capture_output=True, text=True).stdout.strip() != 'yes', 'the desktop is locked'
+    app = subprocess.Popen(['bin/apklayer', 'run', 'hello.drop'], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    procs.append(app)
+    pump(app, seen)
+    until('hello-drop ready', lambda: any('[hello-drop] ready' in l for l in seen), 90)
+    time.sleep(2)
+    instance.keys('combo:super+%d' % KEY_RIGHT)  # the new window has the focus: the right half
+    data = tmp / 'a file.bin'
+    data.write_bytes(os.urandom(70000))
+    image = tmp / 'image.png'
+    image.write_bytes(png())
+    source = subprocess.Popen([sys.executable, 'tests/vm/dnd-source.py', str(data), str(image)], env=dict(ENV, GDK_BACKEND='wayland', GDK_SCALE='1'),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    procs.append(source)
+    pump(source, src_out)
+    until('the drag source window', lambda: 'source ready' in src_out, 20)
+    time.sleep(1)
+    instance.keys('abs:500,500', 'click', 'combo:super+%d' % KEY_LEFT)  # a click on the source (centred, above the app) focuses it: the left half
+    time.sleep(1.5)  # the tiling animation and the apps' resize
+    drag(0, 0.25, 'item 0 text=dragged text')
+    print('PASS desktop text -> OnDragListener', flush=True)
+    drag(1, 0.25, 'len=70000 sha=' + hashlib.sha1(data.read_bytes()).hexdigest())
+    print('PASS desktop file -> content Uri with the same bytes', flush=True)
+    b = image.read_bytes()
+    drag(2, 0.25, 'type=image/png len=%d sha=%s' % (len(b), hashlib.sha1(b).hexdigest()))
+    print('PASS desktop PNG -> content Uri with the same bytes', flush=True)
+    drag(0, 0.75, '[hello-drop] edit=dragged text')
+    print('PASS desktop text -> EditText (no listener)', flush=True)
+finally:
+    instance.stop()
+    for p in reversed(procs):
+        p.terminate()
+    for p in procs:
+        try: p.wait(5)
+        except subprocess.TimeoutExpired: p.kill()
+    shutil.rmtree(tmp, ignore_errors=True)
+    instance.assert_clean()
+    print('\n'.join(l for l in seen if 'hello-drop' in l or 'apklayer] drop' in l)[-2000:])
+    print('\n'.join(l for l in log().splitlines() if 'dnd' in l)[-1000:])

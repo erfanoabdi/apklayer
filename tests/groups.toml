@@ -975,6 +975,11 @@ run = ["python3 -u tests/vm/x11.py"]
 apps = ["hello-drop"]
 run = ["python3 -u tests/vm/dnd.py"]
 
+[dnd-wayland]  # the same drops from a Wayland drag source (GTK3, wl_data_device) on the desktop compositor, no 12to11 (docs/X11.md); real pointer input: Super+Left/Right tile the two windows
+apps = ["hello-drop"]
+run = ["python3 -u tests/vm/dnd-wayland.py"]
+alone = true
+
 [vdisplay]
 # DisplayManager.createVirtualDisplay made real (HostVirtualDisplays, display_runtime.c): a Presentation on a VirtualDisplay over an ImageReader's Surface, its colour read back (docs/ANDROID-AUTO.md)
 apps = ["hello-vdisplay"]
