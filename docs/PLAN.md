@@ -12,9 +12,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
-- MacBook x86_64 2026-12-21: hello.encsurface encodes 20-25 of 90 canvas frames (arm64 VMs: 90; a 33 ms pace did not help).
-- MacBook (KDE 150 %) 2026-12-21: injected clicks do not answer hub dialogs (permissions, android-auto-usb attach offer); cause unknown, real clicks unchecked.
-- MacBook 2026-12-21: gles1 triangle not drawn (red centre) on Intel and AMD, also with the pre-wgpu EGL/Vulkan libraries (passed there before 2026-12-15).
+- MacBook x86_64 2026-12-21: hello.encsurface encodes 20-25 of 90 canvas frames, 45 of 90 with 150 ms between posts, 0 from its VirtualDisplay (arm64 VMs: 90); lost before the encoder or in it (Codec2 InputSurface), not traced.
+- MacBook 2026-12-21: android-auto-usb: AARE's "Trust this head unit" tap does not pin (second session still refused); in one run the card only showed after the app was started again (TCP group android-auto passes the same step).
 - videoview passes on the MacBook with APKLAYER_GPU=renderD129 (AMD LINEAR path, 2026-12-16); the test does not assert which GPU ran.
 - Frame generation: first picture of a pair 13-15 ms at 1080p is GPU work (ZeroFG 6 + GL passes 3-4 + CPU 2 ms); only a cheaper flow would shrink it.
 - 25 stale dbus-daemon sessions on the MacBook (owner's).
