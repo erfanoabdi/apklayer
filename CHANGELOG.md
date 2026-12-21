@@ -40,6 +40,8 @@
 ## 2026-12-21: drag and drop on a Wayland compositor (group dnd-wayland)
 - tests/vm/dnd-wayland.py: GTK3 Wayland drag source (dnd-source.py, wl_data_device, no 12to11) on Parallels' GNOME/Mutter; real uinput pointer, Super+Left/Right tile source and app, so no window geometry is needed. Text, 70000-byte file, PNG (same sha1) on a listener, text into an EditText: all PASS, 3 runs. No shell bug found; group is `alone`.
 - Parallels run (tree ~/apklayer-pardnd, `-j 2`, no audio): PASS android-auto, android-auto-touch, android-auto-usb, input, input-lang, webview-input, x11, permissions, gles1, view, webview; clipboard-rich FAILED once under load (60 s app clock ran out) and PASSED alone; gpu SKIP (no uibench app), dnd SKIP (no 12to11 there).
+## 2026-12-21: wired Android Auto on the Ubuntu Touch phone
+- `apklayer-aoa`: f_accessory in the port's own gadget on Android kernels, restore on any daemon end, UDC selection and unbind fixes. Ran on haydn over a real cable to decoded video; `tests/vm/aoa-gadget.py` (FunctionFS path) PASS on Parallels. Details and open points: docs/ANDROID-AUTO.md "Wired on a real cable".
 
 ## 2026-12-21: drag and drop from the desktop into app windows
 - `wl_data_device` enter/drop (bridge/shell/clipboard.c) reuse the clipboard's reader (text, HTML, image, uri-list; files copied in); the shell answers COPY only and sends MSG_DROP 131; the host (HostDrop.java, HostClipboard.read shared with the selection) dispatches DRAG_STARTED, LOCATION, DROP, ENDED at the drop point. A drop is read apart from the selection: selection changes and focus pushes wait for it.
