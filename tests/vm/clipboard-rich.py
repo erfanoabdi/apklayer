@@ -251,8 +251,13 @@ try:
 
     # the other way: the desktop's 5 MB HTML and 17 MB image never reach the app; the next clip is the text alone
     mark = len(history)
-    copy('text/html', b'<p>' + b'0123456789abcdef' * (5 << 16))
-    copy('image/png', b'\x89PNG' + bytes(17 << 20))
+    for mime, body in (('text/html', b'<p>' + b'0123456789abcdef' * (5 << 16)), ('image/png', b'\x89PNG' + bytes(17 << 20))):
+        offers = lambda: (Path(instance.LOGDIR) / 'shell.log').read_text(errors='replace').count('clipboard selection offered')
+        before, end = offers(), time.monotonic() + 20  # wl-copy reads all of stdin before it takes the selection: a later copy must not overtake it
+        copy(mime, body)
+        while offers() == before:  # not wl-paste: on GNOME its popup takes the focus wl-copy needs
+            assert time.monotonic() < end, mime + ' never became the selection'
+            selector.select(0.2)
     copy('text/plain;charset=utf-8', b'after-big-' + NONCE)
     got = wait('app', 'text=after-big-' + NONCE.decode())
     assert 'html=null' in got and 'image=' not in got, got
