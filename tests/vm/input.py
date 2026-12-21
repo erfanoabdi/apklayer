@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real widget typing, clipboard and IBus -> Mutter -> proxied text-input-v3. On KDE: typing and clipboard on the session's KWin;
-the IME step only where an IBus daemon runs (its engine is IBus; fcitx5 desktops skip it)."""
+the IME step with a test engine where an IBus daemon runs, with fcitx5's pinyin where fcitx5 is KWin's input method (kwinrc [Wayland] InputMethod) and
+has pinyin in its profile, else skipped."""
 import gi
 gi.require_version('IBus', '1.0')
 from gi.repository import IBus, Gio
@@ -46,8 +47,18 @@ if ime:
             layout, _, variant = name.partition('+')
             prefix = 'xkb:' + layout + ':' + variant + ':'
             previous = next(e.get_name() for e in bus.list_engines() if e.get_name().startswith(prefix))
-else:
-    print('SKIP ime (no IBus daemon)', flush=True)
+def fcitx(*args):
+    return subprocess.run(['fcitx5-remote', *args], env=ENV, capture_output=True, text=True).stdout.strip()
+
+
+# fcitx5 as KWin's Wayland input method (KWin starts the launcher): its pinyin engine composes; else it gets nothing over text-input-v3
+pinyin = False
+if not ime and KDE and subprocess.run(['pgrep', '-f', '^/usr/libexec/fcitx5-wayland-launcher'], capture_output=True).returncode == 0:
+    group = lambda method, *a: subprocess.run(['gdbus', 'call', '--session', '-d', 'org.fcitx.Fcitx5', '-o', '/controller', '-m', 'org.fcitx.Fcitx.Controller1.' + method, *a],
+                                             env=ENV, capture_output=True, text=True).stdout
+    pinyin = "'pinyin'" in group('InputMethodGroupInfo', group('CurrentInputMethodGroup').split("'")[1])
+if not ime and not pinyin:
+    print('SKIP ime (no IBus daemon, fcitx5 is not KWin\'s input method with pinyin)', flush=True)
 # ticks are on the app's clock: each step's real input (a uinput call is ~2 s) must be done before the next tick
 steps = [(1000, 1), (4000, 2), (6000, 3), (9000, 4), (12000, 5),
          (13000, 6), (16000, 0), (17000, 7), (20000, 8), (22000, 9)]
@@ -168,9 +179,21 @@ try:
                     assert paste() == b'android-copy', 'Android selection did not reach host'
                     checks.add('android-clipboard')
                     if ime: assert bus.set_global_engine('apklayer-test'), 'could not select test IME'
-                elif 'script: hover:6,0' in line and ime:
+                elif 'script: hover:6,0' in line and (ime or pinyin):
                     x, y = locate(96)
-                    keys(f'abs:{x},{y}', 'click', 'combo:ctrl+30', 'key:49', 'key:23', 'key:57')
+                    # the test engine composes on n, i, space; pinyin needs the word: n i h a o space
+                    word = [49, 23, 35, 30, 24, 57] if pinyin else [49, 23, 57]
+                    keys(f'abs:{x},{y}', 'click', 'combo:ctrl+30')
+                    if pinyin:
+                        fcitx('-s', 'pinyin')
+                        fcitx('-o')
+                    keys(*[f'key:{k}' for k in word])
+                elif 'script: hover:7,0' in line and pinyin:
+                    assert '[hello-input] text=你好' in '\n'.join(seen), 'fcitx5 pinyin commit did not reach field'
+                    checks.add('ime')
+                    fcitx('-c')
+                    x, y = locate(296)
+                    keys(f'abs:{x},{y}', 'click')
                 elif 'script: hover:7,0' in line and ime:
                     assert '[hello-input] text=你好' in '\n'.join(seen), 'real IME commit did not reach field'
                     assert 'ENGINE committed 你好' in '\n'.join(seen), 'IBus did not process real input'
@@ -186,11 +209,13 @@ try:
                     checks.add('long-clipboard')
                 elif 'script: hover:9,0' in line:
                     instance.capture('verified input', 'hello.input')  # the window's own picture
-    assert len(checks) == (5 if ime else 4), checks
+    assert len(checks) == (5 if ime or pinyin else 4), checks
     shell = Path(LOGDIR + '/shell.log').read_text(errors='replace')
     assert '[shell] text input enabled' in shell, 'proxied field did not enable text-input-v3'
-    print('PASS real typing, host/app clipboard, 20KB transfer' + (' and IBus preedit/commit' if ime else ' (IME skipped)') + ' through proxy', flush=True)
+    print('PASS real typing, host/app clipboard, 20KB transfer' + (' and IBus preedit/commit' if ime else ' and fcitx5 pinyin' if pinyin else ' (IME skipped)') + ' through proxy', flush=True)
 finally:
+    if pinyin:
+        fcitx('-c')
     if ime:
         print('RESTORE IBus ' + previous, flush=True)
         bus.set_global_engine(previous)
