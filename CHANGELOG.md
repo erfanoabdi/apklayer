@@ -1,3 +1,6 @@
+## 2026-12-21: the Chromium 162 WebView as a supported opt-in (docs/WEBGPU.md "Supported switch"); group `webview-162`
+- `apklayer setup --webview 162|default` (cli/webview.cpp): downloads the snapshot zip of this CPU from Chromium's snapshot bucket (sha256 in data/downloads.json), installs its SystemWebView.apk as the system app `com.android.webview`; `default` uninstalls it and installs the runtime's webview.apk again.
+- Group `tests/vm/webview162.py`: switch, `webview` (Chrome/162), `webgpu` (adapter + device; compute PASS, or SKIP where the host GL is below ES 3.1), switch back.
 ## 2026-12-21: wireless Android Auto (docs/ANDROID-AUTO.md "Wireless"); group `android-auto-wireless`
 - Hub ACL broadcasts from BlueZ, device UUIDs/isConnected shadows, WifiNetworkSpecifier joins through the hub (`HubWifi`: nmcli, or `APKLAYER_WIFI=test` loopback), `tests/vm/aaw_car.py` (bumble car on /dev/vhci).
 - Parallels: `android-auto-wireless` PASS (pairing, SDP UUID, RFCOMM WPP, WifiInfo, join, TCP 5288, protocol 1.7, video, non-black frame). nmcli route untested.

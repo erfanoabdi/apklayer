@@ -21,8 +21,10 @@ def run(*args):
 def es_version():
     """(major, minor) of the host's OpenGL ES (GBM platform, the one apps draw on), None when eglinfo cannot say."""
     if not shutil.which('eglinfo'): return None
-    out = run('eglinfo', '-p', 'gbm')[1]
-    found = re.findall(r'OpenGL ES profile version string: OpenGL ES (\d+)\.(\d+)', out)
+    found = []
+    for args in (('-p', 'gbm'), ()):
+        found = re.findall(r'OpenGL ES profile version(?: string)?: OpenGL ES (\d+)\.(\d+)', run('eglinfo', *args)[1])
+        if found: break
     return min((int(a), int(b)) for a, b in found) if found else None
 
 

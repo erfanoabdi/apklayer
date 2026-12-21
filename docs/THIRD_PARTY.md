@@ -79,6 +79,7 @@ A commercial license can only cover code the licensor owns or that is permissive
 | GStreamer (media bridge) | LGPL-2.1+ | OK if dynamically linked/used as a separate process; do not statically link |
 | JDK 21 | GPLv2 + Classpath Exception | OK for running apps on it; bundling (Flatpak/AppImage) needs its legal notices |
 | Chromium WebView APK | BSD-style plus many third-party notices | OK; include the APK's own notices if redistributed (unverified) |
+| Chromium 162 snapshot WebView (`SystemWebView.apk` of `Android_Arm64/1778699` and `AndroidDesktop_x64/1778696` in `storage.googleapis.com/chromium-browser-snapshots`; `apklayer setup --webview 162`, pinned by sha256 in `data/downloads.json`) | Chromium: BSD-3-Clause plus third-party notices | Downloaded on the user's request from Google's bucket, never bundled or mirrored by apklayer; Google can purge snapshots, then the download fails (docs/WEBGPU.md) |
 | deps.lock (guava, ASM, icu4j, snakeyaml, jspecify, Conscrypt, BouncyCastle, androidx.test, Android SDK `android.jar`) | Apache-2.0 / BSD-3 / MIT / ICU / Android SDK terms (`android.jar` stubs are under the SDK license, not Apache: check before bundling) | OK except the SDK jar question |
 | Android apps users run (UiBench is AOSP, corpus F-Droid APKs, Modern Combat 3, WhatsApp) | their own | Not part of apklayer. Do not redistribute corpus or game APKs/data with the repo; `tests/corpus/shots` logs are only logs |
 

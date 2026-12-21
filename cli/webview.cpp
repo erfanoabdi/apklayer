@@ -48,9 +48,10 @@ std::string installWebview(const Layout& layout, const Instance& instance, const
         unlink(zip.c_str());
     } else {
         std::string src = getenvOr("APKLAYER_WEBVIEW_APK", manager::runtimeRoot() + "/current/system-apps/webview.apk");
-        if (!exists(src)) {  // a source tree's prebuilts keep it split
-            const std::string dir = getenvOr("APKLAYER_PREBUILTS", "") + (manager::cpuNames()[0] == "arm64" ? "/arm64" : "/x86_64") + "/system-apps/webview.apk";
-            if (sh("cat \"$0\".part??? > \"$1\"", dir, apk) != 0) error = "No shipped webview.apk (APKLAYER_WEBVIEW_APK=<file> names one)";
+        if (!exists(src)) {  // a source tree's prebuilts: the file, or its split parts
+            const std::string pre = getenvOr("APKLAYER_PREBUILTS", "") + (manager::cpuNames()[0] == "arm64" ? "/arm64" : "/x86_64") + "/system-apps/webview.apk";
+            if (exists(pre) ? sh("cp \"$0\" \"$1\"", pre, apk) != 0 : sh("cat \"$0\".part??? > \"$1\"", pre, apk) != 0)
+                error = "No shipped webview.apk (APKLAYER_WEBVIEW_APK=<file> names one)";
         } else if (sh("cp \"$0\" \"$1\"", src, apk) != 0) error = "Could not copy " + src;
         // a downgrade is refused by install: the 162 provider goes first
         if (error.empty()) cliRun(layout, instance, {"uninstall", "com.android.webview"});
