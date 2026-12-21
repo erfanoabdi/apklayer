@@ -36,6 +36,12 @@
 - Camera open: every capture request is refused, the HAL logs "tag type -1, type 0" (a byte tag it does not know). Skipping ZOOM_METHOD in the template did not help. Open.
 - Build log (server, `gsi_arm64 userdebug`, `flock m libcodec2_client libapklayer_cameraserver`, incremental, nothing removed): BUILDEXIT 0, `~/los24-build-uthaydn3.log`. Added `vendor/apklayer-wgpu/hals/camera/services` (copy; vendor/apklayer is hidden by `.find-ignore`). out/ libcodec2_client.so now differs from deps/android-tree-files.lock.
 
+## 2026-12-21: manager pages instead of scrolls
+- The dark box over pages in the screenshots was the snackbar: the host's installed apklayer 0.4.7 has no `config` command and printed its usage, whose last line the manager showed. `summary()` (common/proc.cpp) now says "This apklayer command line tool is older than the manager" for a usage dump.
+- Lists of known size are paged (`PagerBar`, widgets.slint; page size from the page's height): Apps (with a search field and the Installed/System filters, applied in C++ by `applyAppFilter` since Slint has no substring test; an Add-ons chip shows the add-ons), Instances (GPU in a tab), Device, Properties rows, Settings options, Hardware (one domain per page). Properties and Settings are split into tabs (Props, Theme, Window, Autofill; Data, Options).
+- `viewport-width` is the ScrollView's `visible_width`: its own width is 6 px wider than the flickable (the scrollbar), which cut the right edge of cards and switches.
+- Still scrolls (kept as a net, content of unknown size): permissions and app-info lists, Add-ons, the Data tab, Theme/Window/Autofill cards on very short windows, a tall hardware domain.
+
 ## 2026-12-21: manager fits every screen width, per-app page in sections
 - Cause: the chip rows were HorizontalLayouts of buttons; their summed minimum width made the scroll content wider than the window (cards, text and buttons ran past the right edge on the phone). `ChoiceRow` (widgets.slint) replaces them: equal cells, as many per line as fit (width from `Metrics.content-width`, set by AppWindow), lines balanced; the autofill/credential lists are full-width buttons; every ScrollView has `viewport-width: self.width`.
 - The per-app page is a fixed header and section tabs (General, Display, Upscale, Perms, Info, Config) instead of one long scroll.

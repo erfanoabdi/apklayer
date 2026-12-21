@@ -1,5 +1,5 @@
 // Small pieces the pages share: a Material 3 list item with a leading picture and trailing actions, a page frame with a top app bar.
-import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, StateLayerArea, Icon, NavigationItem } from "@material";
+import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, StateLayerArea, Icon, NavigationItem, TonalButton } from "@material";
 
 // M3 list item: 56 dp (one line) / 72 dp (two lines); leading icon (tinted) or picture (an app icon, untinted); trailing slot
 export component Row {
@@ -249,5 +249,36 @@ export component ChoiceRow inherits Rectangle {
             overflow: elide;
         }
         TouchArea { enabled: root.enabled; clicked => { if !parent.on { root.chosen(parent.value); } } }
+    }
+}
+
+// Pages of a list of known size instead of a scroll: `first` is the index of the page's first item, `per-page` how many fit. Shown only when
+// there is more than one page; `title` (when set) names the page instead of "a-b of N".
+export component PagerBar inherits Rectangle {
+    in property <int> count;
+    in property <int> per-page: 1;
+    in-out property <int> page;
+    in property <string> title;
+    out property <int> pages: max(1, Math.ceil(root.count / max(1, root.per-page)));
+    out property <int> first: min(root.page, root.pages - 1) * max(1, root.per-page);
+    in property <bool> always;
+    out property <bool> needed: root.pages > 1 || root.always;
+    changed pages => { if root.page >= root.pages { root.page = root.pages - 1; } }
+    height: root.needed ? 48px : 0px;
+    visible: root.needed;
+    HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        TonalButton { text: "‹"; accessible-label: "Previous page"; enabled: root.page > 0; clicked => { root.page = root.page - 1; } }
+        MaterialText {
+            width: 180px;
+            text: root.title != "" ? root.title : (root.first + 1) + "–" + min(root.count, root.first + root.per-page) + " of " + root.count;
+            style: MaterialTypography.label_large;
+            color: MaterialPalette.on_surface_variant;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        TonalButton { text: "›"; accessible-label: "Next page"; enabled: root.page < root.pages - 1; clicked => { root.page = root.page + 1; } }
     }
 }

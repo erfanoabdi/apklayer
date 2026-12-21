@@ -2,21 +2,22 @@
 // They are loaded when the instance's services start, so a change applies after a restart.
 import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, TonalButton, FilledButton, FilledCard } from "@material";
 import { Backend, AppIcons, PropEntry } from "backend.slint";
-import { Row, Tag, Heading, ChoiceRow } from "widgets.slint";
+import { Row, Tag, Heading, ChoiceRow, PagerBar } from "widgets.slint";
 
 export component PropsPage {
     callback edit(entry: PropEntry);
 
-    ScrollView {
-        viewport-width: self.width;
-        HorizontalLayout {
-            alignment: center;
-            VerticalLayout {
-                max-width: 840px;
-                padding: MaterialStyleMetrics.padding_16;
-                padding-bottom: 96px;
-                spacing: MaterialStyleMetrics.spacing_8;
-                alignment: start;
+    property <string> view: "Props";
+    // padding 32, tabs 56 (two lines on a phone: 104), the intro card ~150, pager 48, the FAB's room 80; rows are 72
+    property <int> per-page: max(1, Math.floor((root.height - 32px - 104px - 150px - 48px - 80px) / 72px));
+    VerticalLayout {
+        max-width: 840px;
+        padding: MaterialStyleMetrics.padding_16;
+        spacing: MaterialStyleMetrics.spacing_8;
+        ChoiceRow { labels: ["Props", "Theme", "Window", "Autofill"]; current: root.view; reserve: 32px; cap: 840px; min-cell: 80px; chosen(v) => { root.view = v; } }
+        if root.view == "Props" : VerticalLayout {
+            spacing: MaterialStyleMetrics.spacing_8;
+            alignment: start;
                 FilledCard {
                     VerticalLayout {
                         padding: MaterialStyleMetrics.padding_16;
@@ -33,6 +34,19 @@ export component PropsPage {
                         }
                     }
                 }
+                for p[pi] in Backend.props : VerticalLayout { if pi >= pager.first && pi < pager.first + root.per-page : Row {
+                    text: p.key;
+                    supporting-text: p.value + (p.live != "" && p.live != p.value ? "   (running: " + p.live + ")" : "");
+                    clicked => { root.edit(p); }
+                    if p.source == "instance" : Tag { text: "Override"; strong: true; }
+                } }
+        }
+        if root.view != "Props" : ScrollView {
+            viewport-width: self.visible_width;
+            VerticalLayout {
+                spacing: MaterialStyleMetrics.spacing_8;
+                alignment: start;
+                if root.view == "Theme" : VerticalLayout {
                 FilledCard {
                     VerticalLayout {
                         padding: MaterialStyleMetrics.padding_16;
@@ -44,6 +58,22 @@ export component PropsPage {
                             wrap: word-wrap;
                         }
                         ChoiceRow { labels: ["System","Light","Dark"]; values: ["","no","yes"]; current: Backend.night-setting; cap: 840px; chosen(v) => { Backend.set-setting("night", v); } }
+                    }
+                }
+                }
+                if root.view == "Window" : VerticalLayout {
+                    spacing: MaterialStyleMetrics.spacing_8;
+                FilledCard {
+                    VerticalLayout {
+                        padding: MaterialStyleMetrics.padding_16;
+                        spacing: MaterialStyleMetrics.spacing_12;
+                        MaterialText {
+                            text: "Window style of instance " + Backend.instance + ": mobile (maximized, a navigation bar with Back and Home, no title bar) or desktop (floating windows). Automatic is mobile on a phone or in a mobile shell; applied at once. A single app: apklayer settings set window-mode.<package> ...";
+                            style: MaterialTypography.body_medium;
+                            color: MaterialPalette.on_surface;
+                            wrap: word-wrap;
+                        }
+                        ChoiceRow { labels: ["Automatic","Mobile","Desktop"]; values: ["","mobile","desktop"]; current: Backend.window-mode-setting; cap: 840px; chosen(v) => { Backend.set-setting("window-mode", v); } }
                     }
                 }
                 FilledCard {
@@ -59,6 +89,9 @@ export component PropsPage {
                         ChoiceRow { labels: ["Automatic","On","Off"]; values: ["","on","off"]; current: Backend.navbar-setting; cap: 840px; chosen(v) => { Backend.set-setting("navbar", v); } }
                     }
                 }
+                }
+                if root.view == "Autofill" : VerticalLayout {
+                    spacing: MaterialStyleMetrics.spacing_8;
                 FilledCard {
                     VerticalLayout {
                         padding: MaterialStyleMetrics.padding_16;
@@ -101,26 +134,9 @@ export component PropsPage {
                         }
                     }
                 }
-                FilledCard {
-                    VerticalLayout {
-                        padding: MaterialStyleMetrics.padding_16;
-                        spacing: MaterialStyleMetrics.spacing_12;
-                        MaterialText {
-                            text: "Window style of instance " + Backend.instance + ": mobile (maximized, a navigation bar with Back and Home, no title bar) or desktop (floating windows). Automatic is mobile on a phone or in a mobile shell; applied at once. A single app: apklayer settings set window-mode.<package> ...";
-                            style: MaterialTypography.body_medium;
-                            color: MaterialPalette.on_surface;
-                            wrap: word-wrap;
-                        }
-                        ChoiceRow { labels: ["Automatic","Mobile","Desktop"]; values: ["","mobile","desktop"]; current: Backend.window-mode-setting; cap: 840px; chosen(v) => { Backend.set-setting("window-mode", v); } }
-                    }
-                }
-                for p in Backend.props : Row {
-                    text: p.key;
-                    supporting-text: p.value + (p.live != "" && p.live != p.value ? "   (running: " + p.live + ")" : "");
-                    clicked => { root.edit(p); }
-                    if p.source == "instance" : Tag { text: "Override"; strong: true; }
                 }
             }
         }
+        pager := PagerBar { count: root.view == "Props" ? Backend.props.length : 0; per-page: root.per-page; }
     }
 }

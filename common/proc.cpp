@@ -86,6 +86,7 @@ std::string summary(const Result& r) {
         line = text.substr(start, end - start);
         end = start > 0 ? start - 1 : 0;
     }
+    if (r.status != 0 && text.rfind("usage:", 0) == 0) return "This apklayer command line tool is older than the manager (unknown command)";  // its usage dump is no message
     if (line.rfind("apklayer: ", 0) == 0) line = line.substr(10);
     if (!line.empty()) line[0] = static_cast<char>(toupper(static_cast<unsigned char>(line[0])));
     return line.empty() ? (r.status == 0 ? "Done" : "Failed (status " + std::to_string(r.status) + ")") : line;

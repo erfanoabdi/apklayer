@@ -4,6 +4,7 @@
 import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, OutlinedCard, DropDownMenu, TextField, FilledButton,
          TonalButton, Icon, Switch } from "@material";
 import { Backend, AppIcons, HwDomain, HwOption } from "backend.slint";
+import { PagerBar } from "widgets.slint";
 
 // one option's field: follows its value (a chosen file) unless being typed into
 component OptionField {
@@ -189,19 +190,27 @@ component DomainCard {
 }
 
 export component HardwarePage {
-    ScrollView {
-        viewport-width: self.width;
-        init => { self.content_y = -Backend.scroll-y; }
-        HorizontalLayout {
-            alignment: center;
+    // one domain per page (the binder introduction first): each card is as tall as its options need
+    in-out property <int> index;
+    VerticalLayout {
+        max-width: 840px;
+        padding: MaterialStyleMetrics.padding_16;
+        spacing: MaterialStyleMetrics.spacing_8;
+        pager := PagerBar {
+            count: Backend.hardware.length + 1;
+            per-page: 1;
+            page <=> root.index;
+            title: root.index == 0 ? "Binder" : Backend.hardware[root.index - 1].title;
+            always: true;
+        }
+        ScrollView {
+            viewport-width: self.visible_width;
+            init => { self.content_y = -Backend.scroll-y; }
             VerticalLayout {
-                max-width: 840px;
-                padding: MaterialStyleMetrics.padding_16;
-                padding-bottom: 96px;
-                spacing: MaterialStyleMetrics.spacing_8;
                 alignment: start;
-                BinderRow { }  // the page's introduction, with the binder switch beside it
-                for d in Backend.hardware : DomainCard { domain: d; }
+                padding-bottom: 96px;
+                if root.index == 0 : BinderRow { }
+                for d[i] in Backend.hardware : VerticalLayout { if i + 1 == root.index : DomainCard { domain: d; } }
             }
         }
     }

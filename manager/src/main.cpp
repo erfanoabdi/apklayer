@@ -120,7 +120,7 @@ public:
             if (field(r, 0) == "gles-angle") angleMode = field(r, 3);
             else settings.push_back(r);
         }
-        auto apps = std::make_shared<slint::VectorModel<AppEntry>>();
+        allApps_.clear();
         for (const auto& r : s.apps) {
             AppEntry e{};  // value-initialized: the generated struct leaves its bools uninitialized
             e.package = slint::SharedString(field(r, 0));
@@ -140,13 +140,13 @@ public:
             }
             e.lite = (appMode.empty() ? mode : appMode) == kLiteMode;
             if (field(r, 0) == current_) b.set_current_app(e);
-            apps->push_back(e);
+            allApps_.push_back(e);
         }
         bool found = false;
         for (const auto& r : s.apps) found = found || field(r, 0) == current_;
         if (!found) current_.clear();
         b.set_has_current_app(!current_.empty());
-        b.set_apps(apps);
+        applyAppFilter();
         auto instances = std::make_shared<slint::VectorModel<InstanceEntry>>();
         bool running = false, binder = false;
         for (const auto& r : s.instances) {
@@ -307,6 +307,18 @@ public:
     }
 
 private:
+    // the Apps list: the user's filters (Installed, System, the search text) over every app, so a page of it is complete
+    void applyAppFilter() {
+        auto& b = ui_->global<Backend>();
+        auto lower = [](std::string t) { for (auto& c : t) c = static_cast<char>(tolower(static_cast<unsigned char>(c))); return t; };
+        std::string q = lower(std::string(b.get_app_query()));
+        auto apps = std::make_shared<slint::VectorModel<AppEntry>>();
+        for (const auto& e : allApps_)
+            if ((e.system ? b.get_show_system() : b.get_show_installed()) && (q.empty() || lower(std::string(e.label) + " " + std::string(e.package)).find(q) != std::string::npos)) apps->push_back(e);
+        b.set_apps(apps);
+    }
+    std::vector<AppEntry> allApps_;
+
     static std::shared_ptr<slint::VectorModel<InfoEntry>> info(const Rows& rows) {
         auto m = std::make_shared<slint::VectorModel<InfoEntry>>();
         for (const auto& r : rows) {
@@ -543,6 +555,7 @@ private:
         b.on_set_config([this](slint::SharedString pkg, slint::SharedString key, slint::SharedString value) {
             action("Saving", manager::configArgs(std::string(pkg), std::string(key), std::string(value)));
         });
+        b.on_apps_filter_changed([this] { applyAppFilter(); });
         b.on_select_app([this](slint::SharedString pkg) {
             current_ = std::string(pkg);
             auto& b = ui_->global<Backend>();

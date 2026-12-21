@@ -1,27 +1,19 @@
 // Instances: each an Android of its own (binder devices, /data, /storage, property store). Selecting one points every other page at it.
 import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, IconButton, OutlinedCard, Switch } from "@material";
 import { Backend, AppIcons } from "backend.slint";
-import { Row, Tag, Heading } from "widgets.slint";
+import { Row, Tag, Heading, ChoiceRow, PagerBar } from "widgets.slint";
 
 export component InstancesPage {
     callback confirm(kind: string, target: string);
 
-    ScrollView {
-        viewport-width: self.width;
-        HorizontalLayout {
-            alignment: center;
-            VerticalLayout {
-                max-width: 840px;
-                padding: MaterialStyleMetrics.padding_16;
-                padding-bottom: 96px;
-                spacing: MaterialStyleMetrics.spacing_8;
-                alignment: start;
-                MaterialText {
-                    text: "Every instance runs its own Android services, data and storage. Apps are installed once and run in the selected instance.";
-                    style: MaterialTypography.body_medium;
-                    color: MaterialPalette.on_surface_variant;
-                    wrap: word-wrap;
-                }
+    property <string> view: "Instances";
+    // padding 32, tabs 56, VPN row 72, pager 48, the FAB's room 80; rows are 72
+    property <int> per-page: max(1, Math.floor((root.height - 32px - (Backend.gpus.length > 1 ? 56px : 0px) - (Backend.vpn-text != "" ? 72px : 0px) - 48px - 80px) / 72px));
+    VerticalLayout {
+        padding: MaterialStyleMetrics.padding_16;
+        spacing: MaterialStyleMetrics.spacing_8;
+        alignment: start;
+        if Backend.gpus.length > 1 : ChoiceRow { labels: ["Instances", "GPU"]; current: root.view; reserve: 32px; cap: 840px; chosen(v) => { root.view = v; } }
                 if Backend.vpn-text != "" : Row {
                     text: "VPN is active in " + Backend.instance;
                     supporting-text: Backend.vpn-text;
@@ -29,32 +21,33 @@ export component InstancesPage {
                     clickable: false;
                     IconButton { icon: AppIcons.stop; tooltip: "Disconnect the VPN"; enabled: !Backend.busy; clicked => { Backend.disconnect-vpn(); } }
                 }
-                for inst in Backend.instances : Row {
-                    text: inst.id;
-                    supporting-text: (inst.running ? "Running" : "Stopped") + (inst.autostart ? " · always on" : "") + (inst.binder ? "" : " · kernel binder devices missing");
-                    icon: inst.binder ? AppIcons.layers : AppIcons.admin;
-                    selected: inst.id == Backend.instance;
-                    clicked => { Backend.select-instance(inst.id); }
-                    if inst.id == Backend.instance : Tag { text: "Selected"; strong: true; }
-                    if !inst.binder : IconButton { icon: AppIcons.admin; tooltip: "Set up binder devices"; clicked => { Backend.setup-binder(inst.id); } }
-                    // centred at M3's track size: in the row's layout directly it stretches to the row's height (a big circle)
-                    if inst.binder : VerticalLayout {
-                        alignment: center;
-                        Switch {
-                            width: MaterialStyleMetrics.size_52;
-                            height: MaterialStyleMetrics.size_32;
-                            checked: inst.autostart;
-                            enabled: !Backend.busy;
-                            accessible-label: "Always on: start " + inst.id + " at login and keep it up (background push, alarms)";
-                            checked-state-changed(on) => { Backend.set-autostart(inst.id, on); }
+        if root.view == "Instances" || Backend.gpus.length <= 1 : VerticalLayout {
+                    for inst[i] in Backend.instances : VerticalLayout { if i >= pager.first && i < pager.first + root.per-page : Row {
+                        text: inst.id;
+                        supporting-text: (inst.running ? "Running" : "Stopped") + (inst.autostart ? " · always on" : "") + (inst.binder ? "" : " · kernel binder devices missing");
+                        icon: inst.binder ? AppIcons.layers : AppIcons.admin;
+                        selected: inst.id == Backend.instance;
+                        clicked => { Backend.select-instance(inst.id); }
+                        if inst.id == Backend.instance : Tag { text: "Selected"; strong: true; }
+                        if !inst.binder : IconButton { icon: AppIcons.admin; tooltip: "Set up binder devices"; clicked => { Backend.setup-binder(inst.id); } }
+                        // centred at M3's track size: in the row's layout directly it stretches to the row's height (a big circle)
+                        if inst.binder : VerticalLayout {
+                            alignment: center;
+                            Switch {
+                                width: MaterialStyleMetrics.size_52;
+                                height: MaterialStyleMetrics.size_32;
+                                checked: inst.autostart;
+                                enabled: !Backend.busy;
+                                accessible-label: "Always on: start " + inst.id + " at login and keep it up (background push, alarms)";
+                                checked-state-changed(on) => { Backend.set-autostart(inst.id, on); }
+                            }
                         }
+                        if inst.running : IconButton { icon: AppIcons.stop; tooltip: "Stop"; clicked => { Backend.stop-instance(inst.id); } }
+                        if inst.id != "default" : IconButton { icon: AppIcons.delete; tooltip: "Remove"; enabled: !Backend.busy; clicked => { root.confirm("remove-instance", inst.id); } }
                     }
-                    if inst.running : IconButton { icon: AppIcons.stop; tooltip: "Stop"; clicked => { Backend.stop-instance(inst.id); } }
-                    if inst.id != "default" : IconButton { icon: AppIcons.delete; tooltip: "Remove"; enabled: !Backend.busy; clicked => { root.confirm("remove-instance", inst.id); } }
-                }
-                // the selected instance's GPU (several GPUs: iGPU + dGPU); a change restarts its Android services
-                // rows, not a menu: every choice is on screen (and reachable by the scripted input of manager/tests/ui.sh)
-                if Backend.gpus.length > 1 : VerticalLayout {
+                    }
+        }
+                if root.view == "GPU" : VerticalLayout {
                     spacing: MaterialStyleMetrics.spacing_8;
                     Heading { text: "GPU of " + Backend.instance; }
                     for gpu[i] in Backend.gpus : Row {
@@ -67,7 +60,6 @@ export component InstancesPage {
                         if i == Backend.gpu-index : Tag { text: "Used"; strong: true; }
                     }
                 }
-            }
-        }
+        pager := PagerBar { count: Backend.instances.length; per-page: root.per-page; visible: (root.view == "Instances" || Backend.gpus.length <= 1) && self.needed; }
     }
 }

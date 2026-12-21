@@ -2,14 +2,16 @@
 // global on the Settings page, one app's in its detail. A choice is a row of buttons, a text a field (Enter saves, empty goes back to the default).
 import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, FilledButton, TonalButton, TextButton, TextField, FilledCard } from "@material";
 import { Backend, ConfigEntry } from "backend.slint";
-import { Tag, ChoiceRow } from "widgets.slint";
+import { Tag, ChoiceRow, PagerBar } from "widgets.slint";
 
 export component ConfigRows inherits VerticalLayout {  // itself the layout: a wrapping element left its parent card too short for the last row
     in property <[ConfigEntry]> entries;
     in property <string> app;      // "": the global settings
     in property <length> reserve: 64px;  // the page and card paddings around the rows
+    in property <int> first: 0;           // paged: the first entry shown and how many (0: all)
+    in property <int> count: 0;
 
-    for e in root.entries : VerticalLayout {
+    for e[ei] in root.entries : VerticalLayout { if root.count == 0 || (ei >= root.first && ei < root.first + root.count) : VerticalLayout {
         // not Row: its one-line, elided help made the row as wide as the longest help and clipped the page. The help is a direct child of this
         // layout. min-height: a wrapped text counts one line in its minimum, and the scroll view sizes from minimums: the card lost its last row
         HorizontalLayout {
@@ -43,18 +45,21 @@ export component ConfigRows inherits VerticalLayout {  // itself the layout: a w
             }
             if e.own : TextButton { text: "Reset"; enabled: !Backend.busy; clicked => { Backend.set-config(root.app, e.key, ""); } }
         }
-    }
+    } }
 }
 
 export component SettingsPage {
-    ScrollView {
-        viewport-width: self.width;
-        HorizontalLayout {
-            alignment: center;
+    property <string> view: "Data";
+    // padding 32, tabs 56, pager 48, the FAB's room 80; a setting is ~220 (its title, help, choices)
+    property <int> per-page: max(1, Math.floor((root.height - 32px - 56px - 48px - 80px) / 220px));
+    VerticalLayout {
+        max-width: 840px;
+        padding: MaterialStyleMetrics.padding_16;
+        spacing: MaterialStyleMetrics.spacing_8;
+        ChoiceRow { labels: ["Data", "Options"]; current: root.view; reserve: 32px; cap: 840px; chosen(v) => { root.view = v; } }
+        if root.view == "Data" : ScrollView {
+            viewport-width: self.visible_width;
             VerticalLayout {
-                max-width: 840px;
-                padding: MaterialStyleMetrics.padding_16;
-                padding-bottom: 96px;
                 spacing: MaterialStyleMetrics.spacing_8;
                 alignment: start;
                 FilledCard {
@@ -94,8 +99,9 @@ export component SettingsPage {
                         }
                     }
                 }
-                ConfigRows { entries: Backend.config; app: ""; }
             }
         }
+        if root.view == "Options" : ConfigRows { entries: Backend.config; app: ""; first: pager.first; count: root.per-page; }
+        pager := PagerBar { count: root.view == "Options" ? Backend.config.length : 0; per-page: root.per-page; }
     }
 }
