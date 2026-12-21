@@ -19,6 +19,15 @@
 namespace apklayer {
 
 namespace {
+std::string packageOf(const Layout& l, uid_t uid);
+}
+
+std::string peerPackage(const Layout& l, uid_t hostUid) {
+    uid_t uid = appUidOf(hostUid);
+    return uid == (uid_t)-1 ? "" : packageOf(l, uid);
+}
+
+namespace {
 bool under(const std::string& path, const std::string& dir) { return path == dir || path.rfind(dir + "/", 0) == 0; }
 
 std::string fdPath(int fd) {
@@ -74,6 +83,27 @@ bool driveAccess(const Layout& l, const Instance& inst, const std::string& packa
     return false;
 }
 
+// Every link path's resolution passes and every folder it leaves by "..", each under its real parent, then where it ends: moving any of them,
+// or a folder above one, redirects path
+void chain(const std::string& path, std::vector<std::string>* out) {
+    std::string done, rest = path;
+    for (int links = 0; !rest.empty();) {
+        size_t slash = rest.find('/');
+        std::string name = rest.substr(0, slash);
+        rest = slash == std::string::npos ? "" : rest.substr(slash + 1);
+        if (name.empty() || name == ".") continue;
+        if (name == "..") { out->push_back(done); done.erase(std::min(done.size(), done.find_last_of('/'))); continue; }
+        std::string next = done + "/" + name;
+        char buf[4096];
+        ssize_t n = readlink(next.c_str(), buf, sizeof buf);
+        if (n <= 0 || n == (ssize_t)sizeof buf || ++links > 40) { done = next; continue; }
+        out->push_back(next);
+        if (buf[0] == '/') done.clear();
+        rest = std::string(buf, n) + "/" + rest;
+    }
+    out->push_back(done);
+}
+
 // What of the user's files the app's view shows that it may reach as the user: the granted home without apklayer's own trees there (appView empties
 // them), the drives' mount points
 struct Home {
@@ -81,7 +111,7 @@ struct Home {
     Home(const Layout& l, const Instance& inst, const std::string& package) :
         closed({realPath(join(l.dataHome, "apklayer")), realPath(join(l.stateHome, "apklayer")), realPath(l.runtimeHome)}) {
         shielded = closed;
-        for (const std::string& raw : {join(l.dataHome, "apklayer"), join(l.stateHome, "apklayer"), l.runtimeHome}) shielded.push_back(raw);
+        for (const std::string& raw : {join(l.dataHome, "apklayer"), join(l.stateHome, "apklayer"), l.runtimeHome}) chain(raw, &shielded);
         if (homeAccess(l, inst, package)) roots.push_back(realPath(homeDir()));
         if (driveAccess(l, inst, package))
             for (const std::string& dir : driveRoots()) if (!realPath(dir).empty()) roots.push_back(realPath(dir));
@@ -112,12 +142,6 @@ struct Home {
         return false;
     }
 };
-
-// The package of a sandboxed peer, "" for any other
-std::string peerPackage(const Layout& l, uid_t hostUid) {
-    uid_t uid = appUidOf(hostUid);
-    return uid == (uid_t)-1 ? "" : packageOf(l, uid);
-}
 
 // fd or -errno
 int openFor(const Layout& l, const std::string& path, int flags, int mode, uid_t hostUid, const Instance& inst) {

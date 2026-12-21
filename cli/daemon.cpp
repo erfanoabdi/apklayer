@@ -150,6 +150,7 @@ int startRequest(const Layout& l, int conn, const std::string& exe, const sigset
         for (char** e = environ; *e; e++) env.push_back(*e);
         env.push_back("APKLAYER_SANDBOX=1");
         env.push_back("APKLAYER_PEER_PID=" + std::to_string(peer.pid));
+        env.push_back("APKLAYER_PEER_UID=" + std::to_string(peer.uid));
         cwd = "/";
     }
     pid_t child = fork();

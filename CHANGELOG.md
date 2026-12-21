@@ -9,6 +9,11 @@
 - The navigation rail is 96 dp wide (the pages' width was computed with 96 but the layout gave the rail a share of the spare room: chips and segmented rows ran past the right edge at 800x600). Settings' Data cards sit under their Data/Options row. 320 dp: the three filter chips fit, Upscale choices keep their names.
 - tests: manager/tests/ui.sh clicks Window before On (the navbar row is under the Window tab); it passes fully. Group padnav not run: the VM's prebuilts are behind the lock file.
 - Checked every page and app section at 320x568 ... 3840x2160 (Xvfb, software renderer, UTM, contact sheets).
+## 2026-12-22: sandbox: data dir behind two links; atspi.py for another app
+- The broker shields every link and folder the resolution of the data, state and runtime dirs passes (`chain`, cli/broker.cpp), not only the raw and real paths: with two links, swapping the middle one gave a home-access app another app's data.
+- `portal helper atspi.py` from a sandboxed app takes its own package only (apklayerd passes `APKLAYER_PEER_UID`).
+- Parallels: CHAIN=1 and the atspi cases fail before, pass after; groups sandbox (now with CHAIN=1) and a11y pass. a11y.py run with APKLAYER_SANDBOX=1 (not in a group) fails the same before and after (the helper's Socket.Embed).
+
 ## 2026-12-21: X11 1.2 MB clipboard PNG: not a 12to11 or shell bug
 - MacBook. Private rootful Xwayland + 12to11: 200 KB, 1.2 MB and 3 MB PNGs from xclip reach hello.clip with the right sha1. KDE session: fails, and fails the same with no 12to11 (`xclip -o -t TARGETS` hangs on the owner; docs/X11.md). No patch.
 - x11.py asserts the large PNG again (INFO only with APKLAYER_X11_DESKTOP=1); the group itself was not run (no Xvfb/openbox on that host).
