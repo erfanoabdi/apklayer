@@ -1,7 +1,7 @@
 #!/bin/bash
 # sandbox-shield.sh: hostile broker requests and print-helper calls of a sandboxed app, against throwaway data and state dirs under $t (never the real ones): apklayer's own folders and the
-# folders above them stay put (tests/vm/sandbox-shield.py), `portal helper print.py` takes stdin only, atspi.py the caller's own package only. lp is a
-# fake. STORE=1: the data dir is a link. CHAIN=1: the data dir behind two links. Group sandbox.
+# folders above them stay put (tests/vm/sandbox-shield.py), `portal helper print.py` takes stdin only, atspi.py the caller's own package only and bluez.py not at all. lp
+# is a fake. STORE=1: the data dir is a link. CHAIN=1: the data dir behind two links. Group sandbox.
 inst=${APKLAYER_INSTANCE:-default}; t=$PWD/.shield-$inst
 rm -rf "$t"; mkdir -p "$t/bin" "$t/.local/share" "$t/.local/state"
 printf '#!/bin/sh\nshift 2; { echo "lp: $1"; cat "$1"; echo; } >> %s/lp.log\n' "$t" > "$t/bin/lp"; chmod +x "$t/bin/lp"
@@ -24,6 +24,7 @@ grep -qs from-stdin "$t/lp.log" && echo "[shield] PASS print.py on stdin" || ech
 a11y() { sx "$repo/bin/apklayer" portal helper atspi.py "$@" | grep -aq "takes the app's own package"; }
 r=PASS; a11y hello.other && a11y --auto hello.other && a11y hello.sandbox hello.other || r=FAIL; echo "[shield] $r atspi.py for another app: refused" | tee "$t/a11y.log"
 r=PASS; ! a11y hello.sandbox && ! a11y --auto hello.sandbox || r=FAIL; echo "[shield] $r atspi.py for its own package" | tee -a "$t/a11y.log"
+r=PASS; sx "$repo/bin/apklayer" portal helper bluez.py < /dev/null | grep -aq "bluez.py is for the hub only" || r=FAIL; echo "[shield] $r bluez.py from an app: refused" | tee -a "$t/a11y.log"
 bin/apklayer home-access hello.sandbox on >/dev/null
 sx python3 - "$t" "$inst" < "$repo/tests/vm/sandbox-shield.py" | tee "$t/broker.log" | grep -a '^\[shield\]\|Error'
 out=0; grep -aq '^\[shield\] PASS normal' "$t/broker.log" && ! grep -aq '^\[shield\] FAIL' "$t/broker.log" "$t/a11y.log" && grep -qs from-stdin "$t/lp.log" && ! grep -qs private-pdf "$t/lp.log" || out=1

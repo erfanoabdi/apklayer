@@ -62,6 +62,8 @@ int portalCommand(const Layout& l, const Instance& inst, const std::vector<std::
         if (args[1] != "geoclue.py" && args[1] != "bluez.py" && args[1] != "settings.py" && args[1] != "atspi.py" && args[1] != "print.py") { fprintf(stderr, "apklayer: no portal helper %s\n", args[1].c_str()); return 2; }
         // Sandboxed apps must send the PDF on stdin, like HostPrint does. A path would let them print or open any of the user's files.
         if (peer > 0 && args[1] == "print.py" && (args.size() < 3 || args[2] != "-")) { fprintf(stderr, "apklayer: portal helper print.py takes the PDF on stdin (-)\n"); return 2; }
+        // Only the hub runs bluez.py (HubBluetooth checks the app's Bluetooth permission first). An app that ran it itself would skip that check.
+        if (peer > 0 && args[1] == "bluez.py") { fprintf(stderr, "apklayer: portal helper bluez.py is for the hub only\n"); return 2; }
         // atspi.py drives the app it names (ui dump, ui tap): a sandboxed one names itself only
         if (peer > 0 && args[1] == "atspi.py") {
             std::string own = peerPackage(l, (uid_t)atol(getenvOr("APKLAYER_PEER_UID", "-1").c_str()));
