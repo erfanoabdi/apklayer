@@ -1,7 +1,7 @@
 // Properties: the instance's Android property overrides (`apklayer prop`) over apklayer's device defaults (bridge/native/apklayer.prop).
 // They are loaded when the instance's services start, so a change applies after a restart. The other instance settings are tabs of cards, paged
 // by how many cards the window's height takes.
-import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, TonalButton, FilledButton, FilledCard, TextField } from "@material";
+import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, TonalButton, FilledButton, FilledCard, TextField } from "@material";
 import { Backend, AppIcons, PropEntry, ServiceEntry } from "backend.slint";
 import { Row, Tag, ChoiceRow, PagerBar, Metrics, PageBody, Overlay } from "widgets.slint";
 
@@ -94,9 +94,10 @@ Overlay {
                 }
                 if root.svc : ServiceList { width: min(parent.width, 840px); height: parent.height; services: root.services; current: root.view == "Autofill" ? Backend.autofill-service-setting : Backend.credential-provider-setting;
                     key: root.view == "Autofill" ? "autofill-service" : "credential-provider"; first: pager.first; count: root.per-page; }
-                if !root.rows && !root.svc : Rectangle {
+                if !root.rows && !root.svc : ScrollView {  // the safety net
                     width: min(parent.width, 840px);
                     height: parent.height;
+                    viewport-width: self.visible_width;
                     VerticalLayout {
                         spacing: MaterialStyleMetrics.spacing_8;
                         alignment: start;

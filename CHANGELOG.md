@@ -1,3 +1,6 @@
+## 2026-12-21: manager, no scrolls (round 4): ScrollView back as a safety net
+- ScrollView restored on the app detail, Settings, Properties and Hardware pages (scrollbar only when a page is taller than the window: huge fonts, long translations); paging keeps it from triggering at the 9 test sizes. Hardware columns are 16 dp narrower so the scrollbar's room does not cut the cards' right border.
+
 ## 2026-12-21: manager, no scrolls (round 3)
 - The ScrollView nets of the app detail, Settings, Properties and Hardware are gone (every card is paged or cut short to fit); the Hardware card's right border is whole, GLES row and Window chips fit at 320x568 ("Auto"), the Data location card fits at 568x320. Checked at 320x568, 360x640, 568x320, 800x360, 800x600, 1280x800, 1920x1080, 2560x1440, 3840x2160 (Xvfb, software renderer, UTM): none scrolls.
 - tests/ui.sh: pages instead of --scroll (Perms tab clicked, Hardware at 1100x2600 so every card is on screen).

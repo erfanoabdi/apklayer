@@ -1,5 +1,5 @@
 // Apps: the M3 list-detail layout. Side by side when the window is expanded (>= 840 dp), else the list, and the detail over it with a back button.
-import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, FilledButton, TonalButton, OutlineButton,
+import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, FilledButton, TonalButton, OutlineButton,
          IconButton, TextField, OutlinedCard, HorizontalDivider, VerticalDivider, Switch, FilterChip } from "@material";
 import { Backend, AppIcons, AppEntry } from "backend.slint";
 import { Row, Tag, Heading, DragSlider, ChoiceRow, PagerBar, PageBody, Overlay, Metrics } from "widgets.slint";
@@ -102,9 +102,10 @@ Overlay {
   x: body.absolute-position.x - holder.absolute-position.x; y: body.absolute-position.y - holder.absolute-position.y; width: body.width; height: body.height;
   
           vertical-stretch: 1;
-          Rectangle {
+          ScrollView {  // the safety net: a page taller than the window (huge font, long translations); no effect while the page fits
             width: parent.width;
             height: parent.height;
+            viewport-width: self.visible_width;
             VerticalLayout {
                 spacing: MaterialStyleMetrics.spacing_12;
                 alignment: start;
