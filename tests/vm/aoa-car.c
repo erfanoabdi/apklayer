@@ -84,21 +84,28 @@ int main(int argc, char **argv) {
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in a = {AF_INET, htons(atoi(argv[1])), {htonl(INADDR_LOOPBACK)}};
     if (bind(srv, (void *)&a, sizeof a) || listen(srv, 1)) { perror("car: listen"); return 1; }
-    client = accept(srv, NULL, NULL);
-    printf("car: head unit connected\n");
-    fflush(stdout);
-    pthread_t t;
-    pthread_create(&t, NULL, to_car, NULL);
-    unsigned char buf[16384];
-    for (ssize_t n; (n = recv(client, buf, sizeof buf, 0)) > 0; ) {  // head unit to phone: bulk OUT
-        for (int off = 0, w; off < n; off += w) {
-            int r = libusb_bulk_transfer(h, ep_out, buf + off, n - off, &w, 60000);
-            if (r < 0) { fprintf(stderr, "car: bulk out: %s\n", libusb_error_name(r)); goto end; }
+    for (;;) {  // a head unit that goes (AARE asks for trust on a new certificate and closes) may come back: the accessory stays
+        client = accept(srv, NULL, NULL);
+        printf("car: head unit connected\n");
+        fflush(stdout);
+        done = 0;
+        pthread_t t;
+        pthread_create(&t, NULL, to_car, NULL);
+        unsigned char buf[16384];
+        for (ssize_t n; (n = recv(client, buf, sizeof buf, 0)) > 0; ) {  // head unit to phone: bulk OUT
+            for (int off = 0, w; off < n; off += w) {
+                int r = libusb_bulk_transfer(h, ep_out, buf + off, n - off, &w, 60000);
+                if (r < 0) { fprintf(stderr, "car: bulk out: %s\n", libusb_error_name(r)); goto end; }
+            }
         }
+        done = 1;
+        pthread_join(t, NULL);
+        close(client);
+        printf("car: head unit gone\n");
+        fflush(stdout);
     }
 end:
     done = 1;
-    pthread_join(t, NULL);
     libusb_release_interface(h, 0);
     libusb_close(h);
     libusb_exit(NULL);

@@ -97,47 +97,65 @@ try:
     assert cli('car', 'usb', 'status').strip() == 'car-usb\ton'
     print('PASS the daemon runs (apklayer car usb on), AARE started', flush=True)
 
-    # the car: the probe and START need the phone's controller attached to the host side first (one cable)
-    sh(*SUDO, 'usbip', 'attach', '-r', '127.0.0.1', '-d', 'usbip-vudc.0')
     carlog = instance.OUT / 'car.log'
-    carp = subprocess.Popen(SUDO + ['env', 'AOA_CAR_USBIP=1', str(car), str(PORT)], stdout=open(carlog, 'w'), stderr=subprocess.STDOUT, start_new_session=True)
-    wait(lambda: 'accessory 18d1:2d00 attached' in carlog.read_text(), 40, 'the car sees the accessory 18d1:2d00')
-    text = carlog.read_text()
-    assert 'AOA protocol 2' in text and 'strings and START sent' in text, text
-    print('PASS car: AOA protocol 2 answered, strings and START sent, re-enumerated as 18d1:2d00', flush=True)
-
-    # the attach offer (a dialog as UsbConfirmActivity): the hub starts AARE's UsbAccessoryActivity with the permission
     answered = []
 
-    def answer():
-        end = time.monotonic() + 60
-        while time.monotonic() < end and not answered:
-            hub = HUBLOG.read_text(errors='replace').split('\n') if HUBLOG.exists() else []
-            shown = [l for l in hub if 'dialog shown:' in l and ' to handle ' in l]
-            if shown:
-                xy = shown[0].split(' yes=')[1].split()[0]
-                for attempt in range(20):
-                    try: instance.inject('apklayer.installer', 'click:' + xy); answered.append(shown[0]); return
-                    except AssertionError as missing:
-                        if 'no such window' not in str(missing): raise
-                        time.sleep(0.5)
-            time.sleep(0.3)
-    threading.Thread(target=answer, daemon=True).start()
-    wait(lambda: answered, 60, 'the attach offer dialog')
-    wait(lambda: 'opened the accessory' in HUBLOG.read_text(errors='replace'), 60, 'AARE opens the accessory')
-    hub = HUBLOG.read_text(errors='replace')
-    assert re.search(r'usb: accessory attached', hub) and 'the accessory opens net.prototux.aare/' in hub, hub[-800:]
-    print('PASS hub: accessory attached, the attach offer opened AARE, openAccessory handed it the byte stream', flush=True)
+    def plug():
+        """One cable plugged in: the car (the probe and START need the phone's controller attached to the host side first), then the attach offer
+        (a dialog as UsbConfirmActivity) answered: the hub starts AARE's UsbAccessoryActivity with the permission, which opens the accessory."""
+        global carp
+        sh(*SUDO, 'usbip', 'attach', '-r', '127.0.0.1', '-d', 'usbip-vudc.0')
+        carp = subprocess.Popen(SUDO + ['env', 'AOA_CAR_USBIP=1', str(car), str(PORT)], stdout=open(carlog, 'w'), stderr=subprocess.STDOUT, start_new_session=True)
+        wait(lambda: 'accessory 18d1:2d00 attached' in carlog.read_text(), 40, 'the car sees the accessory 18d1:2d00')
+        text = carlog.read_text()
+        assert 'AOA protocol 2' in text and 'strings and START sent' in text, text
+        print('PASS car: AOA protocol 2 answered, strings and START sent, re-enumerated as 18d1:2d00', flush=True)
+        n = len(answered)
+
+        def answer():
+            end = time.monotonic() + 60
+            while time.monotonic() < end and len(answered) == n:
+                hub = HUBLOG.read_text(errors='replace').split('\n') if HUBLOG.exists() else []
+                shown = [l for l in hub if 'dialog shown:' in l and ' to handle ' in l]
+                if len(shown) > n:
+                    xy = shown[n].split(' yes=')[1].split()[0]
+                    for attempt in range(20):
+                        try: instance.inject('apklayer.installer', 'click:' + xy); answered.append(shown[n]); return
+                        except AssertionError as missing:
+                            if 'no such window' not in str(missing): raise
+                            time.sleep(0.5)
+                time.sleep(0.3)
+        threading.Thread(target=answer, daemon=True).start()
+        wait(lambda: len(answered) > n, 60, 'the attach offer dialog')
+        wait(lambda: HUBLOG.read_text(errors='replace').count('opened the accessory') > n, 60, 'AARE opens the accessory')
+        hub = HUBLOG.read_text(errors='replace')
+        assert re.search(r'usb: accessory attached', hub) and 'the accessory opens net.prototux.aare/' in hub, hub[-800:]
+        print('PASS hub: accessory attached, the attach offer opened AARE, openAccessory handed it the byte stream', flush=True)
+
+    def unplug():
+        subprocess.run(SUDO + ['kill', '--', '-%d' % carp.pid], capture_output=True)
+        carp.wait()
+        subprocess.run(SUDO + ['sh', '-c', 'for p in $(usbip port | sed -n "s/^Port \\([0-9]*\\):.*/\\1/p"); do usbip detach -p $p; done'], capture_output=True)
+        cli('car', 'usb', 'off')
+        wait(lambda: not SOCK.exists(), 10, 'the daemon ended')
+        cli('car', 'usb', 'on')
+        wait(SOCK.exists, 10, 'the daemon socket again')
+        time.sleep(1)  # the hub's inotify watch connects to the new socket
 
     def trust():  # the pinned head-unit certificate, tapped once on AARE's home screen
-        r = subprocess.run(['bin/apklayer', 'ui', 'wait', PKG, 'timeout=25000', 'text~=Trust this'], env=ENV, capture_output=True)
+        r = subprocess.run(['bin/apklayer', 'ui', 'wait', PKG, 'timeout=60000', 'text~=Trust this'], env=ENV, capture_output=True)
         if r.returncode == 0: subprocess.run(['bin/apklayer', 'ui', 'tap', PKG, 'text~=Trust this'], env=ENV, capture_output=True)
     threading.Thread(target=trust, daemon=True).start()
-    hu = subprocess.Popen([str(headunit), '--headless', str(shots), '--res', '800x480', '--port', str(PORT), '--script', 'key:4@12 bye@16'], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    try: out = hu.communicate(timeout=60)[0]
-    except subprocess.TimeoutExpired:
-        hu.kill(); out = hu.communicate()[0]
-    print(out[-1200:], flush=True)
+    out = ''
+    for attempt in range(2):  # the first session pins the head unit's new certificate (AARE refuses until the tap above, and ends the session): the cable is replugged
+        plug()
+        hu = subprocess.Popen([str(headunit), '--headless', str(shots), '--res', '800x480', '--port', str(PORT), '--script', 'key:4@12 bye@16'], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try: out = hu.communicate(timeout=60)[0]
+        except subprocess.TimeoutExpired:
+            hu.kill(); out = hu.communicate()[0]
+        print(out[-1200:], flush=True)
+        if re.search(r'Authenticated \(TLS', out): break
+        unplug()
     for pattern in (r'Phone speaks protocol 1\.7', r'Authenticated \(TLS', r'Connected to ', r'video started 800x480'):
         assert re.search(pattern, out), 'head unit: no %r' % pattern
     print('PASS head unit over USB: AAP version, TLS, authenticated, connected, video started 800x480', flush=True)
