@@ -271,6 +271,11 @@ run = ["python3 -u tests/vm/ui.py"]
 apps = ["hello-a11y"]
 run = ["env DISPLAY=:71 GSETTINGS_BACKEND=memory dbus-run-session -- env -u DISPLAY python3 -u tests/vm/a11y.py"]
 
+[a11y-sandbox]  # the same with the app sandboxed: the helper runs through apklayerd for its own package only
+optional = true  # needs tools/host-setup/sandbox.sh once, as the sandbox group
+apps = ["hello-a11y"]
+run = ["env DISPLAY=:71 GSETTINGS_BACKEND=memory APKLAYER_SANDBOX=1 dbus-run-session -- env -u DISPLAY python3 -u tests/vm/a11y.py"]
+
 [a11y-orca]
 # the real Orca (Ubuntu's package) in its own D-Bus session and Xvfb :72 (the script starts both; :72 names its accessibility socket), settings and speech in a temp dir: it finds the app by itself, speaks the focused button, field and label (Orca's debug log "SPEECH OUTPUT"), the field's text and caret moves
 apps = ["hello-a11y"]
