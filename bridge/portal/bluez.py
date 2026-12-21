@@ -47,7 +47,9 @@ def call(path, interface, method, args=None, signature=None, done=None):
 
 
 def adapter():
-    return next((path for path, ifaces in sorted(objects.items()) if ADAPTER in ifaces), None)
+    # several controllers (a built-in one switched off beside a dongle): the powered one, else the first
+    found = sorted(path for path, ifaces in objects.items() if ADAPTER in ifaces)
+    return next((path for path in found if objects[path][ADAPTER].get('Powered')), next(iter(found), None))
 
 
 def device_path(address):

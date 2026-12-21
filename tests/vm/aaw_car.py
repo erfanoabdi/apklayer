@@ -73,6 +73,8 @@ class ClassicController(Controller):
     """bumble's controller answers the commands of the kernel's BR/EDR setup it does not implement (read IACs, event filters, inquiry mode, ...) with a bare
     status, a short reply the kernel rejects (the controller is dropped). Those get a success with zeroed return parameters."""
     def on_hci_command(self, command):
+        if command.op_code == 0x0c3a:  # Write Current IAC LAP (Discoverable): bumble has no class for it and drops a returned status
+            return self.send_hci_packet(hci.HCI_Command_Complete_Event(num_hci_command_packets=1, command_opcode=command.op_code, return_parameters=hci.HCI_StatusReturnParameters(hci.HCI_ErrorCode.SUCCESS)))
         rp = getattr(type(command), 'return_parameters_class', None)
         if rp is None: return super().on_hci_command(command)
         values = {f.name: (b'' if f.type in ('bytes', bytes) else 0) for f in dataclasses.fields(rp) if f.name != 'status'}

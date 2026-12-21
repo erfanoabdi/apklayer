@@ -19,7 +19,8 @@ try:
     app = aare.start_app()
     print('PASS AARE runs, head unit server listening on TCP 5277', flush=True)
     stamps = {'script: tap:%d,%d' % DEAD: None, 'script: tap:%d,%d' % BUTTON: None, 'script: key': None}
-    script = 'tap:%d,%d@8 tap:%d,%d@15 key:4@22 bye@26' % (DEAD + BUTTON)
+    # 12 s first: AARE turns from its night to its day colours after the first frames, the two control snapshots must both be after that
+    script = 'tap:%d,%d@12 tap:%d,%d@19 key:4@26 bye@30' % (DEAD + BUTTON)
     out = aare.run_headunit(headunit, shots, '--route', 'none', '--script', script, timeout=60, stamps=stamps)
     print('\n'.join(l for l in out.splitlines() if re.match(r'(script|Connected|video|Authenticated)', l)), flush=True)
     t_dead, t_button, t_key = stamps['script: tap:%d,%d' % DEAD], stamps['script: tap:%d,%d' % BUTTON], stamps['script: key']
@@ -33,7 +34,7 @@ try:
     g = lambda f: aare.gray(f, AREA)
     control, after_dead, after_button = aare.difference(g(first[-2]), g(first[-1])), aare.difference(g(first[-1]), g(dead[-1])), aare.difference(g(dead[-1]), g(pressed[-1]))
     print('INFO content difference (mean grey levels): no tap %.2f, dead spot %.2f, rail button %.2f (%s %s %s)' % (control, after_dead, after_button, first[-1].name, dead[-1].name, pressed[-1].name), flush=True)
-    assert control < 1 and after_dead < 1, 'the home cards changed without a button tapped'
+    assert control < 2 and after_dead < 2, 'the home cards changed without a button tapped'  # the end of the theme switch is still within 1.1; a tapped button is over 4
     assert after_button > 4, 'the UI did not change after the tap on the rail button'
     print('PASS touch: a head unit tap on the rail button changed the car UI in the Presentation; a tap beside it and no tap did not', flush=True)
     assert re.search(r'input key: code=4 down=true', aare.APPLOG.read_text(errors='replace')), 'the key after the taps did not arrive'

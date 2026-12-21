@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """android-auto-wireless (docs/ANDROID-AUTO.md "Wireless"): wireless Android Auto with no phone and no car. AARE (unmodified) is the phone; this machine is both ends:
-- Bluetooth: two VIRTUAL controllers of bumble (google/bumble, python venv) share one virtual link; one is handed to the kernel through /dev/vhci (hci0: bluetoothd,
+- Bluetooth: two VIRTUAL controllers of bumble (google/bumble, python venv) share one virtual link; one is handed to the kernel through /dev/vhci (the next free hciN: bluetoothd,
   the kernel's RFCOMM and apklayer's BlueZ client see an ordinary controller), the other carries the TEST CAR (tests/vm/aaw_car.py: a bumble host stack,
   classic, SSP just-works pairing, the Android Auto wireless SDP service, an RFCOMM server speaking the WPP messages). Everything above HCI is real: bluetoothd's
   pairing and SDP, the kernel's L2CAP/RFCOMM, bluez.py's Profile API connect, ShadowHostBluetoothDevice/Socket, AARE's WirelessConnector. The controllers' LMP
@@ -73,7 +73,7 @@ def text(path):
     return Path(path).read_text(errors='replace') if Path(path).exists() else ''
 
 
-assert shutil.which('java') and shutil.which('ffmpeg') and shutil.which('bluetoothctl') and shutil.which('btmgmt'), 'needs java, ffmpeg, bluez (bluetoothctl, btmgmt)'
+assert shutil.which('java') and shutil.which('ffmpeg') and shutil.which('bluetoothctl') and shutil.which('busctl'), 'needs java, ffmpeg, bluez (bluetoothctl), busctl'
 assert Path(BUMBLE).exists(), 'APKLAYER_BUMBLE_PYTHON: a python with bumble (python3 -m venv V && V/bin/pip install bumble), not at %s' % BUMBLE
 sh(*SUDO, BUMBLE, '-I', '-c', 'import bumble')
 dl = json.loads(Path('data/downloads.json').read_text())['aare']
@@ -97,7 +97,26 @@ instance.stop()
 HUBLOG.unlink(missing_ok=True)
 cli('install', str(apk))
 data = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'apklayer' / instance.INSTANCE / 'app-data' / PKG / 'app'
-app = car = hu = agent = None
+app = car = hu = agent = hci = None
+
+
+# the machine may have a real controller too (never touched): everything below names the virtual one, by its BlueZ path
+def adapter():
+    for p in sh('busctl', 'tree', '--list', 'org.bluez').stdout.split():
+        if re.fullmatch(r'/org/bluez/hci\d+', p) and PHONE in prop(p, 'Adapter1', 'Address'): return p
+    return None
+
+
+def prop(path, iface, name):
+    return sh('busctl', 'get-property', 'org.bluez', path, 'org.bluez.' + iface, name, ok=False).stdout
+
+
+def car_is(name):
+    return prop(hci + '/dev_' + CAR.replace(':', '_'), 'Device1', name)
+
+
+def forget_car():
+    sh(*SUDO, 'busctl', 'call', 'org.bluez', hci, 'org.bluez.Adapter1', 'RemoveDevice', 'o', hci + '/dev_' + CAR.replace(':', '_'), ok=False)
 
 
 def car_says(what):
@@ -110,25 +129,34 @@ try:
     car = subprocess.Popen(SUDO + [BUMBLE, '-u', 'tests/vm/aaw_car.py', '--seconds', '600', '--ssid', SSID, '--key', KEY, '--bssid', BSSID, '--port', str(PORT), '--hu-port', str(HU_PORT)],
                            stdin=subprocess.PIPE, stdout=open(carlog, 'w'), stderr=subprocess.STDOUT, start_new_session=True)
     wait(lambda: 'READY car' in text(carlog), 30, 'the test car')
-    wait(lambda: 'Powered: yes' in sh('bluetoothctl', 'show', ok=False).stdout, 30, 'the virtual controller hci0 powered')
-    sh(*SUDO, 'btmgmt', 'connectable', 'on')  # a phone's BlueZ is connectable while a profile is registered; bluetoothd alone leaves page scan off
-    sh(*SUDO, 'bluetoothctl', 'remove', CAR, ok=False)
-    print('PASS bluetooth: a virtual controller (bumble through /dev/vhci) is hci0 of bluetoothd; the car is the other one on the same virtual link', flush=True)
+    wait(adapter, 30, 'the virtual controller in bluetoothd')
+    hci = adapter()
+    if 'true' not in prop(hci, 'Adapter1', 'Powered'): sh(*SUDO, 'busctl', 'set-property', 'org.bluez', hci, 'org.bluez.Adapter1', 'Powered', 'b', 'true')
+    wait(lambda: 'true' in prop(hci, 'Adapter1', 'Powered'), 30, 'the virtual controller powered')
+    # a phone's BlueZ is connectable while a profile is registered; bluetoothd alone leaves page scan off (Discoverable turns it on, on this adapter only)
+    for name, kind, value in (('DiscoverableTimeout', 'u', '0'), ('Discoverable', 'b', 'true')):
+        sh(*SUDO, 'busctl', 'set-property', 'org.bluez', hci, 'org.bluez.Adapter1', name, kind, value)
+    forget_car()
+    print('PASS bluetooth: a virtual controller (bumble through /dev/vhci) is %s of bluetoothd; the car is the other one on the same virtual link' % hci.rsplit('/', 1)[1], flush=True)
 
     # ---- pairing: the person pairing the car (the car's end asks, bluetoothd's agent says yes); BlueZ browses the car's SDP records
-    agent = subprocess.Popen(SUDO + ['bluetoothctl', '--agent', 'NoInputNoOutput', '--timeout', '40', 'pairable', 'on'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    wait(lambda: 'Pairable: yes' in sh('bluetoothctl', 'show', ok=False).stdout, 20, 'pairable')
+    sh(*SUDO, 'busctl', 'set-property', 'org.bluez', hci, 'org.bluez.Adapter1', 'Pairable', 'b', 'true')
+    agent = subprocess.Popen(SUDO + ['bluetoothctl', '--agent', 'NoInputNoOutput', '--timeout', '40'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    time.sleep(2)
+    agent.stdin.write(b'default-agent\n')  # before a desktop's own agent (KDE's bluedevil would ask the person)
+    agent.stdin.flush()
+    time.sleep(1)
+    wait(lambda: 'true' in prop(hci, 'Adapter1', 'Pairable'), 20, 'pairable')
     car_says('pair')
     wait(lambda: 'link encrypted' in text(carlog) or 'FAILED' in text(carlog), 30, 'the car pairs with the phone')
     assert 'PAIRED: authenticated' in text(carlog) and 'FAILED' not in text(carlog), text(carlog)[-800:]
-    wait(lambda: 'Paired: yes' in sh('bluetoothctl', 'info', CAR, ok=False).stdout, 20, 'bluetoothd lists the car as paired')
-    info = sh('bluetoothctl', 'info', CAR).stdout
-    wait(lambda: AA_UUID in sh('bluetoothctl', 'info', CAR, ok=False).stdout, 20, 'SDP: the service UUID of the car')
+    wait(lambda: 'true' in car_is('Paired'), 20, 'bluetoothd lists the car as paired')
+    wait(lambda: AA_UUID in car_is('UUIDs'), 20, 'SDP: the service UUID of the car')
     sh(*SUDO, 'kill', '--', '-%d' % agent.pid, ok=False)
     agent.wait()
     agent = None
     print('PASS bluetooth: the car paired (SSP just works, bonded) and bluetoothd resolved its SDP record: service %s discoverable by UUID' % AA_UUID, flush=True)
-    wait(lambda: 'Connected: no' in sh('bluetoothctl', 'info', CAR, ok=False).stdout, 30, 'the link after pairing ends')
+    wait(lambda: 'false' in car_is('Connected'), 30, 'the link after pairing ends')
 
     # ---- the phone: AARE (the wireless switch is on by default)
     def trust():  # the pinned head-unit certificate, tapped once on AARE's home screen
@@ -197,7 +225,7 @@ finally:
         if p is not None and p.poll() is None:
             subprocess.run(SUDO + ['kill', '--', '-%d' % p.pid], capture_output=True)
             p.wait()
-    subprocess.run(SUDO + ['bluetoothctl', 'remove', CAR], capture_output=True)
+    if hci: forget_car()
     if not vhci_was: subprocess.run(SUDO + ['modprobe', '-r', 'hci_vhci'], capture_output=True)
     if not bluetoothd_was: subprocess.run(SUDO + ['systemctl', 'stop', 'bluetooth'], capture_output=True)
     shutil.rmtree(hu_dir, ignore_errors=True)
