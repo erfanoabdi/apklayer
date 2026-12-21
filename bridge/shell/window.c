@@ -155,7 +155,8 @@ void window_gamemode(int on)
             if (windows[i].client && windows[i].toplevel) window_set_fullscreen(&windows[i], 1);
 }
 
-/* The app window the hub's dialog belongs to: the focused one, else any other app's. NULL for every other client. */
+/* The app window the hub's dialog belongs to: the focused one, else any other app's. NULL for every other client.
+ * shortcut: a guess; with two apps open a background app's question can attach to the other one, have the hub name the package then. */
 static struct window *dialog_owner(const struct window *w)
 {
     if (strcmp(w->client->pkg, "apklayer.installer")) return NULL;

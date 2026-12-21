@@ -59,6 +59,7 @@ final class HubServices {
             if (info.name.equals(System.getProperty("apklayer.isolated"))) return null;  // the service this component host was started for runs here
             String hosting = System.getProperty("apklayer.isolated", "");
             // so does the service of a named instance's process (the '+' above): forwarded, every renderer would end up in one shared process
+            // shortcut: every own isolated service then runs here, not only the bound one; compare the name when an app uses two
             String here = System.getProperty("apklayer.processname", context.getPackageName());
             String process = info.processName != null ? info.processName : context.getPackageName();
             if ((info.flags & android.content.pm.ServiceInfo.FLAG_ISOLATED_PROCESS) != 0) return hosting.indexOf('+') >= 0 ? null : info.name;  // one process per instance
