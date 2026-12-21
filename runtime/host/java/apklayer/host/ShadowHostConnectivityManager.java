@@ -38,6 +38,24 @@ public class ShadowHostConnectivityManager extends ShadowConnectivityManager {
         announce(cb);
     }
 
+    /** A Wi-Fi specifier's request joins that network on the host (HostWifi); the timeout is the hub's own (nmcli's); any other request is Robolectric's. */
+    @Implementation protected void requestNetwork(NetworkRequest request, ConnectivityManager.NetworkCallback cb, int timeoutMs) {
+        if (!HostWifi.request(this, request, cb)) super.requestNetwork(request, cb, timeoutMs);
+    }
+
+    @Implementation protected void requestNetwork(NetworkRequest request, ConnectivityManager.NetworkCallback cb) {
+        if (!HostWifi.request(this, request, cb)) super.requestNetwork(request, cb);
+    }
+
+    @Implementation protected void requestNetwork(NetworkRequest request, ConnectivityManager.NetworkCallback cb, Handler handler) {
+        if (!HostWifi.request(this, request, cb)) super.requestNetwork(request, cb, handler);
+    }
+
+    @Implementation protected void unregisterNetworkCallback(ConnectivityManager.NetworkCallback cb) {
+        HostWifi.unregistered(cb);
+        super.unregisterNetworkCallback(cb);
+    }
+
     @Implementation protected void registerDefaultNetworkCallback(ConnectivityManager.NetworkCallback cb) {
         super.registerDefaultNetworkCallback(cb);
         announce(cb);

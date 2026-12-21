@@ -239,7 +239,21 @@ final class HostBluetooth {
     /** The last record of each device, for a BluetoothDevice that came through a parcel (an intent's EXTRA_DEVICE is a new object: ShadowHostBluetoothDevice). */
     static final Map<String, JSONObject> KNOWN = new java.util.concurrent.ConcurrentHashMap<>();
 
+    /** BlueZ's record of a device: the adapter's bonded list (the hub's state: no BlueZ helper of the app's own for it), else the last one an app call saw. */
+    static JSONObject lookup(String address) {
+        JSONArray bonded = adapter().optJSONArray("bonded");
+        for (int i = 0; bonded != null && i < bonded.length(); i++)
+            if (address.equalsIgnoreCase(bonded.optJSONObject(i).optString("address"))) { KNOWN.put(address.toUpperCase(), bonded.optJSONObject(i)); return bonded.optJSONObject(i); }
+        return KNOWN.get(address);
+    }
+
     static void fill(ShadowBluetoothDevice shadow, JSONObject record) {
+        JSONArray services = record.optJSONArray("uuids");
+        if (services != null) {
+            android.os.ParcelUuid[] uuids = new android.os.ParcelUuid[services.length()];
+            for (int i = 0; i < uuids.length; i++) uuids[i] = android.os.ParcelUuid.fromString(services.optString(i));
+            shadow.setUuids(uuids);
+        }
         if (!record.isNull("name")) shadow.setName(record.optString("name"));
         shadow.setType(switch (record.optString("type")) { case "le" -> BluetoothDevice.DEVICE_TYPE_LE; case "dual" -> BluetoothDevice.DEVICE_TYPE_DUAL; default -> BluetoothDevice.DEVICE_TYPE_CLASSIC; });
         if (!record.isNull("class")) shadow.setBluetoothClass(org.robolectric.util.ReflectionHelpers.callConstructor(android.bluetooth.BluetoothClass.class,

@@ -1,6 +1,7 @@
 package apklayer.host;
 
 import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
 import android.content.Intent;
 import android.os.ParcelFileDescriptor;
 import java.io.BufferedReader;
@@ -121,6 +122,19 @@ final class HubBluetooth {
                 .forEach(p -> { System.out.println("[apklayer-hub] bluetooth: ended the service record of " + peer.name() + " pid=" + peer.pid()); p.destroy(); });
     }
 
+    /** A device's ACL link came up or went down (BlueZ's Connected): ACTION_ACL_CONNECTED / ACTION_ACL_DISCONNECTED to the apps, as Android's Bluetooth service sends them, also to
+     *  manifest receivers (wireless Android Auto starts on a car's link). Only for a device the adapter lists as bonded, once the adapter's state says so (the order of bluez.py's events). */
+    private void acl(String address, boolean up) {
+        try {
+            java.lang.reflect.Constructor<BluetoothDevice> make = BluetoothDevice.class.getDeclaredConstructor(String.class);
+            make.setAccessible(true);
+            BluetoothDevice device = make.newInstance(address);
+            System.out.println("[apklayer-hub] bluetooth: ACL " + (up ? "connected " : "disconnected ") + address);
+            directory.sendSystem(new Intent(up ? BluetoothDevice.ACTION_ACL_CONNECTED : BluetoothDevice.ACTION_ACL_DISCONNECTED).putExtra(BluetoothDevice.EXTRA_DEVICE, device)
+                    .putExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_BREDR).addFlags(Intent.FLAG_RECEIVER_INCLUDE_BACKGROUND), false);
+        } catch (ReflectiveOperationException | RuntimeException failure) { System.out.println("[apklayer-hub] bluetooth: no ACL broadcast for " + address + ": " + failure); }
+    }
+
     /** The adapter's power as ACTION_STATE_CHANGED broadcasts, and its state for apps (adapter); from the first session or state read on (no Bluetooth user, no BlueZ client). */
     private synchronized void watch() throws IOException {
         if (watcher != null) return;
@@ -131,6 +145,7 @@ final class HubBluetooth {
             try {
                 for (String line; (line = events.readLine()) != null; ) {
                     JSONObject event = new JSONObject(line);
+                    if ("conn".equals(event.optString("ev")) && event.optInt("status") == 0) { acl(event.optString("address").toUpperCase(), event.optBoolean("connected")); continue; }
                     if (!"adapter".equals(event.optString("ev"))) continue;
                     synchronized (adapterLock) { adapterState = line; adapterLock.notifyAll(); }
                     int now = event.optBoolean("powered") ? BluetoothAdapter.STATE_ON : BluetoothAdapter.STATE_OFF;

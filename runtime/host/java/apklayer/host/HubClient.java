@@ -291,6 +291,11 @@ public final class HubClient {
         return HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.USB_OPEN, request -> request.writeString(device), reply -> reply.readTypedObject(android.os.ParcelFileDescriptor.CREATOR));
     }
 
+    /** ConnectivityManager.requestNetwork with a Wi-Fi specifier (HubWifi): "join" -> "interface\taddress"; "leave" -> "". */
+    String wifi(String op, String ssid, String bssid, String key) {
+        return HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.WIFI, request -> { request.writeString(op); request.writeString(ssid); request.writeString(bssid); request.writeString(key); }, reply -> reply.readString());
+    }
+
     /** UsbManager.getAccessoryList: the six strings of the attached accessory (HubUsbAccessory), null for none. */
     String[] usbAccessory() {
         return HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.USB_ACCESSORY, request -> { request.writeString("get"); request.writeBoolean(false); }, reply -> reply.readInt() == 0 ? null : reply.createStringArray());

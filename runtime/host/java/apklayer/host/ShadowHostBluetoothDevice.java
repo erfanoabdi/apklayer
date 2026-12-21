@@ -37,10 +37,18 @@ public class ShadowHostBluetoothDevice extends ShadowBluetoothDevice {
         return gatt;
     }
 
-    /** A device unparcelled from an intent (ACTION_FOUND's EXTRA_DEVICE) is a new object: it takes what BlueZ last told of its address (HostBluetooth.KNOWN). */
+    /** A device unparcelled from an intent (ACTION_FOUND's EXTRA_DEVICE, a broadcast of the hub's) is a new object: it takes what BlueZ last told of its address
+     *  (HostBluetooth.lookup: the app's own sessions, else the adapter's bonded devices: an app woken by ACL_CONNECTED has made none). */
     private void fill() {
-        JSONObject record = super.getType() == BluetoothDevice.DEVICE_TYPE_UNKNOWN ? HostBluetooth.KNOWN.get(real.getAddress()) : null;
+        JSONObject record = super.getType() == BluetoothDevice.DEVICE_TYPE_UNKNOWN ? HostBluetooth.lookup(real.getAddress()) : null;
         if (record != null) HostBluetooth.fill(this, record);
+    }
+    @Implementation @Override protected android.os.ParcelUuid[] getUuids() { fill(); return super.getUuids(); }
+
+    /** The ACL link, from BlueZ's Connected (the adapter's state follows it: bluez.py emits the state again when a device connects or disconnects). */
+    @Implementation public boolean isConnected() {
+        JSONObject record = HostBluetooth.lookup(real.getAddress());
+        return record != null && record.optBoolean("connected");
     }
     @Implementation @Override protected String getName() { fill(); return super.getName(); }
     @Implementation @Override protected int getType() { fill(); return super.getType(); }

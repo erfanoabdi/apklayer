@@ -185,7 +185,7 @@ final class HostNetwork {
             }
         }
         WifiManager wifi = app.getSystemService(WifiManager.class);
-        if (wifi != null) wifi.setWifiEnabled(next != null && next.wifi());  // deprecated for apps, the shadow still takes it
+        if (wifi != null) wifi.setWifiEnabled(next != null && next.wifi() || HostWifi.available());  // deprecated for apps, the shadow still takes it; a host that can join a network (HostWifi) has Wi-Fi on
         Network network = manager.getActiveNetwork();
         // callbacks arrive from the connectivity service's binder thread after the app has started, never inside registerNetworkCallback or startup: posted, as the app's own code expects
         Network lost = previous != null && (next == null || previous.wifi() != next.wifi())
@@ -197,7 +197,7 @@ final class HostNetwork {
     }
 
     /** A connected NetworkInfo with the type and subtype names ConnectivityService fills in (the shadow leaves them null; apps call isBlank on getTypeName()). */
-    private static NetworkInfo connected(int type) {
+    static NetworkInfo connected(int type) {
         NetworkInfo info = ShadowNetworkInfo.newInstance(NetworkInfo.DetailedState.CONNECTED, type, 0, true, NetworkInfo.State.CONNECTED);
         ReflectionHelpers.setField(info, "mTypeName", ConnectivityManager.getNetworkTypeName(type));
         ReflectionHelpers.setField(info, "mSubtypeName", "");
