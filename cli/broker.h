@@ -9,6 +9,8 @@
 
 namespace apklayer {
 
+// The package of a sandboxed peer's uid, "" for any other (an isolated process too)
+std::string peerPackage(const Layout& layout, uid_t hostUid);
 // A request of bridge/native/broker.c on an apklayerd connection (NUL separated): open <path> <flags> <mode> | mkdir <path> <mode> | unlink <path> |
 // rmdir <path> | rename <from> <to> | access <path> <mode>
 bool brokerRequest(const std::vector<std::string>& request);
