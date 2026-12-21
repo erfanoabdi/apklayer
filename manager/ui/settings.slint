@@ -10,6 +10,7 @@ export component ConfigRows inherits VerticalLayout {  // itself the layout: a w
     in property <length> reserve: 64px;  // the page and card paddings around the rows
     in property <int> first: 0;           // paged: the first entry shown and how many (0: all)
     in property <int> count: 0;
+    in property <bool> tight;             // little height: the help texts go
 
     for e[ei] in root.entries : VerticalLayout { if root.count == 0 || (ei >= root.first && ei < root.first + root.count) : VerticalLayout {
         // not Row: its one-line, elided help made the row as wide as the longest help and clipped the page. The help is a direct child of this
@@ -22,7 +23,7 @@ export component ConfigRows inherits VerticalLayout {  // itself the layout: a w
             MaterialText { text: e.title; style: MaterialTypography.body_large; color: MaterialPalette.on_surface; wrap: word-wrap; min-height: self.preferred-height; horizontal-stretch: 1; vertical-alignment: center; }
             if e.own : Tag { text: root.app == "" ? "Set" : "This app"; strong: true; }
         }
-        if e.help != "" : HorizontalLayout {
+        if e.help != "" && !root.tight : HorizontalLayout {
             padding-left: MaterialStyleMetrics.padding_16;
             padding-right: MaterialStyleMetrics.padding_16;
             MaterialText { text: e.help; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; wrap: word-wrap; min-height: self.preferred-height; }
@@ -121,7 +122,7 @@ Overlay {
                     width: parent.width;
                     height: parent.height;
                     spacing: MaterialStyleMetrics.spacing_16;
-                    for c in Metrics.cols : ConfigRows { alignment: start; entries: Backend.config; app: ""; first: pager.first + c * root.per-col; count: root.per-col; }
+                    for c in Metrics.cols : ConfigRows { alignment: start; tight: Metrics.short; entries: Backend.config; app: ""; first: pager.first + c * root.per-col; count: root.per-col; }
                 }
             
 }

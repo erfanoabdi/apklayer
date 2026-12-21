@@ -1,0 +1,6 @@
+option('slint', type: 'string', value: '',
+  description: 'where manager/fetch-slint.sh put Slint (cpp/, bin/slint-compiler, material/); empty: ~/.cache/apklayer/slint')
+option('wlshell', type: 'boolean', value: false,
+  description: 'the own wl_shell platform (src/wlshell.cpp) for a Slint built without winit: Sailfish OS (rpm/apklayer.spec, tools/release/sailfish-slint.sh)')
+option('x86_64_level', type: 'combo', choices: ['baseline', 'v2', 'v3'], value: 'baseline',
+  description: 'x86_64: compile for -march=x86-64-<level>; v3 does not start on a CPU without AVX2')

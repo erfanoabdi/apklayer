@@ -1,35 +1,36 @@
 // Properties: the instance's Android property overrides (`apklayer prop`) over apklayer's device defaults (bridge/native/apklayer.prop).
 // They are loaded when the instance's services start, so a change applies after a restart. The other instance settings are tabs of cards, paged
 // by how many cards the window's height takes.
-import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, TonalButton, FilledButton, FilledCard } from "@material";
+import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, TonalButton, FilledButton, FilledCard, TextField } from "@material";
 import { Backend, AppIcons, PropEntry, ServiceEntry } from "backend.slint";
 import { Row, Tag, ChoiceRow, PagerBar, Metrics, PageBody, Overlay } from "widgets.slint";
 
 // a card of text and its controls
 component TextCard inherits FilledCard {
     in property <string> text;
+    in property <bool> tight;
     VerticalLayout {
         padding: MaterialStyleMetrics.padding_16;
         spacing: MaterialStyleMetrics.spacing_12;
-        MaterialText { text: root.text; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface; wrap: word-wrap; }
+        MaterialText { text: root.text; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface; wrap: word-wrap; overflow: root.tight ? TextOverflow.elide : TextOverflow.clip; height: root.tight ? 40px : self.preferred-height; }
         @children
     }
 }
 
-// "None" and one button per service: the chosen one filled
-component ServiceChoice {
+// "None" and the services, a page of rows: the chosen one selected (a list of any length: the page's pager and search field)
+component ServiceList inherits VerticalLayout {
     in property <[ServiceEntry]> services;
     in property <string> current;
     in property <string> key;
-    VerticalLayout {
-        spacing: MaterialStyleMetrics.spacing_8;
-        if root.current == "" : FilledButton { text: "None"; }
-        if root.current != "" : TonalButton { text: "None"; clicked => { Backend.set-setting(root.key, ""); } }
-        for service in root.services : VerticalLayout {
-            if root.current == service.package : FilledButton { text: service.label; }
-            if root.current != service.package : TonalButton { text: service.label; clicked => { Backend.set-setting(root.key, service.package); } }
-        }
-    }
+    in property <int> first;
+    in property <int> count;
+    alignment: start;
+    for i in root.services.length + 1 : VerticalLayout { if i >= root.first && i < root.first + root.count : Row {
+        text: i == 0 ? "None" : root.services[i - 1].label;
+        supporting-text: "";
+        selected: i == 0 ? root.current == "" : root.current == root.services[i - 1].package;
+        clicked => { Backend.set-setting(root.key, i == 0 ? "" : root.services[i - 1].package); }
+    } }
 }
 
 export component PropsPage {
@@ -37,11 +38,14 @@ export component PropsPage {
 
     property <string> view: "Props";
     property <bool> rows: root.view == "Props";
+    property <bool> tight: Metrics.short || body.height < 300px;  // little height: card texts are cut to two lines
+    property <bool> svc: root.view == "Autofill" || root.view == "Passkeys";  // a list of installed services: paged, searched
     // rows are 72, a card ~260 (its text, choices); the intro card (~150) is left out of a short window
     property <bool> intro: root.height >= 560px;
-    property <int> per-col: max(1, Math.floor(body.height / (root.rows ? 72px : 260px)));
+    property <int> per-col: max(1, Math.floor(body.height / (root.rows ? 72px : root.svc ? 56px : Metrics.short ? 150px : 260px)));
     property <int> per-page: root.per-col * (root.rows ? Metrics.cols : 1);
-    property <int> cards: root.view == "Window" || root.view == "Autofill" ? 2 : 1;
+    property <int> cards: root.view == "Window" ? 2 : 1;
+    property <[ServiceEntry]> services: root.view == "Autofill" ? Backend.autofill-services : Backend.credential-providers;
     changed view => { pager.page = 0; }
     function card(k: int) -> bool { k >= pager.first && k < pager.first + root.per-page; }
 holder := Rectangle {
@@ -51,7 +55,7 @@ holder := Rectangle {
         VerticalLayout {
             padding: MaterialStyleMetrics.padding_16;
             spacing: MaterialStyleMetrics.spacing_8;
-            ChoiceRow { labels: ["Props", "Theme", "Window", "Autofill"]; current: root.view; reserve: 32px; cap: Metrics.col-width; min-cell: 80px; chosen(v) => { root.view = v; } }
+            ChoiceRow { labels: ["Props", "Theme", "Window", "Autofill", "Passkeys"]; current: root.view; reserve: 32px; cap: Metrics.col-width; min-cell: 80px; chosen(v) => { root.view = v; } }
             if root.rows && root.intro : TextCard {
                 text: "Android properties of instance " + Backend.instance + ". Overrides take effect the next time its services start; ro.* values are fixed while it runs.";
                 if Backend.instance-running : HorizontalLayout {
@@ -59,8 +63,15 @@ holder := Rectangle {
                     TonalButton { text: "Restart instance"; icon: AppIcons.restart; clicked => { Backend.stop-instance(Backend.instance); } }
                 }
             }
+            if root.svc && !Metrics.short : TextField {
+                max-height: 64px;
+                label: "Search services";
+                accessible-label: "Search services";
+                text <=> Backend.service-query;
+                edited => { pager.page = 0; Backend.service-filter-changed(); }
+            }
             body := PageBody { }
-            pager := PagerBar { count: root.rows ? Backend.props.length : root.cards; per-page: root.per-page; fab: true; collapse: !root.rows && root.cards == 1; }
+            pager := PagerBar { count: root.rows ? Backend.props.length : root.svc ? root.services.length + 1 : root.cards; per-page: root.per-page; fab: true; collapse: !root.rows && !root.svc && root.cards == 1; }
         }
     }
 Overlay {
@@ -81,7 +92,9 @@ Overlay {
                         } }
                     }
                 }
-                if !root.rows : ScrollView {  // the net for a card taller than the window
+                if root.svc : ServiceList { width: min(parent.width, 840px); height: parent.height; services: root.services; current: root.view == "Autofill" ? Backend.autofill-service-setting : Backend.credential-provider-setting;
+                    key: root.view == "Autofill" ? "autofill-service" : "credential-provider"; first: pager.first; count: root.per-page; }
+                if !root.rows && !root.svc : ScrollView {  // the net for a card taller than the window
                     width: min(parent.width, 840px);
                     height: parent.height;
                     viewport-width: self.visible_width;
@@ -89,24 +102,19 @@ Overlay {
                         spacing: MaterialStyleMetrics.spacing_8;
                         alignment: start;
                         if root.view == "Theme" : TextCard {
+                            tight: root.tight;
                             text: "Colour scheme of instance " + Backend.instance + ": its apps and title bars. System follows the desktop; applied at once (apklayer settings has the other host settings).";
-                            ChoiceRow { labels: ["System","Light","Dark"]; values: ["","no","yes"]; current: Backend.night-setting; cap: Metrics.col-width; chosen(v) => { Backend.set-setting("night", v); } }
+                            ChoiceRow { labels: ["System","Light","Dark"]; values: ["","no","yes"]; current: Backend.night-setting; cap: Metrics.col-width; min-cell: root.tight ? 72px : 104px; chosen(v) => { Backend.set-setting("night", v); } }
                         }
                         if root.view == "Window" && root.card(0) : TextCard {
+                            tight: root.tight;
                             text: "Window style of instance " + Backend.instance + ": mobile (maximized, a navigation bar with Back and Home, no title bar) or desktop (floating windows). Automatic is mobile on a phone or in a mobile shell; applied at once. A single app: apklayer settings set window-mode.<package> ...";
-                            ChoiceRow { labels: ["Automatic","Mobile","Desktop"]; values: ["","mobile","desktop"]; current: Backend.window-mode-setting; cap: Metrics.col-width; chosen(v) => { Backend.set-setting("window-mode", v); } }
+                            ChoiceRow { labels: ["Automatic","Mobile","Desktop"]; values: ["","mobile","desktop"]; current: Backend.window-mode-setting; cap: Metrics.col-width; min-cell: root.tight ? 72px : 104px; chosen(v) => { Backend.set-setting("window-mode", v); } }
                         }
                         if root.view == "Window" && root.card(1) : TextCard {
+                            tight: root.tight;
                             text: "Navigation bar (Back) on desktop windows of instance " + Backend.instance + ": automatic is on where the desktop draws the window's title bar (KDE, sway), off where apklayer's own title bar has Back (GNOME); applied at once.";
-                            ChoiceRow { labels: ["Automatic","On","Off"]; values: ["","on","off"]; current: Backend.navbar-setting; cap: Metrics.col-width; chosen(v) => { Backend.set-setting("navbar", v); } }
-                        }
-                        if root.view == "Autofill" && root.card(0) : TextCard {
-                            text: "Autofill service of instance " + Backend.instance + " (a password manager that fills sign-in forms; its choices are shown in a dialog outside the app)." + (Backend.autofill-services.length == 0 ? " No installed app has one yet." : "");
-                            ServiceChoice { services: Backend.autofill-services; current: Backend.autofill-service-setting; key: "autofill-service"; }
-                        }
-                        if root.view == "Autofill" && root.card(1) : TextCard {
-                            text: "Credential provider of instance " + Backend.instance + " (Credential Manager: passwords and passkeys for apps that ask it)." + (Backend.credential-providers.length == 0 ? " No installed app has one yet." : "");
-                            ServiceChoice { services: Backend.credential-providers; current: Backend.credential-provider-setting; key: "credential-provider"; }
+                            ChoiceRow { labels: ["Automatic","On","Off"]; values: ["","on","off"]; current: Backend.navbar-setting; cap: Metrics.col-width; min-cell: root.tight ? 72px : 104px; chosen(v) => { Backend.set-setting("navbar", v); } }
                         }
                     }
                 }

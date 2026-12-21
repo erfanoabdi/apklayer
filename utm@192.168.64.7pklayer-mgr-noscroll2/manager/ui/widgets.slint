@@ -1,0 +1,311 @@
+// Small pieces the pages share: a Material 3 list item with a leading picture and trailing actions, a page frame with a top app bar.
+import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, StateLayerArea, Icon, NavigationItem, TonalButton } from "@material";
+
+// M3 list item: 56 dp (one line) / 72 dp (two lines); leading icon (tinted) or picture (an app icon, untinted); trailing slot
+export component Row {
+    in property <string> text;
+    in property <string> supporting-text;
+    in property <image> icon;        // tinted symbol
+    in property <image> picture;     // full-colour image
+    in property <bool> selected;
+    in property <bool> focused;      // the controller's highlight
+    in property <bool> clickable: true;
+    callback clicked();
+
+    min-height: root.supporting-text != "" ? MaterialStyleMetrics.size_72 : MaterialStyleMetrics.size_56;
+    accessible-role: list-item;
+    accessible-label: root.text;
+    accessible-action-default => { if root.clickable { root.clicked(); } }
+
+    Rectangle {
+        background: root.selected ? MaterialPalette.secondary_container : transparent;
+        border-radius: MaterialStyleMetrics.border_radius_28;
+        border-width: root.focused ? 3px : 0px;
+        border-color: MaterialPalette.primary;
+    }
+    if root.clickable : StateLayerArea {
+        color: MaterialPalette.on_surface;
+        border-radius: MaterialStyleMetrics.border_radius_28;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: MaterialStyleMetrics.padding_16;
+        padding-right: MaterialStyleMetrics.padding_16;
+        padding-top: MaterialStyleMetrics.padding_8;
+        padding-bottom: MaterialStyleMetrics.padding_8;
+        spacing: MaterialStyleMetrics.spacing_16;
+        if root.picture.width > 0 : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: MaterialStyleMetrics.size_40;
+                height: MaterialStyleMetrics.size_40;
+                border-radius: MaterialStyleMetrics.border_radius_12;
+                clip: true;
+                Image { width: 100%; height: 100%; source: root.picture; image-fit: contain; }
+            }
+        }
+        if root.picture.width == 0 && root.icon.width > 0 : VerticalLayout {
+            alignment: center;
+            Icon { width: MaterialStyleMetrics.icon_size_24; source: root.icon; colorize: MaterialPalette.on_surface_variant; }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            MaterialText {
+                text: root.text;
+                style: MaterialTypography.body_large;
+                color: root.selected ? MaterialPalette.on_secondary_container : MaterialPalette.on_surface;
+                overflow: elide;
+            }
+            if root.supporting-text != "" : MaterialText {
+                text: root.supporting-text;
+                style: MaterialTypography.body_medium;
+                color: MaterialPalette.on_surface_variant;
+                overflow: elide;
+            }
+        }
+        @children
+    }
+}
+
+// a small status label (M3 assist chip look, not interactive)
+export component Tag {
+    in property <string> text;
+    in property <bool> strong;
+    HorizontalLayout {
+        alignment: center;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                background: root.strong ? MaterialPalette.tertiary_container : transparent;
+                border-color: root.strong ? transparent : MaterialPalette.outline_variant;
+                border-width: 1px;
+                border-radius: MaterialStyleMetrics.border_radius_8;
+                HorizontalLayout {
+                    padding-left: MaterialStyleMetrics.padding_8;
+                    padding-right: MaterialStyleMetrics.padding_8;
+                    padding-top: MaterialStyleMetrics.padding_4;
+                    padding-bottom: MaterialStyleMetrics.padding_4;
+                    MaterialText {
+                        text: root.text;
+                        style: MaterialTypography.label_medium;
+                        color: root.strong ? MaterialPalette.on_tertiary_container : MaterialPalette.on_surface_variant;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// an M3 section heading (title small, primary)
+export component Heading inherits MaterialText {
+    style: MaterialTypography.title_small;
+    color: MaterialPalette.primary;
+}
+
+// A slider that follows the pointer: pressing anywhere on it sets the value, and holding the button drags it (the Material one moves only by its thumb).
+// `step` rounds the value; `edited` fires while it moves, `released` when the button goes up.
+export component DragSlider {
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in property <float> step: 1;
+    in property <bool> enabled: true;
+    in-out property <float> value;
+    callback edited(float);
+    callback released(float);
+    min-height: 40px;
+    property <length> thumb-size: 24px;
+    property <length> usable: max(1px, root.width - root.thumb-size);
+    function at(x: length) -> float {
+        clamp(Math.round((root.minimum + (x - root.thumb-size / 2) / root.usable * (root.maximum - root.minimum)) / root.step) * root.step, root.minimum, root.maximum)
+    }
+    track := Rectangle {
+        y: (root.height - self.height) / 2;
+        height: 8px;
+        background: MaterialPalette.surface_container_highest;
+        border-radius: self.height / 2;
+        Rectangle {
+            width: thumb.x + root.thumb-size / 2;
+            background: root.enabled ? MaterialPalette.primary : MaterialPalette.outline;
+            border-radius: parent.border-radius;
+        }
+    }
+    thumb := Rectangle {
+        width: root.thumb-size;
+        height: root.thumb-size;
+        x: root.usable * (root.value - root.minimum) / (root.maximum - root.minimum);
+        y: (root.height - self.height) / 2;
+        border-radius: self.width / 2;
+        background: root.enabled ? MaterialPalette.primary : MaterialPalette.outline;
+        border-width: touch.pressed ? 4px : 0px;
+        border-color: MaterialPalette.primary_container;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                root.value = root.at(self.mouse-x);
+                root.edited(root.value);
+            }
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up) {
+                root.released(root.value);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.value = root.at(self.mouse-x);
+                root.edited(root.value);
+            }
+        }
+    }
+}
+
+// The compact navigation bar. Material's pads every item by 20px a side, which cuts six labels short on a ~400dp phone ("Propert…").
+export component BottomBar inherits Rectangle {
+    in property <[NavigationItem]> items;
+    in property <int> current-index;
+    callback index-changed(int);
+    in property <bool> short;
+    height: root.short ? 56px : 80px;
+    background: MaterialPalette.surface_container;
+    HorizontalLayout {
+        for item[i] in root.items : Rectangle {
+            horizontal-stretch: 1;
+            accessible-role: button;
+            accessible-label: item.text;
+            accessible-action-default => { root.index-changed(i); }
+            Rectangle {
+                y: 12px;
+                width: min(56px, parent.width);
+                height: 32px;
+                border-radius: 16px;
+                background: i == root.current-index ? MaterialPalette.secondary_container : transparent;
+                Image { source: item.icon; width: 24px; height: 24px; colorize: MaterialPalette.on_surface; }
+            }
+            if !root.short : MaterialText {
+                y: 48px;
+                width: parent.width;
+                text: item.text;
+                font-size: 11px;
+                horizontal-alignment: center;
+                color: MaterialPalette.on_surface;
+            }
+            TouchArea { clicked => { root.index-changed(i); } }
+        }
+    }
+}
+
+// The window's width less the navigation rail, set by AppWindow: the one number every wrapping control sizes itself from (a control that read its
+// own width would loop with the layout that sizes it).
+export global Metrics {
+    in-out property <length> content-width: 400px;
+    in-out property <bool> compact: true;     // the bottom bar and the floating button: the pager row keeps room for the button
+    in-out property <int> cols: 1;            // columns of a page: one per ~640 dp, at most 3
+    in-out property <length> col-width: 400px;  // one column's width, at most 840 dp
+    in-out property <length> page-max: 840px;   // the widest a page grows: its columns together
+    // the margin each side of a page `w` wide (a layout's max-width alone leaves it at its preferred width)
+    pure public function side(w: length) -> length { max(0px, (w - self.page-max) / 2) }
+}
+
+// A row of exclusive choices that never runs past the edge: as many equal cells per line as fit, the choices spread evenly over the lines.
+// `labels` and `values` (the label when empty) are parallel; `reserve` is what the page and card paddings take, `cap` the page's maximum width.
+export component ChoiceRow inherits Rectangle {
+    in property <[string]> labels;
+    in property <[string]> values;
+    in property <string> current;
+    in property <bool> enabled: true;
+    in property <length> reserve: 64px;
+    in property <length> cap: 100000px;
+    in property <length> min-cell: 104px;
+    callback chosen(string);
+    property <length> gap: 8px;
+    property <length> avail: max(min(Metrics.content-width, root.cap) - root.reserve, root.min-cell);
+    property <int> max-cols: max(1, Math.floor((root.avail + root.gap) / (root.min-cell + root.gap)));
+    property <int> line-count: Math.ceil(root.labels.length / root.max-cols);
+    property <int> cols: max(1, Math.ceil(root.labels.length / max(1, root.line-count)));
+    property <length> cell: (root.avail - (root.cols - 1) * root.gap) / root.cols;
+    property <length> total: max(1, root.line-count) * 40px + max(0, root.line-count - 1) * root.gap;
+    preferred-height: root.total;
+    min-height: root.total;
+    max-height: root.total;
+    min-width: 0px;
+    for label[i] in root.labels : Rectangle {
+        property <string> value: i < root.values.length ? root.values[i] : label;
+        property <bool> on: root.current == self.value;
+        x: mod(i, root.cols) * (root.cell + root.gap);
+        y: Math.floor(i / root.cols) * (40px + root.gap);
+        width: root.cell;
+        height: 40px;
+        border-radius: 20px;
+        background: self.on ? MaterialPalette.primary : MaterialPalette.secondary_container;
+        opacity: root.enabled ? 1 : 0.5;
+        accessible-role: button;
+        accessible-label: label;
+        accessible-checked: self.on;
+        accessible-action-default => { if root.enabled && !self.on { root.chosen(self.value); } }
+        MaterialText {
+            x: 8px;
+            width: parent.width - 16px;
+            height: parent.height;
+            text: label;
+            style: MaterialTypography.label_large;
+            color: parent.on ? MaterialPalette.on_primary : MaterialPalette.on_secondary_container;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        TouchArea { enabled: root.enabled; clicked => { if !parent.on { root.chosen(parent.value); } } }
+    }
+}
+
+// Pages of a list of known size instead of a scroll: `first` is the index of the page's first item, `per-page` how many fit. Shown only when
+// there is more than one page (its room is kept); `title` (when set) names the page instead of "a-b of N". With the floating button (`fab`, compact window) the bar is
+// always there, on the button's left: the page's size never depends on whether there are pages.
+export component PagerBar inherits Rectangle {
+    in property <int> count;
+    in property <int> per-page: 1;
+    in-out property <int> page;
+    in property <string> title;
+    out property <int> pages: max(1, Math.ceil(root.count / max(1, root.per-page)));
+    out property <int> first: min(root.page, root.pages - 1) * max(1, root.per-page);
+    in property <bool> always;
+    in property <bool> fab;  // the page has the floating button in its corner
+    property <bool> under-fab: Metrics.compact && root.fab;
+    out property <bool> needed: root.pages > 1 || root.always;
+    changed pages => { if root.page >= root.pages { root.page = root.pages - 1; } }
+    // its height never depends on the page count (the page size reads the space left: that would loop)
+    in property <bool> collapse;  // the tab has no list
+    height: root.collapse ? 0px : root.under-fab ? 72px : 48px;
+    visible: root.needed && !root.collapse;
+    // no layout in here: the text changes with the page size, and a layout would feed it back into the room the size is computed from
+    property <length> text-w: root.under-fab ? 96px : 180px;
+    property <length> x0: root.under-fab ? 16px : (root.width - (48px + 8px + root.text-w + 8px + 48px)) / 2;
+    property <length> row-y: root.under-fab ? root.height - 40px - 16px : (root.height - 40px) / 2;
+    TonalButton { x: root.x0; y: root.row-y; width: 48px; height: 40px; text: "‹"; accessible-label: "Previous page"; enabled: root.page > 0; clicked => { root.page = root.page - 1; } }
+    MaterialText {
+        x: root.x0 + 56px;
+        y: root.row-y;
+        width: root.text-w;
+        height: 40px;
+        text: root.title != "" ? root.title : (root.first + 1) + "–" + min(root.count, root.first + root.per-page) + " of " + root.count;
+        style: MaterialTypography.label_large;
+        color: MaterialPalette.on_surface_variant;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    TonalButton { x: root.x0 + 56px + root.text-w + 8px; y: root.row-y; width: 48px; height: 40px; text: "›"; accessible-label: "Next page"; enabled: root.page < root.pages - 1; clicked => { root.page = root.page + 1; } }
+}
+
+// The room a page's list or cards get: what the rest of the page leaves (a page reads `body.height` for how many fit). A Rectangle with a layout
+// anywhere beneath it feeds that layout's size back into its own, and the page size comes from it: a binding loop. So `body` stays empty
+// and the content is an `Overlay` over it (the same place), outside the page's layout.
+export component PageBody inherits Rectangle {
+    vertical-stretch: 1;
+    min-height: 0px;
+    preferred-height: 0px;
+    max-height: 100000px;
+}
+
+export component Overlay inherits Rectangle { clip: true; }

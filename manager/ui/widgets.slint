@@ -196,10 +196,37 @@ export component BottomBar inherits Rectangle {
     }
 }
 
+// The navigation of a phone turned on its side: a column of icons at the left edge, so the page keeps the whole height.
+export component SideRail inherits Rectangle {
+    in property <[NavigationItem]> items;
+    in property <int> current-index;
+    callback index-changed(int);
+    width: 56px;
+    background: MaterialPalette.surface_container;
+    VerticalLayout {
+        for item[i] in root.items : Rectangle {
+            vertical-stretch: 1;
+            accessible-role: button;
+            accessible-label: item.text;
+            accessible-action-default => { root.index-changed(i); }
+            Rectangle {
+                width: 48px;
+                height: min(32px, parent.height);
+                border-radius: 16px;
+                background: i == root.current-index ? MaterialPalette.secondary_container : transparent;
+                Image { source: item.icon; width: 24px; height: 24px; colorize: MaterialPalette.on_surface; }
+            }
+            TouchArea { clicked => { root.index-changed(i); } }
+        }
+    }
+}
+
 // The window's width less the navigation rail, set by AppWindow: the one number every wrapping control sizes itself from (a control that read its
 // own width would loop with the layout that sizes it).
 export global Metrics {
     in-out property <length> content-width: 400px;
+    in-out property <bool> short: false;      // a phone turned on its side (< 420 dp high): a side rail, pages with their own columns
+    in-out property <bool> cramped: false;    // the hardware page has little room per card: long texts are cut to their first lines
     in-out property <bool> compact: true;     // the bottom bar and the floating button: the pager row keeps room for the button
     in-out property <int> cols: 1;            // columns of a page: one per ~640 dp, at most 3
     in-out property <length> col-width: 400px;  // one column's width, at most 840 dp

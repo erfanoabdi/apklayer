@@ -2,18 +2,19 @@
 import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, FilledButton, TonalButton, OutlineButton,
          IconButton, TextField, OutlinedCard, HorizontalDivider, VerticalDivider, Switch, FilterChip } from "@material";
 import { Backend, AppIcons, AppEntry } from "backend.slint";
-import { Row, Tag, Heading, DragSlider, ChoiceRow, PagerBar, PageBody, Overlay } from "widgets.slint";
+import { Row, Tag, Heading, DragSlider, ChoiceRow, PagerBar, PageBody, Overlay, Metrics } from "widgets.slint";
 import { AddonsSection } from "addons.slint";
 import { ConfigRows } from "settings.slint";
 
 component SettingCard inherits OutlinedCard {
+    in property <bool> tight;
     in property <string> title;
     in property <string> help;
     VerticalLayout {
         padding: MaterialStyleMetrics.padding_16;
         spacing: MaterialStyleMetrics.spacing_8;
         MaterialText { text: root.title; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; wrap: word-wrap; }
-        MaterialText { text: root.help; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
+        if !root.tight : MaterialText { text: root.help; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
         @children
     }
 }
@@ -27,26 +28,36 @@ component AppDetail {
     property <string> section: "General";
     property <[string]> tabs: Backend.app-config.length > 0 ? ["General", "Display", "Upscale", "Perms", "Info", "Config"] : ["General", "Display", "Upscale", "Perms", "Info"];
     // the pane's width less the page padding (16 + 16) and the card padding (16 + 16)
-    property <length> reserve: 64px + (root.show-back ? 0px : 361px);
+    property <length> reserve: Metrics.short ? Metrics.content-width - body.width + 32px : 64px + (root.show-back ? 0px : 361px);
     changed app => { root.section = "General"; }
     changed section => { pager.page = 0; }
     // paged like the lists: rows are 72, a settings card ~280, a setting of the Config tab ~220; the body is what the header and tabs leave
+    // little height left (a turned phone, a small one): the cards drop their help text
+    property <bool> tight: Metrics.short || body.height < 260px;
     property <bool> rows: root.section == "Perms" || root.section == "Info";
-    property <int> per-page: max(1, Math.floor((body.height - (root.section == "Config" ? 70px : 0px)) / (root.rows ? 72px : root.section == "Config" ? 220px : 280px)));
+    property <int> per-page: max(1, Math.floor((body.height - (root.section == "Config" ? (root.tight ? 0px : 70px) : root.rows ? 16px : 0px)) / (root.rows ? 72px : root.section == "Config" ? (root.tight ? 150px : 220px) : (root.tight ? 160px : 280px))));
     property <int> count: root.section == "Perms" ? Backend.app-permissions.length : root.section == "Info" ? Backend.app-info.length
-                        : root.section == "Config" ? Backend.app-config.length : root.section == "General" ? 0 : 2;
+                        : root.section == "Config" ? Backend.app-config.length : root.section == "General" ? 0 : root.section == "Upscale" && root.tight ? 3 : 2;
     function card(k: int) -> bool { k >= pager.first && k < pager.first + root.per-page; }
 
 holder := Rectangle {
-    VerticalLayout {
-        padding: MaterialStyleMetrics.padding_16;
+    // positioned by hand, no layout around body and pager (see PageBody). A phone turned on its side (short): the header, buttons and tabs in a
+    // column at the left, the section and its pager over the whole height; else one below the other
+    property <length> pad: MaterialStyleMetrics.padding_16;
+    property <length> left: Metrics.short ? 200px + 2 * self.pad : self.pad;
+    property <length> top: Metrics.short ? self.pad : self.pad + head.preferred-height + MaterialStyleMetrics.spacing_12;
+    head := VerticalLayout {
+        x: holder.pad;
+        y: holder.pad;
+        height: self.preferred-height;
+        width: Metrics.short ? 200px : holder.width - 2 * holder.pad;
         spacing: MaterialStyleMetrics.spacing_12;
         HorizontalLayout {
             spacing: MaterialStyleMetrics.spacing_12;
             if root.show-back : VerticalLayout { alignment: center; IconButton { icon: AppIcons.back; tooltip: "Back"; clicked => { root.back(); } } }
             Rectangle {
-                width: MaterialStyleMetrics.size_56;
-                height: MaterialStyleMetrics.size_56;
+                width: Metrics.short ? MaterialStyleMetrics.size_40 : MaterialStyleMetrics.size_56;
+                height: Metrics.short ? MaterialStyleMetrics.size_40 : MaterialStyleMetrics.size_56;
                 border-radius: MaterialStyleMetrics.border_radius_12;
                 clip: true;
                 Image { width: 100%; height: 100%; source: root.app.icon; image-fit: contain; }
@@ -55,12 +66,11 @@ holder := Rectangle {
                 alignment: center;
                 horizontal-stretch: 1;
                 min-width: 0px;
-                MaterialText { text: root.app.label; style: MaterialTypography.title_large; color: MaterialPalette.on_surface; overflow: elide; }
-                MaterialText { text: root.app.package + (root.app.version != "" ? " · " + root.app.version : ""); style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; overflow: elide; }
+                MaterialText { text: root.app.label; style: Metrics.short ? MaterialTypography.title_medium : MaterialTypography.title_large; color: MaterialPalette.on_surface; overflow: elide; }
+                if !Metrics.short : MaterialText { text: root.app.package + (root.app.version != "" ? " · " + root.app.version : ""); style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; overflow: elide; }
             }
             if root.app.system : VerticalLayout { alignment: center; Tag { text: "System"; } }
         }
-
         HorizontalLayout {
             spacing: MaterialStyleMetrics.spacing_8;
             alignment: start;
@@ -70,13 +80,23 @@ holder := Rectangle {
         ChoiceRow {
             labels: root.tabs;
             current: root.section;
-            reserve: root.reserve - 32px;
-            cap: 1201px;
-            min-cell: 72px;
+            reserve: Metrics.short ? 0px : root.reserve - 32px;
+            cap: Metrics.short ? 200px : 1201px;
+            min-cell: Metrics.short ? 96px : 72px;
             chosen(v) => { root.section = v; }
         }
-        body := PageBody { }
-        pager := PagerBar { count: root.count; per-page: root.per-page; collapse: root.section == "General"; }
+    }
+    body := PageBody {
+        x: holder.left;
+        y: holder.top;
+        width: holder.width - holder.left - holder.pad;
+        height: max(0px, holder.height - holder.top - holder.pad - pager.height - (pager.height > 0px ? MaterialStyleMetrics.spacing_12 : 0px));
+    }
+    pager := PagerBar {
+        x: holder.left;
+        y: body.y + body.height + MaterialStyleMetrics.spacing_12;
+        width: body.width;
+        count: root.count; per-page: root.per-page; collapse: root.section == "General";
     }
 Overlay {
   x: body.absolute-position.x - holder.absolute-position.x; y: body.absolute-position.y - holder.absolute-position.y; width: body.width; height: body.height;
@@ -131,13 +151,14 @@ Overlay {
                     HorizontalLayout {
                         spacing: MaterialStyleMetrics.spacing_8;
                         alignment: start;
-                        OutlineButton { text: "Clear data…"; icon: AppIcons.clean; enabled: !Backend.busy; clicked => { root.confirm("clear-data", root.app.package); } }
-                        OutlineButton { text: "Uninstall…"; icon: AppIcons.delete; enabled: !Backend.busy; clicked => { root.confirm("uninstall", root.app.package); } }
+                        OutlineButton { text: Metrics.content-width < 400px ? "Clear" : "Clear data…"; accessible-label: "Clear data…"; icon: AppIcons.clean; enabled: !Backend.busy; clicked => { root.confirm("clear-data", root.app.package); } }
+                        OutlineButton { text: Metrics.content-width < 400px ? "Uninstall" : "Uninstall…"; accessible-label: "Uninstall…"; icon: AppIcons.delete; enabled: !Backend.busy; clicked => { root.confirm("uninstall", root.app.package); } }
                     }
                 }
                 if root.section == "Display" : VerticalLayout {
                     spacing: MaterialStyleMetrics.spacing_12;
                     if root.card(0) : SettingCard {
+                        tight: root.tight;
                         title: "Window style of this app";
                         help: "Mobile (maximized, navigation bar) or desktop (floating window); the default follows the instance. Applied at once.";
                         ChoiceRow {
@@ -147,10 +168,12 @@ Overlay {
                             enabled: !Backend.busy;
                             reserve: root.reserve;
                             cap: 1201px;
+                            min-cell: root.tight ? 64px : 104px;
                             chosen(v) => { Backend.set-setting("window-mode." + root.app.package, v); }
                         }
                     }
                     if root.card(1) : SettingCard {
+                        tight: root.tight;
                         title: "Render scale";
                         help: "Share of the window's pixels the app renders: below 100% is faster, above is sharper. On the next start.";
                         MaterialText { text: Backend.app-resolution-text; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface; wrap: word-wrap; }
@@ -176,29 +199,49 @@ Overlay {
                 if root.section == "Upscale" : VerticalLayout {
                     spacing: MaterialStyleMetrics.spacing_12;
                     if root.card(0) : SettingCard {
+                        tight: root.tight;
                         title: "Upscaling";
                         help: "Sharpens a scaled picture instead of a soft stretch (with anti-aliasing). On the next start.";
                         ChoiceRow {
-                            labels: ["FSR 1", "Fast", "Neural (beta)", "Off"];
+                            labels: root.tight ? ["FSR 1", "Fast", "Neural", "Off"] : ["FSR 1", "Fast", "Neural (beta)", "Off"];
                             values: ["sharp", "fast", "neural", "off"];
                             current: Backend.app-render-filter-setting;
                             enabled: !Backend.busy;
                             reserve: root.reserve;
                             cap: 1201px;
+                            min-cell: root.tight ? 64px : 104px;
                             chosen(v) => { Backend.set-setting("render-filter." + root.app.package, v); }
                         }
-                        MaterialText { text: "Sharpness"; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; }
+                        if !root.tight : MaterialText { text: "Sharpness"; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; }
+                        if !root.tight : VerticalLayout {
                         ChoiceRow {
-                            labels: ["Medium", "Off", "Low", "High"];
+                            labels: root.tight ? ["Mid", "Off", "Low", "High"] : ["Medium", "Off", "Low", "High"];
                             values: ["", "off", "low", "high"];
                             current: Backend.app-render-sharpness-setting;
                             enabled: !Backend.busy;
                             reserve: root.reserve;
                             cap: 1201px;
+                            min-cell: root.tight ? 64px : 104px;
+                            chosen(v) => { Backend.set-setting("render-sharpness." + root.app.package, v); }
+                        }
+                        }
+                    }
+                    if root.tight && root.card(1) : SettingCard {  // little height: the sharpness has its own card
+                        tight: root.tight;
+                        title: "Sharpness";
+                        ChoiceRow {
+                            labels: root.tight ? ["Mid", "Off", "Low", "High"] : ["Medium", "Off", "Low", "High"];
+                            values: ["", "off", "low", "high"];
+                            current: Backend.app-render-sharpness-setting;
+                            enabled: !Backend.busy;
+                            reserve: root.reserve;
+                            cap: 1201px;
+                            min-cell: root.tight ? 64px : 104px;
                             chosen(v) => { Backend.set-setting("render-sharpness." + root.app.package, v); }
                         }
                     }
-                    if root.card(1) : SettingCard {
+                    if root.card(root.tight ? 2 : 1) : SettingCard {
+                        tight: root.tight;
                         title: "Frame generation (beta)";
                         help: "Adds in-between frames (Max: every screen refresh). About one frame more latency. On the next start.";
                         ChoiceRow {
@@ -208,7 +251,7 @@ Overlay {
                             enabled: !Backend.busy;
                             reserve: root.reserve;
                             cap: 1201px;
-                            min-cell: 72px;
+                            min-cell: root.tight ? 64px : 104px;
                             chosen(v) => { Backend.set-setting("framegen." + root.app.package, v); }
                         }
                     }
@@ -250,10 +293,10 @@ Overlay {
                 }
                 if root.section == "Config" : VerticalLayout {
                     spacing: MaterialStyleMetrics.spacing_12;
-                    MaterialText { text: "A change applies at the app's next cold start: stop the app (or it restarts on its own) for it to take effect."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
+                    if !root.tight : MaterialText { text: "A change applies at the app's next cold start: stop the app (or it restarts on its own) for it to take effect."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
                     OutlinedCard {
                         VerticalLayout {  // the card's children sit in a plain Rectangle: without a layout ConfigRows takes its one-line preferred width and is clipped
-                            ConfigRows { entries: Backend.app-config; app: root.app.package; reserve: root.reserve; first: pager.first; count: root.per-page; }
+                            ConfigRows { tight: root.tight; entries: Backend.app-config; app: root.app.package; reserve: root.reserve; first: pager.first; count: root.per-page; }
                         }
                     }
                 }

@@ -1,0 +1,129 @@
+// Settings: the user's settings of `apklayer config` (cli/config.cpp lists them: this page has no table of its own). ConfigRows draws a list of them,
+// global on the Settings page, one app's in its detail. A choice is a row of buttons, a text a field (Enter saves, empty goes back to the default).
+import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, FilledButton, TonalButton, TextButton, TextField, FilledCard } from "@material";
+import { Backend, ConfigEntry } from "backend.slint";
+import { Tag, ChoiceRow, PagerBar, Metrics, PageBody, Overlay } from "widgets.slint";
+
+export component ConfigRows inherits VerticalLayout {  // itself the layout: a wrapping element left its parent card too short for the last row
+    in property <[ConfigEntry]> entries;
+    in property <string> app;      // "": the global settings
+    in property <length> reserve: 64px;  // the page and card paddings around the rows
+    in property <int> first: 0;           // paged: the first entry shown and how many (0: all)
+    in property <int> count: 0;
+
+    for e[ei] in root.entries : VerticalLayout { if root.count == 0 || (ei >= root.first && ei < root.first + root.count) : VerticalLayout {
+        // not Row: its one-line, elided help made the row as wide as the longest help and clipped the page. The help is a direct child of this
+        // layout. min-height: a wrapped text counts one line in its minimum, and the scroll view sizes from minimums: the card lost its last row
+        HorizontalLayout {
+            padding-left: MaterialStyleMetrics.padding_16;
+            padding-right: MaterialStyleMetrics.padding_16;
+            padding-top: MaterialStyleMetrics.padding_8;
+            spacing: MaterialStyleMetrics.spacing_16;
+            MaterialText { text: e.title; style: MaterialTypography.body_large; color: MaterialPalette.on_surface; wrap: word-wrap; min-height: self.preferred-height; horizontal-stretch: 1; vertical-alignment: center; }
+            if e.own : Tag { text: root.app == "" ? "Set" : "This app"; strong: true; }
+        }
+        if e.help != "" : HorizontalLayout {
+            padding-left: MaterialStyleMetrics.padding_16;
+            padding-right: MaterialStyleMetrics.padding_16;
+            MaterialText { text: e.help; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; wrap: word-wrap; min-height: self.preferred-height; }
+        }
+        Rectangle { height: MaterialStyleMetrics.padding_8; }
+        HorizontalLayout {
+            padding-left: MaterialStyleMetrics.padding_16;
+            padding-right: MaterialStyleMetrics.padding_16;
+            padding-bottom: MaterialStyleMetrics.padding_8;
+            spacing: MaterialStyleMetrics.spacing_8;
+            alignment: start;
+            if e.kind == "choice" : ChoiceRow { horizontal-stretch: 1; labels: e.choices; current: e.value; enabled: !Backend.busy; reserve: root.reserve + 32px; cap: root.app == "" ? Metrics.col-width : 100000px; chosen(c) => { Backend.set-config(root.app, e.key, c); } }
+            if e.kind == "text" : TextField {
+                horizontal-stretch: 1;
+                min-width: 240px;
+                label: e.title;
+                accessible-label: e.title;
+                text: e.value;
+                accepted(t) => { Backend.set-config(root.app, e.key, t); }
+            }
+            if e.own : TextButton { text: "Reset"; enabled: !Backend.busy; clicked => { Backend.set-config(root.app, e.key, ""); } }
+        }
+    } }
+}
+
+export component SettingsPage {
+    property <string> view: "Data";
+    // a setting is ~220 (its title, help, choices), a card of the Data tab ~200
+    property <bool> data: root.view == "Data";
+    property <int> per-col: max(1, Math.floor(body.height / (root.data ? 200px : 220px)));
+    property <int> per-page: root.per-col * (root.data ? 1 : Metrics.cols);
+    changed view => { pager.page = 0; }
+holder := Rectangle {
+    HorizontalLayout {
+        padding-left: Metrics.side(holder.width);
+        padding-right: Metrics.side(holder.width);
+        VerticalLayout {
+            padding: MaterialStyleMetrics.padding_16;
+            spacing: MaterialStyleMetrics.spacing_8;
+            ChoiceRow { labels: ["Data", "Options"]; current: root.view; reserve: 32px; cap: Metrics.col-width; chosen(v) => { root.view = v; } }
+            body := PageBody { }
+            pager := PagerBar { count: root.data ? 2 : Backend.config.length; per-page: root.per-page; }
+        }
+    }
+Overlay {
+  x: body.absolute-position.x - holder.absolute-position.x; y: body.absolute-position.y - holder.absolute-position.y; width: body.width; height: body.height;
+  
+                vertical-stretch: 1;
+                if root.data : ScrollView {  // the net for a card taller than the window
+                    width: min(parent.width, 840px);
+                    height: parent.height;
+                    viewport-width: self.visible_width;
+                    VerticalLayout {
+                        spacing: MaterialStyleMetrics.spacing_8;
+                        alignment: start;
+                        if pager.first == 0 : FilledCard {
+                            VerticalLayout {
+                                padding: MaterialStyleMetrics.padding_16;
+                                MaterialText {
+                                    text: "Settings of apklayer for every instance and app; they apply the next time what they affect starts. A setting can also be changed for one app in its page, and from a terminal: apklayer config set <key> <value> [--app <package>].";
+                                    style: MaterialTypography.body_medium;
+                                    color: MaterialPalette.on_surface;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        if pager.first + root.per-page > 1 : FilledCard {
+                            VerticalLayout {
+                                padding: MaterialStyleMetrics.padding_16;
+                                spacing: MaterialStyleMetrics.spacing_8;
+                                MaterialText { text: "Data location"; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; }
+                                MaterialText {
+                                    text: "Apps, runtimes and instances are in " + Backend.data-location + ". Enter a folder on another drive to move them there (copied, then the old copy is removed; every instance is stopped first, so close your apps).";
+                                    style: MaterialTypography.body_medium;
+                                    color: MaterialPalette.on_surface;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: MaterialStyleMetrics.spacing_8;
+                                    target := TextField {
+                                        horizontal-stretch: 1;
+                                        label: "New folder (absolute path, empty or new)";
+                                        accessible-label: "New data folder";
+                                    }
+                                    FilledButton {
+                                        text: "Move";
+                                        enabled: !Backend.busy && target.text != "";
+                                        clicked => { Backend.move-data(target.text); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !root.data : HorizontalLayout {
+                    width: parent.width;
+                    height: parent.height;
+                    spacing: MaterialStyleMetrics.spacing_16;
+                    for c in Metrics.cols : ConfigRows { alignment: start; entries: Backend.config; app: ""; first: pager.first + c * root.per-col; count: root.per-col; }
+                }
+            
+}
+}
+}
