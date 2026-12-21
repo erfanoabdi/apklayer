@@ -1,3 +1,11 @@
+## 2026-12-21: haydn camera capture and device codecs
+- Build log (server `aer_erfan_ubuntu`, `gsi_arm64 userdebug`, `flock -n ~/los24-build.lock m libapklayer_cameraserver`, incremental, nothing removed): HidlCamera3Device.cpp patch (patches/aosp/frameworks/av 0009), log `~/los24-build-uthaydn4.log`.
+- Build log (same, `m libapklayer_cameraserver libcodec2_client`, log `~/los24-build-uthaydn5.log`, completed): the server's frameworks/av had only 0008; 0001-0007 applied first, so both libs carry them.
+- Camera: a HIDL HAL refused every request over post-Android 13 byte tags (av 0009 drops them). Camera1 needed 0003. On the phone (screen off, backlight 0; greeter not active, so capture behind the lock screen was not checked; apps started over ssh): camera2 preview, YUV, JPEG and Camera1 frames, `[cam] PASS`; after it the test's activity starts again in the portrait window and fails (NPE on its SurfaceTexture, not looked into).
+- Device codecs: the instance lacked `ro.media.xml_variant.codecs`, so the list had no QTI codecs and the AAC encoder did not start; the CLI now copies `ro.media.xml_variant.` from the host. With a CLI built from this tree (ubuntu:24.04 container), fresh instance: `DEVICE PASS` (AAC c2.android, H.264 c2.qti encode and decode, no sound). Not run on the X23.
+- The phone's 0.5.21 runtime has both new libs (originals `*.so.orig` in android-libs).
+- hello.nativecodec: `-Dhello.videoonly=true` skips the audio encoder.
+
 ## 2026-12-21: WebView beside another WebView app; dialogs, density and 12to11 lookup on X11
 - A second app's WebView never loaded (NewPipe holds one): both apps' renderers were instance "0" of one hub process, and each renderer's service was forwarded again to one shared process. An instance name is now scoped by its caller and its process runs the service itself (HubServices.java). MacBook: the page shows with NewPipe running.
 - The hub's dialogs are transient for the app's window (set_parent, its app id and icon), titled by their question (bridge/shell/window.c).

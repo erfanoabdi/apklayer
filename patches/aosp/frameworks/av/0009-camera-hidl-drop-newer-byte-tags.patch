@@ -1,0 +1,95 @@
+From: Erfan Abdi <erfangplus@gmail.com>
+Subject: [PATCH] apklayer: no post-Android 13 byte tags in a HIDL camera HAL's capture requests
+
+The framework adds keys such as android.control.zoomMethod to requests. An Android 13 HIDL HAL's libcamera_metadata does not know
+them and fails the whole request ("tag type -1, but the type was 0", processCaptureRequest -22; Xiaomi haydn on Ubuntu Touch).
+Against frameworks/av 937eb9047ec2 (REVISION). Apply: patches/apply aosp <LineageOS tree>.
+---
+diff --git a/services/camera/libcameraservice/device3/hidl/HidlCamera3Device.cpp b/services/camera/libcameraservice/device3/hidl/HidlCamera3Device.cpp
+index 1df9feaf6b..cb16825350 100644
+--- a/services/camera/libcameraservice/device3/hidl/HidlCamera3Device.cpp
++++ b/services/camera/libcameraservice/device3/hidl/HidlCamera3Device.cpp
+@@ -66,6 +66,7 @@
+ #include "HidlCamera3Device.h"
+ 
+ #include <algorithm>
++#include <list>
+ #include <tuple>
+ 
+ using namespace android::camera3;
+@@ -1583,6 +1584,25 @@ status_t HidlCamera3Device::HidlHalInterface::processBatchCaptureRequests(
+     common::V1_0::Status status = common::V1_0::Status::INTERNAL_ERROR;
+     *numRequestProcessed = 0;
+ 
++    // apklayer patch: a HIDL HAL (Android 13 or older) rejects a whole request over a byte tag its libcamera_metadata does not know
++    // ("tag type -1"): those the framework added later are left out. `stripped` owns the copies until the HAL call returned.
++    std::list<CameraMetadata> stripped;
++    auto halSettings = [&stripped](const camera_metadata_t* in) -> const camera_metadata_t* {
++        static constexpr uint32_t kNewer[] = {ANDROID_CONTROL_AUTOFRAMING, ANDROID_CONTROL_ZOOM_METHOD,
++                ANDROID_CONTROL_AE_PRIORITY_MODE};
++        camera_metadata_ro_entry_t e;
++        if (std::none_of(std::begin(kNewer), std::end(kNewer),
++                [&](uint32_t tag) { return find_camera_metadata_ro_entry(in, tag, &e) == OK; })) {
++            return in;
++        }
++        CameraMetadata& copy = stripped.emplace_back();
++        copy = in;
++        for (uint32_t tag : kNewer) copy.erase(tag);
++        const camera_metadata_t* out = copy.getAndLock();
++        copy.unlock(out);  // the buffer stays put: the copy is not changed again
++        return out;
++    };
++
+     // Write metadata to FMQ.
+     for (size_t i = 0; i < batchSize; i++) {
+         camera_capture_request_t* request = requests[i];
+@@ -1596,9 +1616,10 @@ status_t HidlCamera3Device::HidlHalInterface::processBatchCaptureRequests(
+         }
+ 
+         if (request->settings != nullptr) {
+-            size_t settingsSize = get_camera_metadata_size(request->settings);
++            const camera_metadata_t* settings = halSettings(request->settings);
++            size_t settingsSize = get_camera_metadata_size(settings);
+             if (mRequestMetadataQueue != nullptr && mRequestMetadataQueue->write(
+-                    reinterpret_cast<const uint8_t*>(request->settings), settingsSize)) {
++                    reinterpret_cast<const uint8_t*>(settings), settingsSize)) {
+                 captureRequest->settings.resize(0);
+                 captureRequest->fmqSettingsSize = settingsSize;
+             } else {
+@@ -1606,9 +1627,8 @@ status_t HidlCamera3Device::HidlHalInterface::processBatchCaptureRequests(
+                     ALOGW("%s: couldn't utilize fmq, fallback to hwbinder", __FUNCTION__);
+                 }
+                 captureRequest->settings.setToExternal(
+-                        reinterpret_cast<uint8_t*>(const_cast<camera_metadata_t*>(
+-                                request->settings)),
+-                        get_camera_metadata_size(request->settings));
++                        reinterpret_cast<uint8_t*>(const_cast<camera_metadata_t*>(settings)),
++                        settingsSize);
+                 captureRequest->fmqSettingsSize = 0u;
+             }
+         } else {
+@@ -1632,9 +1652,10 @@ status_t HidlCamera3Device::HidlHalInterface::processBatchCaptureRequests(
+             physicalCameraSettings.resize(request->num_physcam_settings);
+             for (size_t j = 0; j < request->num_physcam_settings; j++) {
+                 if (request->physcam_settings != nullptr) {
+-                    size_t settingsSize = get_camera_metadata_size(request->physcam_settings[j]);
++                    const camera_metadata_t* settings = halSettings(request->physcam_settings[j]);
++                    size_t settingsSize = get_camera_metadata_size(settings);
+                     if (mRequestMetadataQueue != nullptr && mRequestMetadataQueue->write(
+-                                reinterpret_cast<const uint8_t*>(request->physcam_settings[j]),
++                                reinterpret_cast<const uint8_t*>(settings),
+                                 settingsSize)) {
+                         physicalCameraSettings[j].settings.resize(0);
+                         physicalCameraSettings[j].fmqSettingsSize = settingsSize;
+@@ -1643,9 +1664,8 @@ status_t HidlCamera3Device::HidlHalInterface::processBatchCaptureRequests(
+                             ALOGW("%s: couldn't utilize fmq, fallback to hwbinder", __FUNCTION__);
+                         }
+                         physicalCameraSettings[j].settings.setToExternal(
+-                                reinterpret_cast<uint8_t*>(const_cast<camera_metadata_t*>(
+-                                        request->physcam_settings[j])),
+-                                get_camera_metadata_size(request->physcam_settings[j]));
++                                reinterpret_cast<uint8_t*>(const_cast<camera_metadata_t*>(settings)),
++                                settingsSize);
+                         physicalCameraSettings[j].fmqSettingsSize = 0u;
+                     }
+                 } else {
