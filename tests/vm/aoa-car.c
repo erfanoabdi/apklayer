@@ -71,7 +71,13 @@ int main(int argc, char **argv) {
     if (!h) { fprintf(stderr, "car: no accessory 18d1:2d00 after START\n"); return 1; }
     libusb_set_auto_detach_kernel_driver(h, 1);
     if (libusb_claim_interface(h, 0)) { fprintf(stderr, "car: claim\n"); return 1; }
-    ep_in = 0x81; ep_out = 0x02;
+    struct libusb_config_descriptor *config;  // the gadget's controller picks the endpoint addresses: read them
+    if (libusb_get_active_config_descriptor(libusb_get_device(h), &config)) { fprintf(stderr, "car: no configuration\n"); return 1; }
+    for (int i = 0; i < config->interface[0].altsetting[0].bNumEndpoints; i++) {
+        int address = config->interface[0].altsetting[0].endpoint[i].bEndpointAddress;
+        if (address & 0x80) ep_in = address; else ep_out = address;
+    }
+    printf("car: bulk endpoints in 0x%02x out 0x%02x\n", ep_in, ep_out);
     printf("car: accessory 18d1:2d00 attached\n");
     fflush(stdout);
     int srv = socket(AF_INET, SOCK_STREAM, 0), one = 1;

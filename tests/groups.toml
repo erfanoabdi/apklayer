@@ -964,3 +964,9 @@ run = ["python3 -u tests/vm/vdisplay.py"]
 apps = []
 alone = true
 run = ["python3 -u tests/vm/android-auto-usb.py"]
+
+[aoa-gadget]
+# docs/ANDROID-AUTO.md "Wired", the layer below the apps: apklayer-aoa's gadget (configfs + FunctionFS on usbip's virtual controller) and the libusb car shim: AOA probe, strings, START, re-enumeration as 18d1:2d00, the daemon's events and data connections, bytes both ways through the bulk endpoints. No apklayer instance. Needs sudo -n, usbip tools, libusb-1.0-0-dev, gcc.
+apps = []
+alone = true
+run = ["python3 -u tests/vm/aoa-gadget.py"]

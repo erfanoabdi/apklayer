@@ -164,8 +164,10 @@ static void on_quit(int sig) { (void)sig; quit = 1; }
 static void *car_to_app(void *arg) {
     int sock = (int)(long)arg;
     char buf[16384];
-    for (ssize_t n; (n = read(ep_out, buf, sizeof buf)) > 0; )
+    ssize_t n;
+    while ((n = read(ep_out, buf, 512)) > 0)  // one packet per read: a bigger request waits for a short packet, which a host sends only when its transfer is not a multiple of the packet size
         for (ssize_t off = 0, w; off < n; off += w) if ((w = send(sock, buf + off, n - off, MSG_NOSIGNAL)) <= 0) return NULL;
+    if (n < 0 && errno != EINTR) perror("apklayer-aoa: read ep2");  // EINTR: the connection ended (stop_reader)
     return NULL;
 }
 
@@ -181,6 +183,7 @@ static void data_ready(void) {  // app to car
     ssize_t n = read(data_fd, buf, sizeof buf);
     if (n <= 0 || ep_in < 0) { stop_reader(); close(data_fd); data_fd = -1; return; }
     for (ssize_t off = 0, w; off < n; off += w) if ((w = write(ep_in, buf + off, n - off)) < 0) return;  // shortcut: a failed write drops the chunk (the car went)
+    if (n % 512 == 0 && write(ep_in, buf, 0) < 0) return;  // a transfer of whole packets ends with a zero-length one, or the host's read waits for more
 }
 
 /* ---- ep0 ---- */
@@ -238,6 +241,7 @@ static void ep0_event(void) {
         case FUNCTIONFS_ENABLE:
             if (!accessory_mode) break;
             ep_in = open(FFS "/ep1", O_WRONLY | O_CLOEXEC); ep_out = open(FFS "/ep2", O_RDONLY | O_CLOEXEC);
+            if (ep_in < 0 || ep_out < 0) perror("apklayer-aoa: open endpoints");
             enabled = 1;
             fprintf(stderr, "apklayer-aoa: accessory enabled\n");
             attach();
