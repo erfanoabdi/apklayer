@@ -258,10 +258,10 @@ try:
         try:
             until('a large X PNG reaching the app', lambda: any('image=%d sha=%s' % (len(data), hashlib.sha1(data).hexdigest()) in l for l in seen_clip), 30)
             print('PASS clipboard X large PNG -> app (%d bytes)' % len(data), flush=True)
-        except AssertionError:  # 12to11 does not receive INCR (no INCR in its data_device.c): a large X clip never arrives (docs/X11.md); weston bridges it in xclip.c
-            if not ROOTLESS: raise
-            print('INFO clipboard X large PNG (%d bytes, INCR) -> app: not delivered by 12to11 (known limit)' % len(data), flush=True)
-            subprocess.run(['pkill', '-x', 'xclip'])  # the owner waits for a receiver that never finishes
+        except AssertionError:  # KDE's session: xclip 0.13 stays stuck on another requestor's INCR, no client can read it (docs/X11.md)
+            if not DESKTOP: raise
+            print('INFO clipboard X large PNG (%d bytes, INCR) -> app: not delivered (xclip on a real desktop)' % len(data), flush=True)
+            subprocess.run(['pkill', '-n', '-x', 'xclip'])
         shutil.rmtree(png.parent)
 
         def app_copy(kind):  # a text clip arms the app, one key press makes it copy (the app's own onKeyDown)

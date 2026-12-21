@@ -1,3 +1,7 @@
+## 2026-12-21: X11 1.2 MB clipboard PNG: not a 12to11 or shell bug
+- MacBook. Private rootful Xwayland + 12to11: 200 KB, 1.2 MB and 3 MB PNGs from xclip reach hello.clip with the right sha1. KDE session: fails, and fails the same with no 12to11 (`xclip -o -t TARGETS` hangs on the owner; docs/X11.md). No patch.
+- x11.py asserts the large PNG again (INFO only with APKLAYER_X11_DESKTOP=1); the group itself was not run (no Xvfb/openbox on that host).
+
 ## 2026-12-21: manager, no scrolls (round 4): ScrollView back as a safety net
 - ScrollView restored on the app detail, Settings, Properties and Hardware pages (scrollbar only when a page is taller than the window: huge fonts, long translations); paging keeps it from triggering at the 9 test sizes. Hardware columns are 16 dp narrower so the scrollbar's room does not cut the cards' right border.
 
