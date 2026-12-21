@@ -57,9 +57,12 @@ final class HubServices {
             // as ActivityManagerService: the service runs here only when its process is this one (a component host is the process of its own
             // service: GeckoView's tab process binds MediaManager of ":media", which must not run inside the tab)
             if (info.name.equals(System.getProperty("apklayer.isolated"))) return null;  // the service this component host was started for runs here
+            String hosting = System.getProperty("apklayer.isolated", "");
+            // so does the service of a named instance's process (the '+' above): forwarded, every renderer would end up in one shared process
+            // shortcut: every own isolated service then runs here, not only the bound one; compare the name when an app uses two
             String here = System.getProperty("apklayer.processname", context.getPackageName());
             String process = info.processName != null ? info.processName : context.getPackageName();
-            if ((info.flags & android.content.pm.ServiceInfo.FLAG_ISOLATED_PROCESS) != 0) return info.name;  // one process per instance
+            if ((info.flags & android.content.pm.ServiceInfo.FLAG_ISOLATED_PROCESS) != 0) return hosting.indexOf('+') >= 0 ? null : info.name;  // one process per instance
             if (process.equals(here)) return null;
             return process.equals(context.getPackageName()) ? MAIN : process;
         } catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException unknown) { return null; }
@@ -71,7 +74,8 @@ final class HubServices {
     static boolean bind(Context context, Intent requestedIntent, int flags, Executor executor, ServiceConnection connection, String requested) {
         java.util.Objects.requireNonNull(connection);
         Intent intent = explicit(context, requestedIntent);
-        final String instance = requested != null ? requested : ownProcess(context, intent);
+        // Android scopes a bindIsolatedService name by its caller: two apps' WebView renderers are both named "0" and must not share a process
+        final String instance = requested != null ? context.getPackageName() + "+" + requested : ownProcess(context, intent);
         LoadedApk loaded = ReflectionHelpers.getField(context, "mPackageInfo");
         if (loaded == null) throw new IllegalStateException("No package dispatcher in this context");
         Context outer = ReflectionHelpers.callInstanceMethod(context, "getOuterContext");

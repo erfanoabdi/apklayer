@@ -53,6 +53,8 @@ static int bucket(double dpi)
 int display_density(int scale)
 {
     double dpi = handheld_dpi();
+    const char *xft = getenv("APKLAYER_XFT_DPI");  /* 12to11 (cli/nested.cpp): X scales windows by whole numbers only, a 150 % desktop is in Xft.dpi */
+    if (xft && atoi(xft) > 0) return 160 * atoi(xft) / 96;
     return dpi > 0 ? bucket(dpi) : 160 * (scale > 0 ? scale : 100) / 100;
 }
 
