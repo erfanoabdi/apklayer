@@ -131,6 +131,7 @@ Build flags: upstream builds it with Meson's default buildtype (debug, -O0); mes
 | frameworks/av/0004-audiopolicy-call-audio-activity | the audio policy service answers a private transaction (system uid only): per uid, a started voice communication player / unsilenced recorder (what AudioService's activity monitors give; HubCallAudio) |
 | frameworks/av/0006-ndk-datasource-end-of-stream | NdkDataSource::readAt maps the app's -1 (NDK: end of stream) to ERROR_END_OF_STREAM, so CallbackDataSource keeps the bytes of a read that ends at the file end (AMediaExtractor_setDataSourceCustom gave no tracks) |
 | frameworks/av/0007-ccodec-null-input-surface | CCodec::createInputSurface answers onInputSurfaceCreationFailed when there is no input surface (HAL input surface off, no OMX) instead of dereferencing null (SIGSEGV on MediaCodec.createInputSurface()). Not built into the staged lib yet; AIDL hosts avoid the path with `debug.stagefright.c2inputsurface=1` in apklayer.prop |
+| frameworks/av/0008-codec2-client-default-service-manager | Halium: the Codec2 client lists the device's HIDL store again (libhidl 0006 hid it). Not staged in the prebuilts yet |
 | frameworks/base/0001-media-player-native-parcels | MediaPlayer JNI: callback Parcels from apklayer NativeParcel |
 | frameworks/base/0002-settingsprovider-ssaid-by-package-uid | SettingsProvider: the SSAID lookup keyed by the package uid, not the (isolated) caller uid |
 | frameworks/native/0001-libbinder-no-security-context | libbinder without kernel security contexts |

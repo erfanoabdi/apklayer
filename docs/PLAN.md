@@ -12,6 +12,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
+- Ubuntu Touch haydn: camera capture requests refused (unknown byte tag); device AAC encoder fails to start; stage libcodec2_client (av 0008), probably also for the X23.
 - videoview passes on the MacBook with APKLAYER_GPU=renderD129 (AMD LINEAR path, 2026-12-16); the test does not assert which GPU ran.
 - Frame generation: first picture of a pair 13-15 ms at 1080p is GPU work (ZeroFG 6 + GL passes 3-4 + CPU 2 ms); only a cheaper flow would shrink it.
 - 25 stale dbus-daemon sessions on the MacBook (owner's).

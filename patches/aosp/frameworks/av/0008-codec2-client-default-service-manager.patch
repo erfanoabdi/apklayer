@@ -1,0 +1,29 @@
+Subject: [PATCH] apklayer: Codec2Client lists HIDL stores through the default service manager
+
+On a Halium device libhidl's stand-in forwards the host HALs' listing, but IServiceManager::getService() hands out the instance's own
+hwservicemanager (libhidl 0006), so the device's Codec2 store was "not declared". Rebuild: `m libcodec2_client`.
+Against frameworks/av 937eb9047ec2 (REVISION).
+---
+diff --git a/media/codec2/hal/client/client.cpp b/media/codec2/hal/client/client.cpp
+index cc3a1c4e01..359d775427 100644
+--- a/media/codec2/hal/client/client.cpp
++++ b/media/codec2/hal/client/client.cpp
+@@ -79,6 +79,7 @@
+ #include <gui/bufferqueue/2.0/H2BGraphicBufferProducer.h>
+ #include <hardware/gralloc.h> // for GRALLOC_USAGE_*
+ #include <hidl/HidlSupport.h>
++#include <hidl/ServiceManagement.h>
+ #include <media/stagefright/foundation/ADebug.h> // for asString(status_t)
+ #include <utils/AndroidThreads.h>
+ #include <private/android/AHardwareBufferHelpers.h>
+@@ -2768,7 +2769,9 @@ std::vector<std::string> Codec2Client::CacheServiceNames() {
+         using ::android::hardware::media::c2::V1_0::IComponentStore;
+         using ::android::hidl::manager::V1_2::IServiceManager;
+         while (true) {
+-            sp<IServiceManager> serviceManager = IServiceManager::getService();
++            // apklayer patch: the default manager, not getService(): on a Halium device that is libhidl's stand-in, which lists the host's
++            // store; getService() hands out the instance's own manager (libhidl 0006), which knows none
++            sp<IServiceManager> serviceManager = ::android::hardware::defaultServiceManager1_2();
+             CHECK(serviceManager) << "Hardware service manager is not running.";
+ 
+             Return<void> transResult;

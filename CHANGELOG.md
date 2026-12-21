@@ -3,6 +3,12 @@
 - The `virtual-display frames=0` line of hello.encsurface is the test's own: the surface is still connected to `lockCanvas`, the same on Parallels.
 - android-auto-usb failed with fresh app data only (a pinned certificate hides it): AARE refuses the car's new certificate, its service ends ~3 s later and takes the Trust card with it (AARE's own behaviour), so the test's one tap came too late. The test now starts AARE with its loopback head-unit server, which keeps the service alive (`tests/vm/android-auto-usb.py`). MacBook 6 of 6 with fresh data.
 - Rerun, all pass. MacBook: android-auto, android-auto-usb, android-auto-touch, codec2, native-media, gpu, vdisplay, view. Parallels: android-auto, android-auto-usb, android-auto-touch, codec2, native-media, gles1, permissions, gpu, vdisplay; gpu-multi SKIPs there (one GPU). The trust tap of `tests/lib/aare.py` waits 60 s (was 25).
+## 2026-12-21: Ubuntu Touch on the Snapdragon 888 phone (haydn, click 0.5.22): first checks
+- Pass: setup, GLES on Adreno 660 (60 fps), Vulkan (600 frames), sensors (sensorfw, 14), location enabled (no fix), vibrator, camera listing (8 ids), AudioTrack playback and rate.
+- Media = device found no Codec2 store: patches/aosp/frameworks/av 0008 (checked on the phone: "Available Codec2 services: default software"). The AAC encoder still fails to start; H.264 not checked (no video runs, owner: no sound).
+- Camera open: every capture request is refused, the HAL logs "tag type -1, type 0" (a byte tag it does not know). Skipping ZOOM_METHOD in the template did not help. Open.
+- Build log (server, `gsi_arm64 userdebug`, `flock m libcodec2_client libapklayer_cameraserver`, incremental, nothing removed): BUILDEXIT 0, `~/los24-build-uthaydn3.log`. Added `vendor/apklayer-wgpu/hals/camera/services` (copy; vendor/apklayer is hidden by `.find-ignore`). out/ libcodec2_client.so now differs from deps/android-tree-files.lock.
+
 ## 2026-12-21: manager on Ubuntu Touch (Xiaomi haydn, UT 24.04)
 - The window kept its 1024x720 dp (wider than the 1080 px screen, not full height): maximized on Lomiri (GRID_UNIT_PX).
 - False "0.5.22 is available": the installed "0.5.22-1~noble1" was compared as a pre-release; the package revision is cut before comparing.
