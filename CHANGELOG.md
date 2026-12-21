@@ -36,6 +36,12 @@
 - Camera open: every capture request is refused, the HAL logs "tag type -1, type 0" (a byte tag it does not know). Skipping ZOOM_METHOD in the template did not help. Open.
 - Build log (server, `gsi_arm64 userdebug`, `flock m libcodec2_client libapklayer_cameraserver`, incremental, nothing removed): BUILDEXIT 0, `~/los24-build-uthaydn3.log`. Added `vendor/apklayer-wgpu/hals/camera/services` (copy; vendor/apklayer is hidden by `.find-ignore`). out/ libcodec2_client.so now differs from deps/android-tree-files.lock.
 
+## 2026-12-21: manager fits every screen width, per-app page in sections
+- Cause: the chip rows were HorizontalLayouts of buttons; their summed minimum width made the scroll content wider than the window (cards, text and buttons ran past the right edge on the phone). `ChoiceRow` (widgets.slint) replaces them: equal cells, as many per line as fit (width from `Metrics.content-width`, set by AppWindow), lines balanced; the autofill/credential lists are full-width buttons; every ScrollView has `viewport-width: self.width`.
+- The per-app page is a fixed header and section tabs (General, Display, Upscale, Perms, Info, Config) instead of one long scroll.
+- Checked with `--screenshot` on Parallels at 360x640, 412x915, 800x600, 1280x800 (all pages, all app sections): no horizontal overflow. Still scrolls: the lists (apps, instances, properties, device rows), the Settings and Hardware pages, Display/Upscale on windows under ~700 high.
+- Phone: click 0.5.22.5 (the 0.5.22.4 click with the new manager binary) registered for phablet; rollback `click register --user=phablet apklayer.erfanoabdi 0.5.22.4`. Not checked on its screen: the phone was rebooted and showed the lock screen (not unlocked).
+
 ## 2026-12-21: manager on Ubuntu Touch (Xiaomi haydn, UT 24.04)
 - The window kept its 1024x720 dp (wider than the 1080 px screen, not full height): maximized on Lomiri (GRID_UNIT_PX).
 - False "0.5.22 is available": the installed "0.5.22-1~noble1" was compared as a pre-release; the package revision is cut before comparing.

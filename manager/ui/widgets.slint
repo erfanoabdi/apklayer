@@ -194,3 +194,60 @@ export component BottomBar inherits Rectangle {
         }
     }
 }
+
+// The window's width less the navigation rail, set by AppWindow: the one number every wrapping control sizes itself from (a control that read its
+// own width would loop with the layout that sizes it).
+export global Metrics {
+    in-out property <length> content-width: 400px;
+}
+
+// A row of exclusive choices that never runs past the edge: as many equal cells per line as fit, the choices spread evenly over the lines.
+// `labels` and `values` (the label when empty) are parallel; `reserve` is what the page and card paddings take, `cap` the page's maximum width.
+export component ChoiceRow inherits Rectangle {
+    in property <[string]> labels;
+    in property <[string]> values;
+    in property <string> current;
+    in property <bool> enabled: true;
+    in property <length> reserve: 64px;
+    in property <length> cap: 100000px;
+    in property <length> min-cell: 104px;
+    callback chosen(string);
+    property <length> gap: 8px;
+    property <length> avail: max(min(Metrics.content-width, root.cap) - root.reserve, root.min-cell);
+    property <int> max-cols: max(1, Math.floor((root.avail + root.gap) / (root.min-cell + root.gap)));
+    property <int> line-count: Math.ceil(root.labels.length / root.max-cols);
+    property <int> cols: max(1, Math.ceil(root.labels.length / max(1, root.line-count)));
+    property <length> cell: (root.avail - (root.cols - 1) * root.gap) / root.cols;
+    property <length> total: max(1, root.line-count) * 40px + max(0, root.line-count - 1) * root.gap;
+    preferred-height: root.total;
+    min-height: root.total;
+    max-height: root.total;
+    min-width: 0px;
+    for label[i] in root.labels : Rectangle {
+        property <string> value: i < root.values.length ? root.values[i] : label;
+        property <bool> on: root.current == self.value;
+        x: mod(i, root.cols) * (root.cell + root.gap);
+        y: Math.floor(i / root.cols) * (40px + root.gap);
+        width: root.cell;
+        height: 40px;
+        border-radius: 20px;
+        background: self.on ? MaterialPalette.primary : MaterialPalette.secondary_container;
+        opacity: root.enabled ? 1 : 0.5;
+        accessible-role: button;
+        accessible-label: label;
+        accessible-checked: self.on;
+        accessible-action-default => { if root.enabled && !self.on { root.chosen(self.value); } }
+        MaterialText {
+            x: 8px;
+            width: parent.width - 16px;
+            height: parent.height;
+            text: label;
+            style: MaterialTypography.label_large;
+            color: parent.on ? MaterialPalette.on_primary : MaterialPalette.on_secondary_container;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        TouchArea { enabled: root.enabled; clicked => { if !parent.on { root.chosen(parent.value); } } }
+    }
+}

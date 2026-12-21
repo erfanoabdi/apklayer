@@ -190,6 +190,7 @@ component DomainCard {
 
 export component HardwarePage {
     ScrollView {
+        viewport-width: self.width;
         init => { self.content_y = -Backend.scroll-y; }
         HorizontalLayout {
             alignment: center;

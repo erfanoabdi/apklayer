@@ -2,212 +2,238 @@
 import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, FilledButton, TonalButton, OutlineButton,
          IconButton, OutlinedCard, HorizontalDivider, VerticalDivider, Switch, FilterChip } from "@material";
 import { Backend, AppIcons, AppEntry } from "backend.slint";
-import { Row, Tag, Heading, DragSlider } from "widgets.slint";
+import { Row, Tag, Heading, DragSlider, ChoiceRow } from "widgets.slint";
 import { AddonsSection } from "addons.slint";
 import { ConfigRows } from "settings.slint";
 
+component SettingCard inherits OutlinedCard {
+    in property <string> title;
+    in property <string> help;
+    VerticalLayout {
+        padding: MaterialStyleMetrics.padding_16;
+        spacing: MaterialStyleMetrics.spacing_8;
+        MaterialText { text: root.title; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; wrap: word-wrap; }
+        MaterialText { text: root.help; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
+        @children
+    }
+}
+
+// One app: a fixed header and a row of section tabs, so each section is short enough for the screen (the scroll view stays as the net for a very short window).
 component AppDetail {
     in property <AppEntry> app;
     in property <bool> show-back;
     callback back();
     callback confirm(kind: string, target: string);
+    property <string> section: "General";
+    property <[string]> tabs: Backend.app-config.length > 0 ? ["General", "Display", "Upscale", "Perms", "Info", "Config"] : ["General", "Display", "Upscale", "Perms", "Info"];
+    // the pane's width less the page padding (16 + 16) and the card padding (16 + 16)
+    property <length> reserve: 64px + (root.show-back ? 0px : 361px);
+    changed app => { root.section = "General"; }
 
-    ScrollView {
-        init => { self.content_y = -Backend.scroll-y; }
-        VerticalLayout {
-            padding: MaterialStyleMetrics.padding_24;
-            spacing: MaterialStyleMetrics.spacing_16;
+    VerticalLayout {
+        padding: MaterialStyleMetrics.padding_16;
+        spacing: MaterialStyleMetrics.spacing_12;
+        HorizontalLayout {
+            spacing: MaterialStyleMetrics.spacing_12;
+            if root.show-back : VerticalLayout { alignment: center; IconButton { icon: AppIcons.back; tooltip: "Back"; clicked => { root.back(); } } }
+            Rectangle {
+                width: MaterialStyleMetrics.size_56;
+                height: MaterialStyleMetrics.size_56;
+                border-radius: MaterialStyleMetrics.border_radius_12;
+                clip: true;
+                Image { width: 100%; height: 100%; source: root.app.icon; image-fit: contain; }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                MaterialText { text: root.app.label; style: MaterialTypography.title_large; color: MaterialPalette.on_surface; overflow: elide; }
+                MaterialText { text: root.app.package + (root.app.version != "" ? " · " + root.app.version : ""); style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; overflow: elide; }
+            }
+            if root.app.system : VerticalLayout { alignment: center; Tag { text: "System"; } }
+        }
+        HorizontalLayout {
+            spacing: MaterialStyleMetrics.spacing_8;
             alignment: start;
-            if root.show-back : HorizontalLayout {
+            FilledButton { text: root.app.running ? "Open again" : "Open"; icon: AppIcons.play; enabled: !Backend.busy; clicked => { Backend.open-app(root.app.package); } }
+            if root.app.running : TonalButton { text: "Stop"; icon: AppIcons.stop; clicked => { Backend.stop-app(root.app.package); } }
+        }
+        ChoiceRow {
+            labels: root.tabs;
+            current: root.section;
+            reserve: root.reserve - 32px;
+            min-cell: 72px;
+            chosen(v) => { root.section = v; }
+        }
+        ScrollView {
+            viewport-width: self.width;
+            init => { self.content_y = -Backend.scroll-y; }
+            VerticalLayout {
+                padding-bottom: 96px;
+                spacing: MaterialStyleMetrics.spacing_12;
                 alignment: start;
-                IconButton { icon: AppIcons.back; tooltip: "Back"; clicked => { root.back(); } }
-            }
-            HorizontalLayout {
-                spacing: MaterialStyleMetrics.spacing_16;
-                Rectangle {
-                    width: MaterialStyleMetrics.size_72;
-                    height: MaterialStyleMetrics.size_72;
-                    border-radius: MaterialStyleMetrics.border_radius_16;
-                    clip: true;
-                    Image { width: 100%; height: 100%; source: root.app.icon; image-fit: contain; }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    MaterialText { text: root.app.label; style: MaterialTypography.headline_small; color: MaterialPalette.on_surface; overflow: elide; }
-                    MaterialText { text: root.app.package; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; overflow: elide; }
-                    if root.app.version != "" : MaterialText { text: "Version " + root.app.version; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; overflow: elide; }
-                }
-                if root.app.system : VerticalLayout { alignment: center; Tag { text: "System"; } }
-            }
-            HorizontalLayout {
-                spacing: MaterialStyleMetrics.spacing_8;
-                alignment: start;
-                FilledButton { text: root.app.running ? "Open again" : "Open"; icon: AppIcons.play; enabled: !Backend.busy; clicked => { Backend.open-app(root.app.package); } }
-                if root.app.running : TonalButton { text: "Stop"; icon: AppIcons.stop; clicked => { Backend.stop-app(root.app.package); } }
-            }
-            HorizontalLayout {
-                spacing: MaterialStyleMetrics.spacing_8;
-                alignment: start;
-                OutlineButton { text: "Clear data…"; icon: AppIcons.clean; enabled: !Backend.busy; clicked => { root.confirm("clear-data", root.app.package); } }
-                OutlineButton { text: "Uninstall…"; icon: AppIcons.delete; enabled: !Backend.busy; clicked => { root.confirm("uninstall", root.app.package); } }
-            }
-            OutlinedCard {
-                VerticalLayout {
-                    padding-top: MaterialStyleMetrics.padding_8;
-                    padding-bottom: MaterialStyleMetrics.padding_8;
-                    Row {
-                        text: "Show in app drawer";
-                        supporting-text: root.app.system ? "A system app: hidden unless shown" : "The app's launcher in the desktop's app drawer";
-                        clickable: false;
+                if root.section == "General" : VerticalLayout {
+                    spacing: MaterialStyleMetrics.spacing_12;
+                    OutlinedCard {
                         VerticalLayout {
-                            alignment: center;
-                            Switch {
-                                width: MaterialStyleMetrics.size_52;
-                                checked: root.app.in-drawer;
-                                enabled: !Backend.busy;
-                                accessible-label: "Show in app drawer";
-                                checked-state-changed(on) => { Backend.set-drawer(root.app.package, on); }
+                            padding-top: MaterialStyleMetrics.padding_8;
+                            padding-bottom: MaterialStyleMetrics.padding_8;
+                            Row {
+                                text: "Show in app drawer";
+                                supporting-text: root.app.system ? "A system app: hidden unless shown" : "The app's launcher in the desktop's app drawer";
+                                clickable: false;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Switch {
+                                        width: MaterialStyleMetrics.size_52;
+                                        checked: root.app.in-drawer;
+                                        enabled: !Backend.busy;
+                                        accessible-label: "Show in app drawer";
+                                        checked-state-changed(on) => { Backend.set-drawer(root.app.package, on); }
+                                    }
+                                }
+                            }
+                            if root.app.translated : Row {
+                                text: "Lite translation";
+                                supporting-text: "Its ARM code without the optimizing translator: slower, for games that draw wrong otherwise. From its next start";
+                                clickable: false;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Switch {
+                                        width: MaterialStyleMetrics.size_52;
+                                        checked: root.app.lite;
+                                        enabled: !Backend.busy;
+                                        accessible-label: "Lite translation";
+                                        checked-state-changed(on) => { Backend.set-lite(root.app.package, on); }
+                                    }
+                                }
                             }
                         }
                     }
-                    if root.app.translated : Row {
-                        text: "Lite translation";
-                        supporting-text: "Its ARM code without the optimizing translator: slower, for games that draw wrong otherwise. From its next start";
-                        clickable: false;
-                        VerticalLayout {
-                            alignment: center;
-                            Switch {
-                                width: MaterialStyleMetrics.size_52;
-                                checked: root.app.lite;
-                                enabled: !Backend.busy;
-                                accessible-label: "Lite translation";
-                                checked-state-changed(on) => { Backend.set-lite(root.app.package, on); }
-                            }
-                        }
-                    }
-                }
-            }
-            OutlinedCard {
-                VerticalLayout {
-                    padding: MaterialStyleMetrics.padding_16;
-                    spacing: MaterialStyleMetrics.spacing_8;
-                    MaterialText { text: "Window style of this app"; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; }
-                    MaterialText { text: "Mobile (maximized, navigation bar) or desktop (floating window); the default follows the instance. Applied at once."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
                     HorizontalLayout {
-                        alignment: start;
                         spacing: MaterialStyleMetrics.spacing_8;
-                        for choice in [{ label: "Default", value: "" }, { label: "Mobile", value: "mobile" }, { label: "Desktop", value: "desktop" }] : HorizontalLayout {
-                            if Backend.app-window-mode-setting == choice.value : FilledButton { text: choice.label; }
-                            if Backend.app-window-mode-setting != choice.value : TonalButton { text: choice.label; enabled: !Backend.busy; clicked => { Backend.set-setting("window-mode." + root.app.package, choice.value); } }
-                        }
+                        alignment: start;
+                        OutlineButton { text: "Clear data…"; icon: AppIcons.clean; enabled: !Backend.busy; clicked => { root.confirm("clear-data", root.app.package); } }
+                        OutlineButton { text: "Uninstall…"; icon: AppIcons.delete; enabled: !Backend.busy; clicked => { root.confirm("uninstall", root.app.package); } }
                     }
                 }
-            }
-            OutlinedCard {
-                VerticalLayout {
-                    padding: MaterialStyleMetrics.padding_16;
-                    spacing: MaterialStyleMetrics.spacing_8;
-                    MaterialText { text: "Render scale"; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; }
-                    MaterialText { text: "Share of the window's pixels the app renders: below 100% is faster, above is sharper. On the next start."; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
-                    MaterialText { text: Backend.app-resolution-text; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface; wrap: word-wrap; }
-                    HorizontalLayout {
-                        spacing: MaterialStyleMetrics.spacing_16;
-                        alignment: stretch;
-                        scale-slider := DragSlider {
-                            minimum: Backend.render-scale-min;
-                            maximum: 200;
-                            step: 5;
-                            value <=> Backend.app-render-scale-pct;
+                if root.section == "Display" : VerticalLayout {
+                    spacing: MaterialStyleMetrics.spacing_12;
+                    SettingCard {
+                        title: "Window style of this app";
+                        help: "Mobile (maximized, navigation bar) or desktop (floating window); the default follows the instance. Applied at once.";
+                        ChoiceRow {
+                            labels: ["Default", "Mobile", "Desktop"];
+                            values: ["", "mobile", "desktop"];
+                            current: Backend.app-window-mode-setting;
                             enabled: !Backend.busy;
-                            horizontal-stretch: 1;
-                            edited(v) => { Backend.preview-render-scale(Math.round(v)); }
-                            released(v) => { Backend.set-setting("render-scale." + root.app.package, "\{Math.round(v)}"); }
-                        }
-                        MaterialText { text: "\{Math.round(scale-slider.value)}%"; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; vertical-alignment: center; min-width: 56px; horizontal-alignment: right; }
-                        TonalButton { text: "Default"; enabled: !Backend.busy; clicked => { Backend.set-setting("render-scale." + root.app.package, ""); } }
-                    }
-                }
-            }
-            OutlinedCard {
-                VerticalLayout {
-                    padding: MaterialStyleMetrics.padding_16;
-                    spacing: MaterialStyleMetrics.spacing_8;
-                    MaterialText { text: "Upscaling"; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; }
-                    MaterialText { text: "Sharpens a scaled picture instead of a soft stretch (with anti-aliasing). On the next start."; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
-                    HorizontalLayout {
-                        alignment: start;
-                        spacing: MaterialStyleMetrics.spacing_8;
-                        for choice in [{ label: "FSR 1", value: "sharp" }, { label: "Fast", value: "fast" }, { label: "Neural (beta)", value: "neural" }, { label: "Off", value: "off" }] : HorizontalLayout {
-                            if Backend.app-render-filter-setting == choice.value : FilledButton { text: choice.label; }
-                            if Backend.app-render-filter-setting != choice.value : TonalButton { text: choice.label; enabled: !Backend.busy; clicked => { Backend.set-setting("render-filter." + root.app.package, choice.value); } }
+                            reserve: root.reserve;
+                            chosen(v) => { Backend.set-setting("window-mode." + root.app.package, v); }
                         }
                     }
-                    HorizontalLayout {
-                        alignment: start;
-                        spacing: MaterialStyleMetrics.spacing_8;
-                        MaterialText { text: "Sharpness"; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; vertical-alignment: center; }
-                        for choice in [{ label: "Medium", value: "" }, { label: "Off", value: "off" }, { label: "Low", value: "low" }, { label: "High", value: "high" }] : HorizontalLayout {
-                            if Backend.app-render-sharpness-setting == choice.value : FilledButton { text: choice.label; }
-                            if Backend.app-render-sharpness-setting != choice.value : TonalButton { text: choice.label; enabled: !Backend.busy; clicked => { Backend.set-setting("render-sharpness." + root.app.package, choice.value); } }
-                        }
-                    }
-                }
-            }
-            OutlinedCard {
-                VerticalLayout {
-                    padding: MaterialStyleMetrics.padding_16;
-                    spacing: MaterialStyleMetrics.spacing_8;
-                    MaterialText { text: "Frame generation (beta)"; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; }
-                    MaterialText { text: "Adds in-between frames (Max: every screen refresh). About one frame more latency. On the next start."; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
-                    HorizontalLayout {
-                        alignment: start;
-                        spacing: MaterialStyleMetrics.spacing_8;
-                        for choice in [{ label: "Off", value: "off" }, { label: "2x", value: "2" }, { label: "3x", value: "3" }, { label: "4x", value: "4" }, { label: "Max", value: "max" }] : HorizontalLayout {
-                            if Backend.app-framegen-setting == choice.value : FilledButton { text: choice.label; }
-                            if Backend.app-framegen-setting != choice.value : TonalButton { text: choice.label; enabled: !Backend.busy; clicked => { Backend.set-setting("framegen." + root.app.package, choice.value); } }
-                        }
-                    }
-                }
-            }
-            if Backend.app-config.length > 0 : Heading { text: "Settings of this app"; }
-            if Backend.app-config.length > 0 : MaterialText { text: "A change applies at the app's next cold start: stop the app (or it restarts on its own) for it to take effect."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
-            if Backend.app-config.length > 0 : OutlinedCard {
-                VerticalLayout {  // the card's children sit in a plain Rectangle: without a layout ConfigRows takes its one-line preferred width and is clipped
-                    ConfigRows { entries: Backend.app-config; app: root.app.package; }
-                }
-            }
-            Heading { text: "Permissions"; }
-            if Backend.permissions-note != "" : MaterialText {
-                text: Backend.permissions-note; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap;
-            }
-            if Backend.app-permissions.length > 0 : OutlinedCard {
-                VerticalLayout {
-                    padding-top: MaterialStyleMetrics.padding_8;
-                    padding-bottom: MaterialStyleMetrics.padding_8;
-                    for p in Backend.app-permissions : Row {
-                        text: p.title;
-                        supporting-text: p.name;
-                        clickable: false;
-                        if p.runtime : VerticalLayout {
-                            alignment: center;
-                            Switch {
-                                width: MaterialStyleMetrics.size_52;  // M3's track: the component only sets a minimum and would fill the row
-                                checked: p.granted;
+                    SettingCard {
+                        title: "Render scale";
+                        help: "Share of the window's pixels the app renders: below 100% is faster, above is sharper. On the next start.";
+                        MaterialText { text: Backend.app-resolution-text; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: MaterialStyleMetrics.spacing_8;
+                            alignment: stretch;
+                            scale-slider := DragSlider {
+                                minimum: Backend.render-scale-min;
+                                maximum: 200;
+                                step: 5;
+                                value <=> Backend.app-render-scale-pct;
                                 enabled: !Backend.busy;
-                                accessible-label: "Allow " + p.title;
-                                checked-state-changed(on) => { Backend.set-permission(root.app.package, p.name, on); }
+                                horizontal-stretch: 1;
+                                min-width: 80px;
+                                edited(v) => { Backend.preview-render-scale(Math.round(v)); }
+                                released(v) => { Backend.set-setting("render-scale." + root.app.package, "\{Math.round(v)}"); }
+                            }
+                            MaterialText { text: "\{Math.round(scale-slider.value)}%"; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; vertical-alignment: center; min-width: 52px; horizontal-alignment: right; }
+                            TonalButton { text: "Default"; enabled: !Backend.busy; clicked => { Backend.set-setting("render-scale." + root.app.package, ""); } }
+                        }
+                    }
+                }
+                if root.section == "Upscale" : VerticalLayout {
+                    spacing: MaterialStyleMetrics.spacing_12;
+                    SettingCard {
+                        title: "Upscaling";
+                        help: "Sharpens a scaled picture instead of a soft stretch (with anti-aliasing). On the next start.";
+                        ChoiceRow {
+                            labels: ["FSR 1", "Fast", "Neural (beta)", "Off"];
+                            values: ["sharp", "fast", "neural", "off"];
+                            current: Backend.app-render-filter-setting;
+                            enabled: !Backend.busy;
+                            reserve: root.reserve;
+                            chosen(v) => { Backend.set-setting("render-filter." + root.app.package, v); }
+                        }
+                        MaterialText { text: "Sharpness"; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; }
+                        ChoiceRow {
+                            labels: ["Medium", "Off", "Low", "High"];
+                            values: ["", "off", "low", "high"];
+                            current: Backend.app-render-sharpness-setting;
+                            enabled: !Backend.busy;
+                            reserve: root.reserve;
+                            chosen(v) => { Backend.set-setting("render-sharpness." + root.app.package, v); }
+                        }
+                    }
+                    SettingCard {
+                        title: "Frame generation (beta)";
+                        help: "Adds in-between frames (Max: every screen refresh). About one frame more latency. On the next start.";
+                        ChoiceRow {
+                            labels: ["Off", "2x", "3x", "4x", "Max"];
+                            values: ["off", "2", "3", "4", "max"];
+                            current: Backend.app-framegen-setting;
+                            enabled: !Backend.busy;
+                            reserve: root.reserve;
+                            min-cell: 72px;
+                            chosen(v) => { Backend.set-setting("framegen." + root.app.package, v); }
+                        }
+                    }
+                }
+                if root.section == "Perms" : VerticalLayout {
+                    spacing: MaterialStyleMetrics.spacing_12;
+                    if Backend.permissions-note != "" : MaterialText {
+                        text: Backend.permissions-note; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap;
+                    }
+                    if Backend.app-permissions.length > 0 : OutlinedCard {
+                        VerticalLayout {
+                            padding-top: MaterialStyleMetrics.padding_8;
+                            padding-bottom: MaterialStyleMetrics.padding_8;
+                            for p in Backend.app-permissions : Row {
+                                text: p.title;
+                                supporting-text: p.name;
+                                clickable: false;
+                                if p.runtime : VerticalLayout {
+                                    alignment: center;
+                                    Switch {
+                                        width: MaterialStyleMetrics.size_52;  // M3's track: the component only sets a minimum and would fill the row
+                                        checked: p.granted;
+                                        enabled: !Backend.busy;
+                                        accessible-label: "Allow " + p.title;
+                                        checked-state-changed(on) => { Backend.set-permission(root.app.package, p.name, on); }
+                                    }
+                                }
+                                if !p.runtime : Tag { text: p.state; }
                             }
                         }
-                        if !p.runtime : Tag { text: p.state; }
                     }
                 }
-            }
-            Heading { text: "App info"; }
-            OutlinedCard {
-                VerticalLayout {
-                    padding-top: MaterialStyleMetrics.padding_8;
-                    padding-bottom: MaterialStyleMetrics.padding_8;
-                    for row in Backend.app-info : Row { text: row.key; supporting-text: row.value; clickable: false; }
+                if root.section == "Info" : OutlinedCard {
+                    VerticalLayout {
+                        padding-top: MaterialStyleMetrics.padding_8;
+                        padding-bottom: MaterialStyleMetrics.padding_8;
+                        for row in Backend.app-info : Row { text: row.key; supporting-text: row.value; clickable: false; }
+                    }
+                }
+                if root.section == "Config" : VerticalLayout {
+                    spacing: MaterialStyleMetrics.spacing_12;
+                    MaterialText { text: "A change applies at the app's next cold start: stop the app (or it restarts on its own) for it to take effect."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
+                    OutlinedCard {
+                        VerticalLayout {  // the card's children sit in a plain Rectangle: without a layout ConfigRows takes its one-line preferred width and is clipped
+                            ConfigRows { entries: Backend.app-config; app: root.app.package; reserve: root.reserve; }
+                        }
+                    }
                 }
             }
         }
@@ -235,6 +261,7 @@ export component AppsPage {
                                horizontal-alignment: center; wrap: word-wrap; }
             }
             list := ScrollView {
+                viewport-width: self.width;
                 property <int> pad-row: Backend.pad-row;
                 // the controller's row stays in view: 72 px rows under the filter chips
                 changed pad-row => { self.content_y = -max(0px, 56px + 72px * self.pad-row - self.height / 2); }
