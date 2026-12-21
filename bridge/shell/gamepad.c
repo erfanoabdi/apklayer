@@ -15,6 +15,7 @@
 
 struct pad {
     int fd, dev;          /* the id the apps know it by (counted up, never reused) */
+    int rw;               /* opened read-write (rumble possible) */
     char path[300];
     int steam_virtual;    /* Steam Input's virtual pad */
     int raw_valve;        /* the Steam Deck's / Steam Controller's own node (28de:1205 ...): hidden while Steam Input's virtual pad is there */
@@ -72,7 +73,16 @@ static void try_open(const char *path)
 {
     struct pad *p = NULL;
     for (int i = 0; i < MAX_PADS; i++) {
-        if (pads[i].fd >= 0 && !strcmp(pads[i].path, path)) return;
+        if (pads[i].fd >= 0 && !strcmp(pads[i].path, path)) {
+            /* udev gives the user write access after the node exists: a pad opened read-only then (no
+             * force feedback, the apps saw vibrators=0) is added again, as if replugged, once it opens read-write (IN_ATTRIB) */
+            int w = pads[i].rw ? -1 : open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+            if (w < 0) return;
+            close(w);
+            pad_remove(&pads[i]);
+            try_open(path);
+            return;
+        }
         if (!p && pads[i].fd < 0) p = &pads[i];
     }
     int rw = 1, fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);  /* read-write for force feedback */
@@ -96,7 +106,7 @@ static void try_open(const char *path)
     }
     if (virt) for (int i = 0; i < MAX_PADS; i++) if (pads[i].fd >= 0 && pads[i].raw_valve) pad_remove(&pads[i]);
     memset(p, 0, sizeof *p);
-    p->raw_valve = raw; p->steam_virtual = virt;
+    p->raw_valve = raw; p->steam_virtual = virt; p->rw = rw;
     p->fd = fd; p->dev = next_dev++; p->effect = -1;
     snprintf(p->path, sizeof p->path, "%s", path);
     p->has_ff = rw && test_bit(ff, FF_RUMBLE);

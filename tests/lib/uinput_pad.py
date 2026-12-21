@@ -52,8 +52,11 @@ class Pad:
         event = next(e for e in os.listdir(sysdir) if e.startswith('event'))
         major, minor = map(int, open('%s/%s/dev' % (sysdir, event)).read().split(':'))
         self.node = os.path.join(directory, event)
-        os.mknod(self.node, 0o666 | 0o020000, os.makedev(major, minor))  # no udev: the node is made here, readable by the test's user
-        os.chmod(self.node, 0o666)
+        # no udev: the node is made here, readable and writable by the test's user from the start (mknod under umask 022 made it 0644 until a chmod:
+        # the shell, woken by IN_CREATE in between, opened it read-only and the app saw no rumble, vibrators=0)
+        umask = os.umask(0)
+        try: os.mknod(self.node, 0o666 | 0o020000, os.makedev(major, minor))
+        finally: os.umask(umask)
         self.effects, self.lengths = {}, {}
 
     def emit(self, kind, code, value):

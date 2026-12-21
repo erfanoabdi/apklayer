@@ -7,15 +7,20 @@ import os
 from pathlib import Path
 import selectors
 import signal
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import instance  # noqa: E402  (changes into the repo root)
 PKG = 'hello.input'
-ENV = dict(instance.ENV, APKLAYER_DEBUG_INPUT='1', APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600',
-           APKLAYER_JOPTS='-Dapklayer.runms=20000 -Dapklayer.debugkeys=true')
+# an empty input directory of its own: the shell watches /dev/input otherwise, where the gamepad group's uinput pad (parallel in tests/run) shows up and its
+# buttons (key 99 ...) reach this field's window
+INPUT_DIR = tempfile.mkdtemp(prefix='apklayer-ime-fields-', dir=instance.ROOT)
+ENV = dict(instance.ENV, APKLAYER_INPUT_DIR=INPUT_DIR, APKLAYER_DEBUG_INPUT='1', APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600',
+           APKLAYER_JOPTS='-Dapklayer.runms=60000 -Dapklayer.debugkeys=true')
 FIELD, EMAIL, PASSWORD, HIDE = (240, 82), (240, 352), (240, 400), (240, 472)  # content pixels (below the action bar: hello.input's dp layout at scale 1)
 seen = []
 
@@ -61,7 +66,8 @@ try:
     expect('[hello-input] text=h\\ni\\n')
     n = len(seen)
     instance.inject(PKG, 'combo:ctrl+30')  # select all
-    expect('key action=1 code=129', n)  # Ctrl's release (the shell's Android code for it): the selection is made before the deletion below arrives
+    expect('key action=1 code=129', n)  # Ctrl's release as the host got it: not yet the app's Select all (keys take two more hops through the app's looper)
+    expect('[hello-input] selection=0-4', n)  # "h\ni\n": the deletion below must arrive after the selection (before, 1 run in 10 on Parallels deleted only the "\n")
     instance.inject(PKG, 'delete:1')  # the phones' keyboards send Backspace as an IME deletion
     n = len(seen)
     expect('[hello-input] text=', n)
@@ -98,5 +104,6 @@ finally:
     if app.poll() is None: os.killpg(app.pid, signal.SIGKILL)
     app.wait()
     log.close()
+    shutil.rmtree(INPUT_DIR, ignore_errors=True)
     left = instance.mine('[a]pklayer.host.Main|[b]tload|[a]pklayer-shell')
     assert not left, left
