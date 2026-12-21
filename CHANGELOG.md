@@ -1,3 +1,7 @@
+## 2026-12-21: hello.camera NPE after PASS on haydn: a stale test APK
+- Not a framework bug: the phone had the test APK from before 8112549c, whose Main lacks `configChanges`. On a phone the window starts portrait and turns after onCreate (`[apklayer] orientation landscape requested`), so Main was relaunched; the first instance's thread kept running, found its TextureView destroyed and threw the NPE after the second one's PASS. Robolectric already drops CONFIG_WINDOW_CONFIGURATION from a turn (checked: the changes were 0x480, orientation and screenSize), so no host change.
+- Rebuilt tests/apps/hello-camera, installed on the phone's `ut` instance: 4 runs in a row: Main PASS, one window (2217x940), no relaunch, no NPE. Open (PLAN): Android starts a manifest-oriented activity already turned, apklayer relaunches one without configChanges once.
+
 ## 2026-12-21: haydn camera capture and device codecs
 - Build log (server `aer_erfan_ubuntu`, `gsi_arm64 userdebug`, `flock -n ~/los24-build.lock m libapklayer_cameraserver`, incremental, nothing removed): HidlCamera3Device.cpp patch (patches/aosp/frameworks/av 0009), log `~/los24-build-uthaydn4.log`.
 - Build log (same, `m libapklayer_cameraserver libcodec2_client`, log `~/los24-build-uthaydn5.log`, completed): the server's frameworks/av had only 0008; 0001-0007 applied first, so both libs carry them.
