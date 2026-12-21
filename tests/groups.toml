@@ -950,6 +950,12 @@ run = ["python3 -u tests/vm/adb-gradle.py"]
 apps = ["hello-encsurface"]
 alone = true
 run = ["python3 -u tests/vm/android-auto.py"]
+[android-auto-touch]
+# docs/ANDROID-AUTO.md "Touch": a tap of the headless head unit (tap:X,Y) reaches AARE's car UI (Presentation on a VirtualDisplay): "first touch from the car" in AARE's log, the decoded snapshots differ in the content area after the tap and not without it. Needs java and ffmpeg on the VM.
+apps = []
+alone = true
+run = ["python3 -u tests/vm/android-auto-touch.py"]
+
 [x11]  # apklayer on an X11 desktop with no Wayland compositor: private Xvfb + openbox, the nested weston (cli/nested.cpp, docs/X11.md); skips without Xvfb/openbox/xdotool/weston
 apps = ["hello-input", "hello-clip"]
 run = ["python3 -u tests/vm/x11.py"]
