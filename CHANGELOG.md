@@ -1,3 +1,8 @@
+## 2026-12-21: WebView beside another WebView app; dialogs, density and 12to11 lookup on X11
+- A second app's WebView never loaded (NewPipe holds one): both apps' renderers were instance "0" of one hub process, and each renderer's service was forwarded again to one shared process. An instance name is now scoped by its caller and its process runs the service itself (HubServices.java). MacBook: the page shows with NewPipe running.
+- The hub's dialogs are transient for the app's window (set_parent, its app id and icon), titled by their question (bridge/shell/window.c).
+- X11: density follows the desktop's Xft DPI; 12to11 is also found beside the CLI. MacBook KDE X11: fullscreen, fcitx5 input, a menu launch. Tests: webview, permissions, services (UTM), x11 (Parallels, 12to11).
+
 ## 2026-12-21: android-auto on the MacBook: the software encoder read uncached GPU memory
 - hello.encsurface got 20 of 90 frames on the MacBook: the encoder reads its input buffer (LINEAR RGBA, `lockCanvas`) through a direct mmap of the dma-buf, which is uncached or write-combined there; its RGBA-to-YUV loop took ~0.5 s a 640x360 frame and the producer replaced the frames meanwhile. A read lock of a LINEAR buffer is now copied (streaming loads) into ordinary memory (`bridge/hals/graphics/map.c`). 90 of 90, same bytes as on Parallels. No server build.
 - The `virtual-display frames=0` line of hello.encsurface is the test's own: the surface is still connected to `lockCanvas`, the same on Parallels.

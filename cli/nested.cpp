@@ -38,14 +38,14 @@ std::string requested() { return getenvOr("APKLAYER_BACKEND", "auto"); }
 
 // In order of preference: 12to11 makes each Wayland window a real X window under the desktop's window manager (packaged only in the AUR: found on
 // PATH); weston puts them all inside one X window. APKLAYER_NESTED=12to11|weston picks one (docs/X11.md).
-std::vector<std::vector<std::string>> compositorCommands() {
+std::vector<std::vector<std::string>> compositorCommands(const std::string& own) {
     std::vector<std::vector<std::string>> found;
     std::string want = getenvOr("APKLAYER_NESTED", "");
     // APKLAYER_NESTED_RENDERER=gl|pixman: pixman has no dmabuf, the shell copies frames through wl_shm (bridge/shell/dmabuf_shm.c): for an X server without DRI3
     std::string renderer = getenvOr("APKLAYER_NESTED_RENDERER", "");
     for (std::string name : {"12to11", "weston"}) {
         if (!want.empty() && want != name) continue;
-        std::stringstream path(getenvOr("PATH", "/usr/local/bin:/usr/bin"));
+        std::stringstream path(own + ":" + getenvOr("PATH", "/usr/local/bin:/usr/bin"));  // beside the CLI first: a desktop launcher has the session's PATH only
         for (std::string dir; std::getline(path, dir, ':');) {
             if (dir.empty() || !isExecutable(join(dir, name))) continue;
             std::vector<std::string> argv = {join(dir, name)};
@@ -93,9 +93,17 @@ bool launch(const Layout& l, const std::vector<std::string>& argv) {
     return listening(sock);
 }
 
+// The desktop's DPI as KDE on X11 publishes it (xsettingsd.conf "Xft/DPI <dpi * 1024>"), 0 when unknown: 144 at 150 %.
+int xftDpi() {
+    std::stringstream conf(readFile(join(getenvOr("HOME", ""), ".config/xsettingsd/xsettingsd.conf")).value_or(""));
+    for (std::string line; std::getline(conf, line);)
+        if (line.rfind("Xft/DPI ", 0) == 0) return atoi(line.c_str() + 8) / 1024;
+    return 0;
+}
+
 bool startNested(const Layout& l) {
     if (listening(nestedSocket(l))) return true;
-    auto compositors = compositorCommands();
+    auto compositors = compositorCommands(l.cliBinary().substr(0, l.cliBinary().rfind('/')));
     if (compositors.empty()) { fprintf(stderr, "apklayer: no Wayland compositor and no X11 backend: install weston for a nested compositor (docs/X11.md)\n"); return false; }
     makeDirs(nestedDir(l));
     chmod(nestedDir(l).c_str(), 0700);
@@ -118,6 +126,7 @@ std::string displayBackend(const Layout& l) {
     setenv("WAYLAND_DISPLAY", nestedSocket(l).c_str(), 1);
     // weston's x11 backend bridges no clipboard: the shell does (bridge/shell/xclip.c, APKLAYER_XCLIP=0 turns it off). 12to11 bridges its own.
     if (nestedSocket(l) == westonSocket(l)) setenv("APKLAYER_XCLIP", "1", 0);
+    else if (int dpi = xftDpi()) setenv("APKLAYER_XFT_DPI", std::to_string(dpi).c_str(), 0);
     return chosen = "nested";
 }
 

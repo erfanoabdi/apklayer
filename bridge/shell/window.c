@@ -155,6 +155,16 @@ void window_gamemode(int on)
             if (windows[i].client && windows[i].toplevel) window_set_fullscreen(&windows[i], 1);
 }
 
+/* The app window the hub's dialog belongs to: the focused one, else any other app's. NULL for every other client. */
+static struct window *dialog_owner(const struct window *w)
+{
+    if (strcmp(w->client->pkg, "apklayer.installer")) return NULL;
+    if (keyboard_focus && keyboard_focus->toplevel && strcmp(keyboard_focus->client->pkg, w->client->pkg)) return keyboard_focus;
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if (windows[i].client && windows[i].toplevel && strcmp(windows[i].client->pkg, w->client->pkg)) return &windows[i];
+    return NULL;
+}
+
 void window_create(struct client *c, int id, int width, int height, const char *path,
                           const char *title)
 {
@@ -186,18 +196,20 @@ void window_create(struct client *c, int id, int width, int height, const char *
     w->bar_hover = DECOR_NONE;
     w->nav.pressed = NAV_NONE;
     w->dark = decor_dark();
-    const char *package = appinfo_package(title[0] ? title : c->pkg);
+    struct window *owner = dialog_owner(w);
+    const char *package = owner ? appinfo_package(owner->title[0] ? owner->title : owner->client->pkg) : appinfo_package(title[0] ? title : c->pkg);
     char label[256];
     appinfo_label(package, label, sizeof label);   /* apklayer patch: the window carries the app's real name, and the app id is its package (the desktop entry's StartupWMClass) */
     snprintf(w->label, sizeof w->label, "%s", label);
     if (wm_base) {
         w->xdg_surface = xdg_wm_base_get_xdg_surface(wm_base, w->surface);
         w->toplevel = xdg_surface_get_toplevel(w->xdg_surface);
-        xdg_toplevel_set_title(w->toplevel, label);
+        xdg_toplevel_set_title(w->toplevel, owner ? title : label);  /* a dialog: its question */
         const char *prefix = getenv("APKLAYER_APP_ID_PREFIX");  /* Lomiri: its app id is the desktop entry's name (cli/stack.cpp ensureShell) */
         char app_id[300];
         snprintf(app_id, sizeof app_id, "%s%s", prefix ? prefix : "", package);
         xdg_toplevel_set_app_id(w->toplevel, app_id);
+        if (owner) xdg_toplevel_set_parent(w->toplevel, owner->toplevel);  /* a dialog of that app's window, not a task of its own */
     } else wlshell_create(w, label, package);
     window_geometry_init(w);
     decoration_create(w);  /* asked before the first commit: its configure comes with the first one */
