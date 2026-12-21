@@ -102,7 +102,7 @@ Overlay {
   x: body.absolute-position.x - holder.absolute-position.x; y: body.absolute-position.y - holder.absolute-position.y; width: body.width; height: body.height;
   
           vertical-stretch: 1;
-          ScrollView {  // the safety net: a page taller than the window (huge font, long translations); no effect while the page fits
+          ScrollView { horizontal-scrollbar-policy: ScrollBarPolicy.always-off;  // the safety net (no horizontal bar: it would take 8 px of the page's height)
             width: parent.width;
             height: parent.height;
             viewport-width: self.visible_width;
@@ -150,8 +150,8 @@ Overlay {
                     HorizontalLayout {
                         spacing: MaterialStyleMetrics.spacing_8;
                         alignment: start;
-                        OutlineButton { text: Metrics.content-width < 400px ? "Clear" : "Clear data…"; accessible-label: "Clear data…"; icon: AppIcons.clean; enabled: !Backend.busy; clicked => { root.confirm("clear-data", root.app.package); } }
-                        OutlineButton { text: Metrics.content-width < 400px ? "Uninstall" : "Uninstall…"; accessible-label: "Uninstall…"; icon: AppIcons.delete; enabled: !Backend.busy; clicked => { root.confirm("uninstall", root.app.package); } }
+                        OutlineButton { text: (Metrics.content-width < 400px || Metrics.short) ? "Clear" : "Clear data…"; accessible-label: "Clear data…"; icon: AppIcons.clean; enabled: !Backend.busy; clicked => { root.confirm("clear-data", root.app.package); } }
+                        OutlineButton { text: (Metrics.content-width < 400px || Metrics.short) ? "Uninstall" : "Uninstall…"; accessible-label: "Uninstall…"; icon: AppIcons.delete; enabled: !Backend.busy; clicked => { root.confirm("uninstall", root.app.package); } }
                     }
                 }
                 if root.section == "Display" : VerticalLayout {
@@ -332,8 +332,8 @@ holder2 := Rectangle {
             VerticalLayout {
                 padding: MaterialStyleMetrics.padding_8;
                 HorizontalLayout {
-                    padding: MaterialStyleMetrics.padding_8;
-                    spacing: MaterialStyleMetrics.spacing_8;
+                    padding: Metrics.content-width < 360px ? 0px : MaterialStyleMetrics.padding_8;  // three chips fit a 320 dp phone
+                    spacing: Metrics.content-width < 360px ? 4px : MaterialStyleMetrics.spacing_8;
                     alignment: start;
                     FilterChip { text: "Installed"; checked <=> Backend.show-installed; }
                     FilterChip { text: "System"; checked <=> Backend.show-system; }

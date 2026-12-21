@@ -3,6 +3,8 @@
 // [--dialog install|instance|prop|uninstall] [--dark|--light] [--click LABEL | --type LABEL=TEXT]... [--wait-refresh N] [--expect LABEL]...] (the screenshot mode: presses the labelled
 // elements, waits for N refreshes when asked (the actions' results), renders once, writes the PNG and exits: the tests' view and input).
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <map>
 #include <png.h>
 
@@ -743,6 +745,29 @@ int main(int argc, char** argv) {
     auto ui = AppWindow::create();
     ui->set_frameless(getenv("GRID_UNIT_PX") != nullptr);  // Lomiri (lomiriScale)
     Manager m(ui, cli);
+    // a window much bigger than 1920x1080 dp (a 4K monitor at 100 %) zooms: the scale factor grows so that it stays 1920x1080 or more in dp, at most 3x.
+    // base is the desktop's own scale (taken whenever the system, not this code, changed it), so a 200 % desktop is not scaled twice.
+    ui->global<Backend>().on_window_size([w = slint::ComponentWeakHandle(ui), base = 0.f, mine = 0.f, busy = false](float pw, float ph) mutable {
+        auto u = w.lock();
+        if (!u || busy || pw < 1 || ph < 1) return;
+        float now = (*u)->window().scale_factor();
+        if (getenv("APKLAYER_ZOOM_DEBUG")) fprintf(stderr, "window-size %.0fx%.0f scale %.2f base %.2f mine %.2f\n", pw, ph, now, base, mine);
+        if (std::abs(now - mine) > 0.01f) base = now;
+        float zoom = std::clamp(std::min(pw / base / 1920.f, ph / base / 1080.f), 1.f, 3.f);
+        if (zoom < 1.05f) zoom = 1.f;
+        mine = base * zoom;
+        if (std::abs(mine - now) > 0.01f) {  // the window keeps its pixels: its dp size follows
+            // later, not inside the property change that reported the size (the items of the first frame are not all laid out yet)
+            slint::Timer::single_shot(std::chrono::milliseconds(1), [w, mine, pw, ph, &busy] {
+                auto u = w.lock();
+                if (!u) return;
+                busy = true;  // (the size callbacks of these two events see half-way values)
+                (*u)->window().dispatch_scale_factor_change_event(mine);
+                (*u)->window().dispatch_resize_event(slint::LogicalSize({pw / mine, ph / mine}));
+                busy = false;
+            });
+        }
+    });
     if (width > 0 && height > 0) ui->window().set_size(slint::LogicalSize({static_cast<float>(width), static_cast<float>(height)}));
     ui->set_page(page);
     m.setup().firstRun(firstRun);

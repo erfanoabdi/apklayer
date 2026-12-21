@@ -94,7 +94,7 @@ Overlay {
                 }
                 if root.svc : ServiceList { width: min(parent.width, 840px); height: parent.height; services: root.services; current: root.view == "Autofill" ? Backend.autofill-service-setting : Backend.credential-provider-setting;
                     key: root.view == "Autofill" ? "autofill-service" : "credential-provider"; first: pager.first; count: root.per-page; }
-                if !root.rows && !root.svc : ScrollView {  // the safety net
+                if !root.rows && !root.svc : ScrollView { horizontal-scrollbar-policy: ScrollBarPolicy.always-off;  // the safety net (no horizontal bar: it would take 8 px of the height)
                     width: min(parent.width, 840px);
                     height: parent.height;
                     viewport-width: self.visible_width;

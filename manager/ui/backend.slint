@@ -58,6 +58,7 @@ export global Backend {
     in property <bool> updating;
     in property <float> update-progress;
     callback update-now();
+    callback window-size(float, float);  // the window's size in physical pixels, for the zoom of a big window (main.cpp)
     callback open-notes();
     callback dismiss-update();
 
