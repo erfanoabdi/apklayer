@@ -23,6 +23,7 @@
 #include "json.h"
 #include "providers.h"
 #include "releases.h"
+#include "webview.h"
 #include "util.h"
 
 namespace apklayer {
@@ -92,6 +93,7 @@ struct Options {
     bool check = false, update = false, microg = false, gapps = false, fdroid = false;
     std::string bundle;    // a file, file:// or URL of the runtime bundle: no releases.json lookup
     std::string moveData;  // --move-data <dir>: only that
+    std::string webview;   // --webview 162|default: only that
 };
 
 // a runtime step's failure; one for want of space names the way out (cli/datamove.cpp)
@@ -147,7 +149,14 @@ int setupCommand(const Layout& layout, const Instance& instance, const std::vect
         else if (args[i] == "--fdroid") o.fdroid = true;
         else if (args[i] == "--bundle" && i + 1 < args.size()) o.bundle = args[++i];
         else if (args[i] == "--move-data" && i + 1 < args.size()) o.moveData = args[++i];
-        else die("setup [--check] [--update] [--bundle <file|file://|URL>] [--microg | --gapps] [--fdroid] | setup --move-data <dir>");
+        else if (args[i] == "--webview" && i + 1 < args.size()) o.webview = args[++i];
+        else die("setup [--check] [--update] [--bundle <file|file://|URL>] [--microg | --gapps] [--fdroid] | setup --move-data <dir> | setup --webview 162|default");
+    }
+    if (!o.webview.empty()) {  // before the runtime checks: a source tree switches its provider the same way
+        if (o.webview != "162" && o.webview != "default") die("setup --webview 162|default");
+        std::string e = installWebview(layout, instance, o.webview);
+        step("webview", e.empty() ? "done" : "failed", e.empty() ? (o.webview == "162" ? "Chromium 162 is the WebView provider" : "The shipped WebView provider") : e);
+        return e.empty() ? 0 : 1;
     }
     if (o.microg && o.gapps) { step("gapps", "failed", "microG and Google's apps are the same packages: choose one"); return 1; }
     if (!o.moveData.empty()) {

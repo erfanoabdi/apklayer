@@ -976,3 +976,10 @@ run = ["python3 -u tests/vm/android-auto-wireless.py"]
 apps = []
 alone = true
 run = ["python3 -u tests/vm/aoa-gadget.py"]
+
+[webview-162]
+# `apklayer setup --webview 162` (Chromium 162 snapshot, ~450-520 MB download), webview + webgpu assertions against it, then back to the shipped provider; compute is SKIPped where the host GL has no ES 3.1 compute (docs/WEBGPU.md)
+apps = ["hello-wvprobe"]
+needs = ["com.android.webview"]
+optional = true
+run = ["python3 -u tests/vm/webview162.py"]
