@@ -148,6 +148,7 @@ final class ActivityTask {
             Activity top = stack.isEmpty() ? null : stack.peek().get();
             if (HostInstallIntents.handle(intent, wantsResult ? top : null)) return;  // the package installer's activities are the hub's
             if (top != null && HostVpnIntents.handle(intent, top, wantsResult)) return;  // VpnService.prepare()'s consent dialog is the hub's
+            if (top != null && HostProjection.handle(intent, top, wantsResult)) return;  // the screen-capture consent (audio playback capture)
             if (HostPortals.open(intent)) return;
             if (top != null && HostPortals.requestPermissions(intent, request == null ? -1 : request.requestCode, top)) return;
             if (top != null && HostPortals.requestRole(intent, top, wantsResult)) return;

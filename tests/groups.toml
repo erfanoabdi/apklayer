@@ -956,6 +956,12 @@ apps = []
 alone = true
 run = ["python3 -u tests/vm/android-auto-touch.py"]
 
+[android-auto-audio]
+# docs/ANDROID-AUTO.md "Audio": another app plays a 440 Hz sine (hello-tone); AARE's playback capture sends it to the headless head unit, which plays it on a null sink of a private PipeWire server: frequency and level are checked, no loudspeaker involved. Needs java, ffmpeg, pipewire, wireplumber, pipewire-pulse, pactl, parec.
+apps = ["hello-tone"]
+alone = true
+run = ["python3 -u tests/vm/android-auto-audio.py"]
+
 [x11]  # apklayer on an X11 desktop with no Wayland compositor: private Xvfb + openbox, the nested weston (cli/nested.cpp, docs/X11.md); skips without Xvfb/openbox/xdotool/weston
 apps = ["hello-input", "hello-clip"]
 run = ["python3 -u tests/vm/x11.py"]
