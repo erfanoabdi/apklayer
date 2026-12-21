@@ -29,7 +29,7 @@ final class EncodersCheck {
 
     /** -Dhello.device=true: a device's own codecs (media = device, docs/HALIUM.md), whatever MediaCodec picks; 320x240: hardware encoders have minimum sizes. */
     static void device() throws Exception {
-        audio("audio/mp4a-latm", null, 48000, 2, 128000, null);
+        if (!Boolean.getBoolean("hello.videoonly")) audio("audio/mp4a-latm", null, 48000, 2, 128000, null);  // the video codecs beside a failing audio encoder
         video(null, 320, 240);
     }
 
