@@ -4,13 +4,21 @@
 // 18d1:2d00 (accessory) with the two bulk endpoints, the way f_accessory does in Android's kernels. The endpoints are relayed to a Unix socket of the
 // user (the hub's HubUsbAccessory): a connection that starts with "events\n" gets "attach\t<6 strings>" / "detach" lines, one that starts with "data\n"
 // is the byte stream of the accessory (what UsbManager.openAccessory hands the app).
-// The port: a UDC another gadget (usb-moded, adbd, MTP) holds is refused unless --take, which unbinds it and binds it back at exit (`apklayer car usb on|off`).
+// An Android kernel (Halium) has f_accessory and gets that instead of FunctionFS: its configfs.c offers every control request to each function, so a
+// FunctionFS with ALL_CTRL_RECIP swallows the host's GET_DESCRIPTOR and the device never enumerates. The kernel answers 51/52/53; START arrives as a
+// uevent, the strings are ioctls and /dev/usb_accessory is the byte stream.
+// On such a kernel only the gadget made first (the one already holding the port) answers ep0; any later one, even a plain ECM one, times out (seen on
+// haydn, 5.10). So --take borrows that gadget: its functions and ids are swapped for the accessory's and put back afterwards.
+// The port: a UDC another gadget (usb-moded, adbd, MTP) holds is refused unless --take, which unbinds it; a guard process binds it back (and brings its
+// network interface up again) when the daemon ends in any way, SIGKILL included (`apklayer car usb on|off`).
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <linux/usb/ch9.h>
+#include <linux/netlink.h>
 #include <linux/usb/functionfs.h>
 #include <poll.h>
 #include <pthread.h>
@@ -20,10 +28,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define G "/sys/kernel/config/usb_gadget/apklayer-aoa"
@@ -32,14 +44,24 @@
 #define NSTR 6
 
 static const char *udc, *sockpath;
+static int kacc, uev = -1;  // the kernel's f_accessory, and the uevents that drive it
 static int take, owner = -1, accessory_mode, enabled, listen_fd = -1, ep0 = -1, ep_in = -1, ep_out = -1, data_fd = -1;
 static int events[MAXC], pending[MAXC];  // connections that said "events", and ones that have not said anything yet
 static char taken[64][2][64];            // {gadget name, udc} of the gadgets --take unbound
 static int ntaken;
+static char gdir[300] = G;               // the gadget in use: ours, or the borrowed one (the working directory of the daemon)
+static int borrowed, nlinks;
+static char links[8][2][300];            // {name in configs/c.1, target} of the borrowed gadget's functions
+static char ids[2][16];                  // its idVendor and idProduct
+static char ups[16][IFNAMSIZ];           // interfaces of the taken gadgets that were up
+static int nups;
 static char strings[NSTR][256];
 static volatile sig_atomic_t quit;
 static pthread_t reader;
 static int reader_on;
+
+static volatile sig_atomic_t daemon_pid;
+static void forward(int sig) { if (daemon_pid) kill(daemon_pid, sig); }
 
 static void die(const char *what) { fprintf(stderr, "apklayer-aoa: %s: %s\n", what, strerror(errno)); exit(1); }
 
@@ -49,7 +71,7 @@ static int put(const char *value, const char *fmt, ...) {  // value into the for
     va_start(ap, fmt); vsnprintf(path, sizeof path, fmt, ap); va_end(ap);
     int fd = open(path, O_WRONLY);
     if (fd < 0) return -1;
-    ssize_t n = write(fd, value, strlen(value));
+    ssize_t n = write(fd, *value ? value : "\n", *value ? strlen(value) : 1);  // apklayer patch: configfs ignores a zero-length write, so an unbind is a newline
     close(fd);
     return n < 0 ? -1 : 0;
 }
@@ -58,25 +80,138 @@ static void say(const char *line) {  // to every events connection
     for (int i = 0; i < MAXC; i++) if (events[i] >= 0 && send(events[i], line, strlen(line), MSG_NOSIGNAL) < 0) { close(events[i]); events[i] = -1; }
 }
 
+/* ---- an Android kernel's gadget, borrowed ---- */
+static void cfg_dir(char *out, size_t n) {  // the gadget's first configuration
+    snprintf(out, n, "%s/configs/c.1", gdir);
+    char configs[320];
+    snprintf(configs, sizeof configs, "%s/configs", gdir);
+    DIR *d = opendir(configs);
+    for (struct dirent *e; d && (e = readdir(d)); ) if (e->d_name[0] != '.') { snprintf(out, n, "%s/%.60s", configs, e->d_name); break; }
+    if (d) closedir(d);
+}
+
+static void borrow(const char *gadget) {  // remember the functions and ids of an Android kernel's gadget, for gadget_make and gadget_free
+    char path[700];
+    snprintf(path, sizeof path, "/sys/kernel/config/usb_gadget/%s/functions/accessory.gs2", gadget);
+    if (mkdir(path, 0755) < 0 && errno != EEXIST) return;  // no f_accessory: our own FunctionFS gadget
+    borrowed = 1;
+    snprintf(gdir, sizeof gdir, "/sys/kernel/config/usb_gadget/%s", gadget);
+    char cfg[400];
+    cfg_dir(cfg, sizeof cfg);
+    DIR *d = opendir(cfg);
+    for (struct dirent *e; d && (e = readdir(d)) && nlinks < 8; ) {
+        snprintf(path, sizeof path, "%s/%s", cfg, e->d_name);
+        ssize_t n = readlink(path, links[nlinks][1], sizeof links[0][1] - 1);
+        if (n < 0) continue;  // not a function link
+        links[nlinks][1][n] = 0;
+        snprintf(links[nlinks][0], sizeof links[0][0], "%s", e->d_name);
+        nlinks++;
+    }
+    if (d) closedir(d);
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "%s/%s", gdir, i ? "idProduct" : "idVendor");
+        FILE *f = fopen(path, "r");
+        if (f) { if (fgets(ids[i], sizeof ids[i], f)) ids[i][strcspn(ids[i], "\n")] = 0; fclose(f); }
+    }
+}
+
+// a configfs link wants the target's full path; readlink gives it relative to the configuration
+static void function_link(const char *cfg, const char *name, const char *function) {
+    char from[700], to[700];
+    const char *base = strrchr(function, '/');
+    snprintf(from, sizeof from, "%s/functions/%s", gdir, base ? base + 1 : function);
+    snprintf(to, sizeof to, "%s/%s", cfg, name);
+    if (symlink(from, to) < 0 && errno != EEXIST) perror("apklayer-aoa: link function");
+}
+
+static void unlink_functions(const char *cfg) {
+    char path[700], target[4];
+    DIR *d = opendir(cfg);
+    for (struct dirent *e; d && (e = readdir(d)); ) {
+        snprintf(path, sizeof path, "%s/%s", cfg, e->d_name);
+        if (readlink(path, target, sizeof target) >= 0) unlink(path);
+    }
+    if (d) closedir(d);
+}
+
 /* ---- the gadget ---- */
 static void gadget_make(void) {
     mkdir("/sys/kernel/config", 0755);
     mount("none", "/sys/kernel/config", "configfs", 0, NULL);
-    mkdir(G, 0755);  // exists after a crash: reused
-    put("0x0200", G "/bcdUSB");
-    mkdir(G "/strings/0x409", 0755); mkdir(G "/configs/c.1", 0755); mkdir(G "/configs/c.1/strings/0x409", 0755);
-    put("apklayer", G "/strings/0x409/manufacturer"); put("apklayer Android Auto", G "/strings/0x409/product");
-    put("Android Accessory", G "/configs/c.1/strings/0x409/configuration"); put("250", G "/configs/c.1/MaxPower");
-    mkdir(G "/functions/ffs.aoa", 0755);
-    symlink(G "/functions/ffs.aoa", G "/configs/c.1/ffs.aoa");
-    mkdir(FFS, 0755);
-    if (mount("aoa", FFS, "functionfs", 0, NULL) < 0 && errno != EBUSY) die("mount functionfs");
+    if (borrowed) {
+        char cfg[400];
+        cfg_dir(cfg, sizeof cfg);
+        kacc = 1;
+        unlink_functions(cfg);
+        function_link(cfg, "accessory.gs2", "accessory.gs2");
+        if (chdir(gdir) < 0) die("chdir to the gadget");
+    } else {
+        mkdir(G, 0755);
+        if (chdir(G) < 0) die("chdir to the gadget");
+        put("0x0200", "bcdUSB");
+        mkdir("strings/0x409", 0755); mkdir("configs/c.1", 0755); mkdir("configs/c.1/strings/0x409", 0755);
+        put("apklayer", "strings/0x409/manufacturer"); put("apklayer Android Auto", "strings/0x409/product");
+        put("Android Accessory", "configs/c.1/strings/0x409/configuration"); put("250", "configs/c.1/MaxPower");
+        kacc = !mkdir("functions/accessory.gs2", 0755);
+        if (kacc) {
+            if (symlink(G "/functions/accessory.gs2", "configs/c.1/accessory.gs2") < 0) die("link accessory");
+        } else {
+            mkdir("functions/ffs.aoa", 0755);
+            if (symlink(G "/functions/ffs.aoa", "configs/c.1/ffs.aoa") < 0) die("link ffs");
+            mkdir(FFS, 0755);
+            if (mount("aoa", FFS, "functionfs", 0, NULL) < 0 && errno != EBUSY) die("mount functionfs");
+        }
+    }
+    if (kacc) {
+        struct sockaddr_nl a = {.nl_family = AF_NETLINK, .nl_groups = 1};
+        uev = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+        if (uev < 0 || bind(uev, (void *)&a, sizeof a) < 0) die("uevent socket");
+    }
 }
 
 static void gadget_free(void) {
+    if (chdir("/") < 0) {}
+    if (borrowed) {  // back to its own functions and ids; give_back binds it
+        char cfg[400], path[700];
+        cfg_dir(cfg, sizeof cfg);
+        put("", "%s/UDC", gdir);
+        unlink_functions(cfg);
+        for (int i = 0; i < nlinks; i++) function_link(cfg, links[i][0], links[i][1]);
+        snprintf(path, sizeof path, "%s/functions/accessory.gs2", gdir);
+        rmdir(path);
+        put(ids[0], "%s/idVendor", gdir); put(ids[1], "%s/idProduct", gdir);
+        return;
+    }
     put("", G "/UDC");
-    unlink(G "/configs/c.1/ffs.aoa"); rmdir(G "/configs/c.1/strings/0x409"); rmdir(G "/configs/c.1");
-    umount(FFS); rmdir(G "/functions/ffs.aoa"); rmdir(G "/strings/0x409"); rmdir(G); rmdir(FFS);
+    unlink(G "/configs/c.1/accessory.gs2"); unlink(G "/configs/c.1/ffs.aoa"); rmdir(G "/configs/c.1/strings/0x409"); rmdir(G "/configs/c.1");
+    umount(FFS); rmdir(G "/functions/accessory.gs2"); rmdir(G "/functions/ffs.aoa"); rmdir(G "/strings/0x409"); rmdir(G); rmdir(FFS);
+}
+
+// up == 0: is the interface up; up == 1: bring it up
+static int iface(const char *name, int up) {
+    struct ifreq r = {0};
+    snprintf(r.ifr_name, IFNAMSIZ, "%s", name);
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), ok = fd >= 0 && !ioctl(fd, SIOCGIFFLAGS, &r);
+    if (ok && up) { r.ifr_flags |= IFF_UP; ok = !ioctl(fd, SIOCSIFFLAGS, &r); }
+    else if (ok) ok = r.ifr_flags & IFF_UP;
+    if (fd >= 0) close(fd);
+    return ok;
+}
+
+static void save_ifaces(const char *gadget) {  // unbinding a network function (ECM, RNDIS, NCM) takes its interface down
+    char path[600];
+    snprintf(path, sizeof path, "/sys/kernel/config/usb_gadget/%s/functions", gadget);
+    DIR *d = opendir(path);
+    for (struct dirent *e; d && (e = readdir(d)) && nups < 16; ) {
+        char name[IFNAMSIZ] = "";
+        snprintf(path, sizeof path, "/sys/kernel/config/usb_gadget/%s/functions/%s/ifname", gadget, e->d_name);
+        FILE *f = e->d_name[0] == '.' ? NULL : fopen(path, "r");
+        if (!f) continue;
+        if (fgets(name, sizeof name, f)) name[strcspn(name, "\n")] = 0;
+        fclose(f);
+        if (iface(name, 0)) strcpy(ups[nups++], name);
+    }
+    if (d) closedir(d);
 }
 
 static void take_port(void) {  // other gadgets on the UDC: refuse, or unbind and remember (--take)
@@ -93,14 +228,35 @@ static void take_port(void) {  // other gadgets on the UDC: refuse, or unbind an
             exit(2);
         }
         if (ntaken < 64) { snprintf(taken[ntaken][0], 64, "%s", e->d_name); snprintf(taken[ntaken][1], 64, "%s", bound); ntaken++; }
+        save_ifaces(e->d_name);
         put("", "%s", path);
+        if (!borrowed) borrow(e->d_name);
     }
     if (d) closedir(d);
 }
 
 static void give_back(void) {
     for (int i = 0; i < ntaken; i++) put(taken[i][1], "/sys/kernel/config/usb_gadget/%s/UDC", taken[i][0]);
-    ntaken = 0;
+    for (int i = 0; i < nups; i++) iface(ups[i], 1);
+    ntaken = nups = 0;
+}
+
+// The daemon goes on in a child; this process only waits and then restores the port, however the child ended (die, crash, SIGKILL).
+// If the guard is killed instead, the child gets SIGTERM and restores. shortcut: killing both at once leaves the port taken until a reboot.
+static void guard(void) {
+    pid_t pid = fork();
+    if (pid < 0) { give_back(); die("fork"); }
+    if (!pid) { prctl(PR_SET_PDEATHSIG, SIGTERM); return; }
+    signal(SIGINT, SIG_IGN); signal(SIGHUP, SIG_IGN);
+    struct sigaction fwd = {.sa_handler = forward};
+    daemon_pid = pid;
+    sigaction(SIGTERM, &fwd, NULL);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    gadget_free();
+    give_back();
+    unlink(sockpath);
+    exit(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
 }
 
 /* ---- FunctionFS ---- */
@@ -131,10 +287,10 @@ static void ffs_open(void) {  // descriptors and strings into a fresh ep0 (a clo
 }
 
 static void up(void) {  // an ordinary composite device until the car's START, then the accessory
-    put(accessory_mode ? "0x18d1" : "0x1d6b", G "/idVendor");
-    put(accessory_mode ? "0x2d00" : "0x0104", G "/idProduct");
-    ffs_open();
-    if (put(udc, G "/UDC") < 0) die("bind the UDC");
+    put(accessory_mode ? "0x18d1" : "0x1d6b", "idVendor");
+    put(accessory_mode ? "0x2d00" : "0x0104", "idProduct");
+    if (!kacc) ffs_open();
+    if (put(udc, "UDC") < 0) die("bind the UDC");
 }
 
 static void stop_reader(void) {
@@ -153,7 +309,7 @@ static void down(void) {
     if (enabled && accessory_mode) say("detach\n");
     enabled = 0;
     eps_close();
-    put("", G "/UDC");
+    put("", "UDC");
     if (ep0 >= 0) { close(ep0); ep0 = -1; }
 }
 
@@ -183,7 +339,7 @@ static void data_ready(void) {  // app to car
     ssize_t n = read(data_fd, buf, sizeof buf);
     if (n <= 0 || ep_in < 0) { stop_reader(); close(data_fd); data_fd = -1; return; }
     for (ssize_t off = 0, w; off < n; off += w) if ((w = write(ep_in, buf + off, n - off)) < 0) return;  // shortcut: a failed write drops the chunk (the car went)
-    if (n % 512 == 0 && write(ep_in, buf, 0) < 0) return;  // a transfer of whole packets ends with a zero-length one, or the host's read waits for more
+    if (!kacc && n % 512 == 0 && write(ep_in, buf, 0) < 0) return;  // a transfer of whole packets ends with a zero-length one, or the host's read waits for more
 }
 
 /* ---- ep0 ---- */
@@ -256,6 +412,44 @@ static void ep0_event(void) {
     }
 }
 
+/* ---- f_accessory (Android kernels) ---- */
+static void accessory_start(void) {  // the car's START: the strings, then back as 18d1:2d00
+    int fd = open("/dev/usb_accessory", O_RDWR | O_CLOEXEC);
+    if (fd < 0) { perror("apklayer-aoa: /dev/usb_accessory"); return; }
+    for (int i = 0; i < NSTR; i++) {
+        memset(strings[i], 0, sizeof strings[i]);
+        if (ioctl(fd, _IOW('M', i + 1, char[256]), strings[i]) < 0) perror("apklayer-aoa: accessory string");  // ACCESSORY_GET_STRING_*
+        strings[i][255] = 0;
+    }
+    close(fd);
+    fprintf(stderr, "apklayer-aoa: START (%s, %s): re-enumerating as 18d1:2d00\n", strings[0], strings[1]);
+    usleep(100000);
+    down();
+    accessory_mode = 1;
+    up();
+}
+
+static void uevent(void) {
+    char buf[4096];
+    ssize_t n = recv(uev, buf, sizeof buf - 1, 0);
+    if (n <= 0) return;
+    buf[n] = 0;
+    for (char *k = buf; k < buf + n; k += strlen(k) + 1) {
+        if (!strcmp(k, "ACCESSORY=START") && !accessory_mode) accessory_start();
+        else if (!strcmp(k, "USB_STATE=CONFIGURED") && accessory_mode && !enabled) {
+            ep_in = open("/dev/usb_accessory", O_RDWR | O_CLOEXEC); ep_out = fcntl(ep_in, F_DUPFD_CLOEXEC, 0);
+            if (ep_in < 0) { perror("apklayer-aoa: /dev/usb_accessory"); return; }
+            enabled = 1;
+            fprintf(stderr, "apklayer-aoa: accessory enabled\n");
+            attach();
+            if (data_fd >= 0) reader_on = !pthread_create(&reader, NULL, car_to_app, (void *)(long)data_fd);
+        } else if (!strcmp(k, "USB_STATE=DISCONNECTED") && enabled) {
+            fprintf(stderr, "apklayer-aoa: accessory disabled\n"); say("detach\n");
+            enabled = 0; eps_close();
+        }
+    }
+}
+
 /* ---- the user's socket ---- */
 static void socket_make(void) {
     struct sockaddr_un a = {AF_UNIX};
@@ -289,28 +483,33 @@ int main(int argc, char **argv) {
         else usage();
     }
     if (!sockpath) usage();
-    if (!udc) {  // the first controller
+    if (!udc) {  // the first controller; a kernel's dummy_udc (dummy_hcd, no cable) only when it is the only one (apklayer patch: the Halium kernel lists it before the real dwc3)
         static char first[64];
         DIR *d = opendir("/sys/class/udc");
-        for (struct dirent *e; d && (e = readdir(d)); ) if (e->d_name[0] != '.') { snprintf(first, sizeof first, "%s", e->d_name); break; }
+        for (struct dirent *e; d && (e = readdir(d)); ) if (e->d_name[0] != '.' && (!first[0] || (!strncmp(first, "dummy_udc", 9) && strncmp(e->d_name, "dummy_udc", 9)))) snprintf(first, sizeof first, "%s", e->d_name);
         if (d) closedir(d);
         if (!first[0]) { fprintf(stderr, "apklayer-aoa: no USB device controller (/sys/class/udc is empty)\n"); return 2; }
         udc = first;
     }
     for (int i = 0; i < MAXC; i++) events[i] = pending[i] = -1;
     struct sigaction usr1 = {.sa_handler = on_usr1}, stop = {.sa_handler = on_quit};
-    sigaction(SIGUSR1, &usr1, NULL); sigaction(SIGINT, &stop, NULL); sigaction(SIGTERM, &stop, NULL);
+    sigaction(SIGUSR1, &usr1, NULL); sigaction(SIGINT, &stop, NULL); sigaction(SIGTERM, &stop, NULL); sigaction(SIGHUP, &stop, NULL);
     signal(SIGPIPE, SIG_IGN);
+    int lock = open("/run/apklayer-aoa.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);  // one daemon: the next one must not remove a live gadget
+    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) < 0) die("another apklayer-aoa is running");
+    if (!access(G, F_OK)) gadget_free();  // left by a daemon that was killed together with its guard
     take_port();
+    pid_t parent = getpid();
+    guard();
     gadget_make();
     socket_make();
     up();
     fprintf(stderr, "apklayer-aoa: waiting for a car on %s (socket %s)\n", udc, sockpath);
     while (!quit) {
-        struct pollfd p[3 + MAXC] = {{ep0, POLLIN}, {listen_fd, POLLIN}, {data_fd, POLLIN}};
+        struct pollfd p[3 + MAXC] = {{kacc ? uev : ep0, POLLIN}, {listen_fd, POLLIN}, {data_fd, POLLIN}};
         for (int i = 0; i < MAXC; i++) p[3 + i] = (struct pollfd){pending[i], POLLIN};
         if (poll(p, 3 + MAXC, -1) < 0) continue;
-        if (p[0].revents & POLLIN) ep0_event();
+        if (p[0].revents & POLLIN) kacc ? uevent() : ep0_event();
         if (p[1].revents & POLLIN) {
             int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
             for (int i = 0; fd >= 0; i++) { if (i == MAXC) { close(fd); break; } if (pending[i] < 0) { pending[i] = fd; break; } }
@@ -319,8 +518,6 @@ int main(int argc, char **argv) {
         for (int i = 0; i < MAXC; i++) if (p[3 + i].revents & (POLLIN | POLLHUP)) hello(i);
     }
     down();
-    gadget_free();
-    give_back();
-    unlink(sockpath);
+    if (getppid() != parent) { gadget_free(); give_back(); unlink(sockpath); }  // else the guard does it
     return 0;
 }
