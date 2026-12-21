@@ -11,8 +11,8 @@ namespace apklayer {
 
 // `apklayer car on|off|status | driving on|off | density <100..200> | night on|off|auto | launcher [category]` (docs/CAR.md): car mode is the
 // instance's settings (car, driving, car-density, night), which the hub applies (HubHostSettings), so everything here is a settings call or a listing.
-// `car usb on [--udc NAME] [--take] | off | status`: the wired Android Auto transport (docs/ANDROID-AUTO.md "Wired"): bridge/aoa/apklayer-aoa as root (sudo -n; a
-// phone's own session runs the CLI as root already), its socket the instance's hub connects to (HubUsbAccessory).
+// `car usb on [--udc NAME] [--take] | off | status`: the wired Android Auto transport (docs/ANDROID-AUTO.md "Wired"): bridge/aoa/apklayer-aoa as root (sudo -n; in a
+// terminal it asks for the password first), its socket the instance's hub connects to (HubUsbAccessory).
 static int carUsb(const Layout& l, const Instance& inst, const std::vector<std::string>& args) {
     std::string sock = join(l.runtimeHome, "apklayer-aoa-" + inst.id + ".sock"), pidfile = sock + ".pid", log = join(inst.root, "aoa.log");
     const std::string usage = "car usb on [--udc NAME] [--take] | off | status";
@@ -20,8 +20,11 @@ static int carUsb(const Layout& l, const Instance& inst, const std::vector<std::
     std::string sudo = geteuid() == 0 ? "" : "sudo -n ";
     if (args.empty()) die(usage);
     if (args[0] == "status") { printf("car-usb\t%s\n", pid() ? "on" : "off"); return 0; }
+    // a phone user's sudo asks for a password: take it here, in the terminal (the daemon below starts in the background and cannot ask)
+    auto auth = [&] { if (!sudo.empty() && isatty(0) && system("sudo -n true 2>/dev/null") != 0 && system("sudo -v") != 0) die("car usb needs root (sudo)"); };
     if (args[0] == "off" && args.size() == 1) {
         if (!pid()) return 0;
+        auth();
         return system((sudo + "kill " + std::to_string(pid()) + " && rm -f " + pidfile).c_str()) == 0 ? 0 : 1;  // the daemon binds the port's other gadget back at exit
     }
     if (args[0] != "on") die(usage);
@@ -32,6 +35,7 @@ static int carUsb(const Layout& l, const Instance& inst, const std::vector<std::
         else if (args[i] == "--udc" && i + 1 < args.size()) extra += " --udc " + args[++i];
         else die(usage);
     }
+    auth();
     std::string daemon = join(l.native, "bin/apklayer-aoa");
     // root's shell writes its own pid, then becomes the daemon (exec); setsid keeps it past this command
     std::string cmd = sudo + "setsid sh -c 'echo $$ > " + pidfile + "; exec " + daemon + " --socket " + sock + " --owner " + std::to_string(getuid()) + extra + "' >" + log + " 2>&1 </dev/null &";

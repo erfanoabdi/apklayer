@@ -80,6 +80,13 @@ The phone is only the client: the car pages the phone (ACL up), the phone connec
 - Test `tests/run android-auto-wireless` (`tests/vm/aaw_car.py`, python venv with bumble in `APKLAYER_BUMBLE_PYTHON`): two virtual Bluetooth controllers on one virtual link, one is hci0 through `/dev/vhci` (real bluetoothd, kernel RFCOMM, bluez.py), the other is the test car. Proven on Parallels: pairing, SDP UUID, WPP both ways, WifiInfo, join request in the hub, TCP 5288, head unit "Phone speaks protocol 1.7", video started, non-black frame. The car relays 5288 to AARE's desktop head unit (test shim). Controller LMP (encryption, repeated authentication) is emulated, not a radio.
 - Left for real hardware: Halium BlueZ (profile registration, `isConnected`), the car's pairing UX, Wi-Fi join/AP mode on a phone-class Wi-Fi stack, HFP, and the hub BlueZ watcher starting only after the first Bluetooth use (no wake-up by ACL_CONNECTED before that).
 
+## Wireless on a real phone (2026-12-21, haydn + MacBook)
+- **Proven over real Wi-Fi:** the head unit on the MacBook ran AARE's car screen from the phone over the home LAN (certificate trust, TLS, `c2.qti.avc.encoder` 800x480, decoded frames). This is NOT the wireless AA handover: the phone was the TCP server, reached through a small relay on the phone (AARE's localhost mode), because its plain network mode was not listening with `hu_server` alone.
+- **Not run: the Bluetooth handover.** `tests/vm/aaw_car_bluez.py` (a real BlueZ car) registers its service, but the two radios never met: the MacBook's classic inquiry found nothing and paging timed out both ways (the phone saw other devices). Suspected MacBook radio (Wi-Fi on 2.4 GHz), not proven. So pairing, RFCOMM/WPP and the `nmcli` join of a car AP are still unproven on hardware.
+- MacBook as AP beside its own Wi-Fi (second `__ap` interface, wpa_supplicant, dnsmasq) starts, but creating it dropped the MacBook's own link for about a second.
+- `HubWifi` "leave" only takes the connection down: the car network stays in the phone's saved networks (PLAN).
+- Phone half: `tests/vm/android-auto-wireless-phone.py`.
+
 ## Audio (2026-12-21): proven with playback capture (`tests/run android-auto-audio`)
 Read from AARE 1.6.0's source (`audio/PcmSources.kt`, `CarSession.startAudio`), the head unit's source and apklayer's tree. Sound stays on null sinks on shared hosts (Parallels has a virtual sound card; the test uses a private PipeWire server).
 - **AAP side works**: the audio channels are negotiated (`AareSession: audio: MEDIA#2 48000/16/2, GUIDANCE#3 16000/16/1, SYSTEM_AUDIO#4 16000/16/1`, mic channel 5). With no capture method AARE sends no PCM and shows "Car audio: Open AARE on the phone and set up car audio to hear the phone in the car".
