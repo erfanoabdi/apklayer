@@ -2,7 +2,7 @@
 import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, FilledButton, TonalButton, OutlineButton,
          IconButton, TextField, OutlinedCard, HorizontalDivider, VerticalDivider, Switch, FilterChip } from "@material";
 import { Backend, AppIcons, AppEntry } from "backend.slint";
-import { Row, Tag, Heading, DragSlider, ChoiceRow, PagerBar } from "widgets.slint";
+import { Row, Tag, Heading, DragSlider, ChoiceRow, PagerBar, PageBody, Overlay } from "widgets.slint";
 import { AddonsSection } from "addons.slint";
 import { ConfigRows } from "settings.slint";
 
@@ -29,7 +29,15 @@ component AppDetail {
     // the pane's width less the page padding (16 + 16) and the card padding (16 + 16)
     property <length> reserve: 64px + (root.show-back ? 0px : 361px);
     changed app => { root.section = "General"; }
+    changed section => { pager.page = 0; }
+    // paged like the lists: rows are 72, a settings card ~280, a setting of the Config tab ~220; the body is what the header and tabs leave
+    property <bool> rows: root.section == "Perms" || root.section == "Info";
+    property <int> per-page: max(1, Math.floor((body.height - (root.section == "Config" ? 70px : 0px)) / (root.rows ? 72px : root.section == "Config" ? 220px : 280px)));
+    property <int> count: root.section == "Perms" ? Backend.app-permissions.length : root.section == "Info" ? Backend.app-info.length
+                        : root.section == "Config" ? Backend.app-config.length : root.section == "General" ? 0 : 2;
+    function card(k: int) -> bool { k >= pager.first && k < pager.first + root.per-page; }
 
+holder := Rectangle {
     VerticalLayout {
         padding: MaterialStyleMetrics.padding_16;
         spacing: MaterialStyleMetrics.spacing_12;
@@ -52,6 +60,7 @@ component AppDetail {
             }
             if root.app.system : VerticalLayout { alignment: center; Tag { text: "System"; } }
         }
+
         HorizontalLayout {
             spacing: MaterialStyleMetrics.spacing_8;
             alignment: start;
@@ -62,14 +71,23 @@ component AppDetail {
             labels: root.tabs;
             current: root.section;
             reserve: root.reserve - 32px;
+            cap: 1201px;
             min-cell: 72px;
             chosen(v) => { root.section = v; }
         }
-        ScrollView {
+        body := PageBody { }
+        pager := PagerBar { count: root.count; per-page: root.per-page; collapse: root.section == "General"; }
+    }
+Overlay {
+  x: body.absolute-position.x - holder.absolute-position.x; y: body.absolute-position.y - holder.absolute-position.y; width: body.width; height: body.height;
+  
+          vertical-stretch: 1;
+          ScrollView {  // the net for a page taller than the window
+            width: parent.width;
+            height: parent.height;
             viewport-width: self.visible_width;
             init => { self.content_y = -Backend.scroll-y; }
             VerticalLayout {
-                padding-bottom: 96px;
                 spacing: MaterialStyleMetrics.spacing_12;
                 alignment: start;
                 if root.section == "General" : VerticalLayout {
@@ -119,7 +137,7 @@ component AppDetail {
                 }
                 if root.section == "Display" : VerticalLayout {
                     spacing: MaterialStyleMetrics.spacing_12;
-                    SettingCard {
+                    if root.card(0) : SettingCard {
                         title: "Window style of this app";
                         help: "Mobile (maximized, navigation bar) or desktop (floating window); the default follows the instance. Applied at once.";
                         ChoiceRow {
@@ -128,10 +146,11 @@ component AppDetail {
                             current: Backend.app-window-mode-setting;
                             enabled: !Backend.busy;
                             reserve: root.reserve;
+                            cap: 1201px;
                             chosen(v) => { Backend.set-setting("window-mode." + root.app.package, v); }
                         }
                     }
-                    SettingCard {
+                    if root.card(1) : SettingCard {
                         title: "Render scale";
                         help: "Share of the window's pixels the app renders: below 100% is faster, above is sharper. On the next start.";
                         MaterialText { text: Backend.app-resolution-text; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface; wrap: word-wrap; }
@@ -156,7 +175,7 @@ component AppDetail {
                 }
                 if root.section == "Upscale" : VerticalLayout {
                     spacing: MaterialStyleMetrics.spacing_12;
-                    SettingCard {
+                    if root.card(0) : SettingCard {
                         title: "Upscaling";
                         help: "Sharpens a scaled picture instead of a soft stretch (with anti-aliasing). On the next start.";
                         ChoiceRow {
@@ -165,6 +184,7 @@ component AppDetail {
                             current: Backend.app-render-filter-setting;
                             enabled: !Backend.busy;
                             reserve: root.reserve;
+                            cap: 1201px;
                             chosen(v) => { Backend.set-setting("render-filter." + root.app.package, v); }
                         }
                         MaterialText { text: "Sharpness"; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; }
@@ -174,10 +194,11 @@ component AppDetail {
                             current: Backend.app-render-sharpness-setting;
                             enabled: !Backend.busy;
                             reserve: root.reserve;
+                            cap: 1201px;
                             chosen(v) => { Backend.set-setting("render-sharpness." + root.app.package, v); }
                         }
                     }
-                    SettingCard {
+                    if root.card(1) : SettingCard {
                         title: "Frame generation (beta)";
                         help: "Adds in-between frames (Max: every screen refresh). About one frame more latency. On the next start.";
                         ChoiceRow {
@@ -186,6 +207,7 @@ component AppDetail {
                             current: Backend.app-framegen-setting;
                             enabled: !Backend.busy;
                             reserve: root.reserve;
+                            cap: 1201px;
                             min-cell: 72px;
                             chosen(v) => { Backend.set-setting("framegen." + root.app.package, v); }
                         }
@@ -200,7 +222,7 @@ component AppDetail {
                         VerticalLayout {
                             padding-top: MaterialStyleMetrics.padding_8;
                             padding-bottom: MaterialStyleMetrics.padding_8;
-                            for p in Backend.app-permissions : Row {
+                            for p[pi] in Backend.app-permissions : VerticalLayout { if pi >= pager.first && pi < pager.first + root.per-page : Row {
                                 text: p.title;
                                 supporting-text: p.name;
                                 clickable: false;
@@ -215,7 +237,7 @@ component AppDetail {
                                     }
                                 }
                                 if !p.runtime : Tag { text: p.state; }
-                            }
+                            } }
                         }
                     }
                 }
@@ -223,7 +245,7 @@ component AppDetail {
                     VerticalLayout {
                         padding-top: MaterialStyleMetrics.padding_8;
                         padding-bottom: MaterialStyleMetrics.padding_8;
-                        for row in Backend.app-info : Row { text: row.key; supporting-text: row.value; clickable: false; }
+                        for row[ri] in Backend.app-info : VerticalLayout { if ri >= pager.first && ri < pager.first + root.per-page : Row { text: row.key; supporting-text: row.value; clickable: false; } }
                     }
                 }
                 if root.section == "Config" : VerticalLayout {
@@ -231,13 +253,15 @@ component AppDetail {
                     MaterialText { text: "A change applies at the app's next cold start: stop the app (or it restarts on its own) for it to take effect."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
                     OutlinedCard {
                         VerticalLayout {  // the card's children sit in a plain Rectangle: without a layout ConfigRows takes its one-line preferred width and is clipped
-                            ConfigRows { entries: Backend.app-config; app: root.app.package; reserve: root.reserve; }
+                            ConfigRows { entries: Backend.app-config; app: root.app.package; reserve: root.reserve; first: pager.first; count: root.per-page; }
                         }
                     }
                 }
             }
-        }
-    }
+          }
+        
+}
+}
 }
 
 export component AppsPage {
@@ -248,19 +272,23 @@ export component AppsPage {
     property <bool> show-list: root.two-pane || !root.show-detail;
 
     HorizontalLayout {
+      padding-left: max(0px, (root.width - 1201px) / 2);
+      padding-right: max(0px, (root.width - 1201px) / 2);
+      HorizontalLayout {  // the list and a detail of at most 840: a bigger window keeps them together in the middle
         if root.show-list : listpane := Rectangle {
             width: root.two-pane ? 360px : root.width;
-            // search 64, chips 48, pager 48, the FAB's room 80; rows are 72
-            property <bool> compact: root.height < 420px;  // a turned phone: no search field, no room kept for the FAB
-            property <int> per-page: max(1, Math.floor((root.height - (self.compact ? 0px : 64px) - 48px - 48px - (self.compact ? 0px : 80px)) / 72px));
+            property <bool> compact: root.height < 420px;  // a turned phone: no search field
             property <bool> show-addons: false;
+            // the body is what the chips and the search field leave; rows are 72, an add-on ~190
+            property <int> per-page: max(1, Math.floor(body.height / (self.show-addons ? 190px : 72px)));
             property <bool> filter-a: Backend.show-installed;
             property <bool> filter-b: Backend.show-system;
             changed filter-a => { pager.page = 0; Backend.apps-filter-changed(); }
             changed filter-b => { pager.page = 0; Backend.apps-filter-changed(); }
+            changed show-addons => { pager.page = 0; }
+holder2 := Rectangle {
             VerticalLayout {
                 padding: MaterialStyleMetrics.padding_8;
-                alignment: start;
                 HorizontalLayout {
                     padding: MaterialStyleMetrics.padding_8;
                     spacing: MaterialStyleMetrics.spacing_8;
@@ -269,6 +297,7 @@ export component AppsPage {
                     FilterChip { text: "System"; checked <=> Backend.show-system; }
                     FilterChip { text: "Add-ons"; checked <=> listpane.show-addons; }
                 }
+
                 if !listpane.show-addons && !listpane.compact : TextField {
                     max-height: 64px;
                     label: "Search apps";
@@ -276,40 +305,49 @@ export component AppsPage {
                     text <=> Backend.app-query;
                     edited => { pager.page = 0; Backend.apps-filter-changed(); }
                 }
-                if !listpane.show-addons && Backend.apps.length == 0 : VerticalLayout {
-                    padding: MaterialStyleMetrics.padding_24;
-                    MaterialText { text: Backend.load-error != "" ? "Could not list the apps" : Backend.app-query != "" ? "No app matches" : "No apps installed"; style: MaterialTypography.title_medium;
-                                   color: MaterialPalette.on_surface; horizontal-alignment: center; }
-                    MaterialText { text: Backend.load-error != "" ? Backend.load-error : Backend.app-query != "" ? "" : "Install an .apk file with the button below."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant;
-                                   horizontal-alignment: center; wrap: word-wrap; }
-                }
-                if !listpane.show-addons : VerticalLayout {
-                    for app[index] in Backend.apps : VerticalLayout {
-                        if index >= pager.first && index < pager.first + listpane.per-page : Row {
-                            text: app.label;
-                            supporting-text: app.package + (app.version == "" ? "" : " · " + app.version);
-                            picture: app.icon;
-                            focused: Backend.pad-row == index;
-                            selected: root.two-pane && Backend.has-current-app && app.package == Backend.current-app.package;
-                            clicked => { Backend.select-app(app.package); root.detail-open = true; }
-                            if app.system : Tag { text: "System"; }
-                            if app.running : Tag { text: "Running"; strong: true; }
-                        }
-                    }
-                }
-                if listpane.show-addons : ScrollView {
-                    viewport-width: self.visible_width;
-                    height: root.height - 64px;
-                    AddonsSection { confirm(k, t) => { root.confirm(k, t); } }
-                }
+                body := PageBody { }
                 pager := PagerBar {
-                    count: Backend.apps.length;
+                    count: listpane.show-addons ? Backend.addons.length : Backend.apps.length;
                     per-page: listpane.per-page;
-                    visible: !listpane.show-addons && self.needed;
+                    fab: !listpane.show-addons;
                     property <int> pad-row: Backend.pad-row;
                     changed pad-row => { if self.pad-row >= 0 { self.page = Math.floor(self.pad-row / max(1, self.per-page)); } }
                 }
             }
+Overlay {
+  x: body.absolute-position.x - holder2.absolute-position.x; y: body.absolute-position.y - holder2.absolute-position.y; width: body.width; height: body.height;
+  
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        width: parent.width;
+                        height: parent.height;
+                        alignment: start;
+                        if !listpane.show-addons && Backend.apps.length == 0 : VerticalLayout {
+                            padding: MaterialStyleMetrics.padding_24;
+                            MaterialText { text: Backend.load-error != "" ? "Could not list the apps" : Backend.app-query != "" ? "No app matches" : "No apps installed"; style: MaterialTypography.title_medium;
+                                           color: MaterialPalette.on_surface; horizontal-alignment: center; }
+                            MaterialText { text: Backend.load-error != "" ? Backend.load-error : Backend.app-query != "" ? "" : "Install an .apk file with the button below."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant;
+                                           horizontal-alignment: center; wrap: word-wrap; }
+                        }
+                        if !listpane.show-addons : VerticalLayout {
+                            for app[index] in Backend.apps : VerticalLayout {
+                                if index >= pager.first && index < pager.first + listpane.per-page : Row {
+                                    text: app.label;
+                                    supporting-text: app.package + (app.version == "" ? "" : " · " + app.version);
+                                    picture: app.icon;
+                                    focused: Backend.pad-row == index;
+                                    selected: root.two-pane && Backend.has-current-app && app.package == Backend.current-app.package;
+                                    clicked => { Backend.select-app(app.package); root.detail-open = true; }
+                                    if app.system : Tag { text: "System"; }
+                                    if app.running : Tag { text: "Running"; strong: true; }
+                                }
+                            }
+                        }
+                        if listpane.show-addons : AddonsSection { first: pager.first; count: listpane.per-page; confirm(k, t) => { root.confirm(k, t); } }
+                    }
+                
+}
+}
         }
         if root.two-pane : VerticalDivider { }
         if root.show-detail : AppDetail {
@@ -322,5 +360,6 @@ export component AppsPage {
             alignment: center;
             MaterialText { text: "Select an app"; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface_variant; horizontal-alignment: center; }
         }
+      }
     }
 }

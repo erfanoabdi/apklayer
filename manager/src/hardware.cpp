@@ -180,6 +180,29 @@ Hardware::Hardware(slint::ComponentHandle<AppWindow> ui, const Cli& cli, std::st
                    std::function<void(const std::string&)> message)
     : ui_(ui), cli_(cli), root_(std::move(root)), action_(std::move(action)), refresh_(std::move(refresh)), message_(std::move(message)) {
     auto& b = ui_->global<Backend>();
+    // cards (their heights) filled into columns of `room`, a column after a column, a page after `cols` columns; a card never splits, one taller
+    // than the room gets a page of its own
+    b.on_hw_place([](std::shared_ptr<slint::Model<float>> heights, float room, int cols) {
+        auto out = std::make_shared<slint::VectorModel<HwPlace>>();
+        const float gap = 8;
+        int slot = 0;
+        float y = 0;
+        for (size_t i = 0; heights && i < heights->row_count(); i++) {
+            float h = *heights->row_data(i);
+            if (y > 0 && y + h > room) { slot++; y = 0; }
+            out->push_back(HwPlace{slot / std::max(1, cols), slot % std::max(1, cols), y, y + h, 0});
+            y += h + gap;
+        }
+        int pages = out->row_count() ? out->row_data(out->row_count() - 1)->page + 1 : 1;
+        for (size_t i = 0; i < out->row_count(); i++) { auto p = *out->row_data(i); p.pages = pages; out->set_row_data(i, p); }
+        return std::shared_ptr<slint::Model<HwPlace>>(out);
+    });
+    b.on_hw_extent([](std::shared_ptr<slint::Model<HwPlace>> place, int page) {
+        float low = 0;
+        for (size_t i = 0; place && i < place->row_count(); i++)
+            if (auto p = place->row_data(i); p && p->page == page) low = std::max(low, p->bottom);
+        return low;
+    });
     b.on_provider_option([this](slint::SharedString domain, int backend, slint::SharedString key, slint::SharedString value) {
         setOption(options(ui_->global<Backend>().get_hardware(), std::string(domain), backend), std::string(key), std::string(value));
     });
@@ -227,6 +250,14 @@ Hardware::Hardware(slint::ComponentHandle<AppWindow> ui, const Cli& cli, std::st
     });
 }
 
-void Hardware::show(const Rows& providers) { ui_->global<Backend>().set_hardware(model(providers)); }
+void Hardware::show(const Rows& providers) {
+    auto& b = ui_->global<Backend>();
+    auto hardware = model(providers);
+    auto heights = std::make_shared<slint::VectorModel<float>>();
+    auto old = b.get_hw_heights();
+    for (size_t i = 0; i <= hardware->row_count(); i++) heights->push_back(old && i < old->row_count() ? *old->row_data(i) : 0.f);
+    b.set_hw_heights(heights);
+    b.set_hardware(hardware);
+}
 
 }  // namespace manager

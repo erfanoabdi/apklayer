@@ -3,22 +3,23 @@
 import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, OutlinedCard, TextButton, TonalButton,
          LinearProgressIndicator } from "@material";
 import { Backend, AppIcons } from "backend.slint";
-import { Row, Tag, Heading } from "widgets.slint";
+import { Row, Tag } from "widgets.slint";
 
 export component AddonsSection {
     callback confirm(kind: string, target: string);
+    in property <int> first: 0;   // paged: the first add-on shown and how many
+    in property <int> count: 100;
 
     VerticalLayout {
         padding-left: MaterialStyleMetrics.padding_8;
         padding-right: MaterialStyleMetrics.padding_8;
-        padding-top: MaterialStyleMetrics.padding_16;
+        padding-top: MaterialStyleMetrics.padding_4;
         spacing: MaterialStyleMetrics.spacing_8;
-        Heading { text: "Add-ons"; }
         OutlinedCard {
             VerticalLayout {
                 padding-top: MaterialStyleMetrics.padding_8;
                 padding-bottom: MaterialStyleMetrics.padding_8;
-                for a in Backend.addons : VerticalLayout {
+                for a[ai] in Backend.addons : VerticalLayout { if ai >= root.first && ai < root.first + root.count : VerticalLayout {
                     Row {
                         text: a.title;
                         supporting-text: a.running ? a.detail : !a.installed ? a.description
@@ -66,6 +67,7 @@ export component AddonsSection {
                             }
                         }
                     }
+                }
                 }
             }
         }

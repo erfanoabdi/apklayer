@@ -166,7 +166,8 @@ export component BottomBar inherits Rectangle {
     in property <[NavigationItem]> items;
     in property <int> current-index;
     callback index-changed(int);
-    height: 80px;
+    in property <bool> short;
+    height: root.short ? 56px : 80px;
     background: MaterialPalette.surface_container;
     HorizontalLayout {
         for item[i] in root.items : Rectangle {
@@ -182,7 +183,7 @@ export component BottomBar inherits Rectangle {
                 background: i == root.current-index ? MaterialPalette.secondary_container : transparent;
                 Image { source: item.icon; width: 24px; height: 24px; colorize: MaterialPalette.on_surface; }
             }
-            MaterialText {
+            if !root.short : MaterialText {
                 y: 48px;
                 width: parent.width;
                 text: item.text;
@@ -199,6 +200,12 @@ export component BottomBar inherits Rectangle {
 // own width would loop with the layout that sizes it).
 export global Metrics {
     in-out property <length> content-width: 400px;
+    in-out property <bool> compact: true;     // the bottom bar and the floating button: the pager row keeps room for the button
+    in-out property <int> cols: 1;            // columns of a page: one per ~640 dp, at most 3
+    in-out property <length> col-width: 400px;  // one column's width, at most 840 dp
+    in-out property <length> page-max: 840px;   // the widest a page grows: its columns together
+    // the margin each side of a page `w` wide (a layout's max-width alone leaves it at its preferred width)
+    pure public function side(w: length) -> length { max(0px, (w - self.page-max) / 2) }
 }
 
 // A row of exclusive choices that never runs past the edge: as many equal cells per line as fit, the choices spread evenly over the lines.
@@ -253,7 +260,8 @@ export component ChoiceRow inherits Rectangle {
 }
 
 // Pages of a list of known size instead of a scroll: `first` is the index of the page's first item, `per-page` how many fit. Shown only when
-// there is more than one page; `title` (when set) names the page instead of "a-b of N".
+// there is more than one page (its room is kept); `title` (when set) names the page instead of "a-b of N". With the floating button (`fab`, compact window) the bar is
+// always there, on the button's left: the page's size never depends on whether there are pages.
 export component PagerBar inherits Rectangle {
     in property <int> count;
     in property <int> per-page: 1;
@@ -262,23 +270,42 @@ export component PagerBar inherits Rectangle {
     out property <int> pages: max(1, Math.ceil(root.count / max(1, root.per-page)));
     out property <int> first: min(root.page, root.pages - 1) * max(1, root.per-page);
     in property <bool> always;
+    in property <bool> fab;  // the page has the floating button in its corner
+    property <bool> under-fab: Metrics.compact && root.fab;
     out property <bool> needed: root.pages > 1 || root.always;
     changed pages => { if root.page >= root.pages { root.page = root.pages - 1; } }
-    height: root.needed ? 48px : 0px;
-    visible: root.needed;
-    HorizontalLayout {
-        alignment: center;
-        spacing: 8px;
-        TonalButton { text: "‹"; accessible-label: "Previous page"; enabled: root.page > 0; clicked => { root.page = root.page - 1; } }
-        MaterialText {
-            width: 180px;
-            text: root.title != "" ? root.title : (root.first + 1) + "–" + min(root.count, root.first + root.per-page) + " of " + root.count;
-            style: MaterialTypography.label_large;
-            color: MaterialPalette.on_surface_variant;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-        TonalButton { text: "›"; accessible-label: "Next page"; enabled: root.page < root.pages - 1; clicked => { root.page = root.page + 1; } }
+    // its height never depends on the page count (the page size reads the space left: that would loop)
+    in property <bool> collapse;  // the tab has no list
+    height: root.collapse ? 0px : root.under-fab ? 72px : 48px;
+    visible: root.needed && !root.collapse;
+    // no layout in here: the text changes with the page size, and a layout would feed it back into the room the size is computed from
+    property <length> text-w: root.under-fab ? 96px : 180px;
+    property <length> x0: root.under-fab ? 16px : (root.width - (48px + 8px + root.text-w + 8px + 48px)) / 2;
+    property <length> row-y: root.under-fab ? root.height - 40px - 16px : (root.height - 40px) / 2;
+    TonalButton { x: root.x0; y: root.row-y; width: 48px; height: 40px; text: "‹"; accessible-label: "Previous page"; enabled: root.page > 0; clicked => { root.page = root.page - 1; } }
+    MaterialText {
+        x: root.x0 + 56px;
+        y: root.row-y;
+        width: root.text-w;
+        height: 40px;
+        text: root.title != "" ? root.title : (root.first + 1) + "–" + min(root.count, root.first + root.per-page) + " of " + root.count;
+        style: MaterialTypography.label_large;
+        color: MaterialPalette.on_surface_variant;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
     }
+    TonalButton { x: root.x0 + 56px + root.text-w + 8px; y: root.row-y; width: 48px; height: 40px; text: "›"; accessible-label: "Next page"; enabled: root.page < root.pages - 1; clicked => { root.page = root.page + 1; } }
 }
+
+// The room a page's list or cards get: what the rest of the page leaves (a page reads `body.height` for how many fit). A Rectangle with a layout
+// anywhere beneath it feeds that layout's size back into its own, and the page size comes from it: a binding loop. So `body` stays empty
+// and the content is an `Overlay` over it (the same place), outside the page's layout.
+export component PageBody inherits Rectangle {
+    vertical-stretch: 1;
+    min-height: 0px;
+    preferred-height: 0px;
+    max-height: 100000px;
+}
+
+export component Overlay inherits Rectangle { clip: true; }
