@@ -352,8 +352,8 @@ static std::string deviceGraphicsProperties(const Instance& inst) {
         if (line.size() < 6 || line[0] != '[' || k == std::string::npos || line.back() != ']') continue;
         std::string key = line.substr(1, k - 1), value = line.substr(k + 4, line.size() - k - 5);
         bool wanted = key == "ro.hardware.egl" || key == "ro.hardware.vulkan" || key == "ro.board.platform" || key == "ro.opengles.version";
-        // ro.media.: the media_codecs*.xml variant (QTI: media_codecs_lahaina.xml); without it the list has no device codecs
-        for (const char* prefix : {"ro.vendor.", "vendor.", "debug.mediatek.", "ro.media."}) wanted = wanted || key.rfind(prefix, 0) == 0;
+        // ro.media.xml_variant.: which media_codecs*.xml the device reads (QTI: media_codecs_lahaina.xml); without it no device codecs are listed (graphics = device, the Halium default)
+        for (const char* prefix : {"ro.vendor.", "vendor.", "debug.mediatek.", "ro.media.xml_variant."}) wanted = wanted || key.rfind(prefix, 0) == 0;
         if (!wanted || value.empty()) continue;
         // MediaTek's EGL layer (libGLES_meow, a wrapper over Mali's) crashes SurfaceFlinger's dlopen under libdl_bio (docs/HALIUM.md): Mali's own does the work
         if (key == "ro.hardware.egl" && value == "meow" && exists("/vendor/lib64/egl/libGLES_mali.so")) value = "mali";
