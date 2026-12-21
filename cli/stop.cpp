@@ -74,7 +74,8 @@ void stopStack(const Layout& l, const Instance& inst) {
     // what started while the above ran (a launch racing the stop, the spare holder it started): the instance's processes until none is left.
     // start.lock held: no launch starts a stack meanwhile (one blocked on it is an instance process and ends here)
     int lock = open(join(inst.stateDir, "start.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
-    flock(lock, LOCK_EX);
+    // bounded: a launcher stuck under the lock (a stalled stack) is what the sweep below ends
+    for (int i = 0; i < 100 && flock(lock, LOCK_EX | LOCK_NB) != 0; i++) usleep(50000);
     for (int round = 0; round < 10; round++) {  // bounded: a process SIGKILL does not end (D state) must not hang stop
         std::vector<int> left = instanceProcesses(l, inst, sandboxNs);
         if (left.empty()) break;
