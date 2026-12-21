@@ -51,3 +51,5 @@ x86_64 webview: com.android.webview 156.0.8078.47, sha256 a98312a1427ca5c029e300
 2026-12-16 x86_64/arm32-bridge (libapklayer_arm32.so 8a82e606, 6973408 bytes, with Android's arm32 linker and libraries): arm32 apps on x86_64, from main c46718f9 (bridge/arm32); x86_64/android-libs unchanged. Runtime 0.5.18. Tested on the owner's PC (NVIDIA, x86_64)
 2026-12-16 x86_64/arm32-bridge (libapklayer_arm32.so da4f0f22, 7018592 bytes; lib/libnetd_client.so new): NativeActivity and input, host name lookup, a CMP form Dynarmic refused; from main 067f1e91 (bridge/arm32). Runtime 0.5.19 (with libmediandk 0006). Tested on the owner's PC (NVIDIA, x86_64)
 2026-12-17 x86_64_v3/arm32-bridge (libapklayer_arm32.so e1d801ac): x86_64/arm32-bridge (3d99a996) built for x86-64-v3, for -Dx86_64_level=v3 builds only (docs/X86_64.md)
+
+2026-12-22: libapklayer_egl and vulkan.apklayer (arm64 6194dfd6/7b4de18e, x86_64 caf333bd/c32d5fd1, x86_64_v3 f11e7c1c/9a0ad61b) from main 3e52651a sources (vendor/apklayer-wgpu builds; main CHANGELOG "Build log")
