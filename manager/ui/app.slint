@@ -46,9 +46,9 @@ export component AppWindow inherits MaterialWindow {
         Metrics.col-width = Math.min(840px, Metrics.content-width / Metrics.cols);
         Metrics.page-max = Metrics.cols * 840px;
     }
-    changed width => { root.classify(); }
-    changed height => { root.classify(); }
-    init => { root.classify(); }
+    changed width => { root.classify(); Backend.window-size(root.width / 1phx, root.height / 1phx); }
+    changed height => { root.classify(); Backend.window-size(root.width / 1phx, root.height / 1phx); }
+    init => { root.classify(); Backend.window-size(root.width / 1phx, root.height / 1phx); }
     property <[NavigationItem]> nav: [
         { icon: AppIcons.apps, text: "Apps" },
         { icon: AppIcons.layers, text: "Instances" },
@@ -102,6 +102,8 @@ export component AppWindow inherits MaterialWindow {
     if Backend.first-run : FirstRunPage { width: root.width; height: root.height; }
     if !Backend.first-run : HorizontalLayout {
         if root.wide : NavigationRail {
+            width: 96px;  // the width classify() takes off the pages: left to the layout, the rail takes a share of the spare room
+            horizontal-stretch: 0;
             items: root.nav;
             current-index: root.page;
             fab-icon: root.fab-icon;

@@ -1,3 +1,10 @@
+## 2026-12-21: manager, last polish: bottom border, zoom on big windows, rail width
+- The 8 px lost at the bottom of every page: Material's ScrollView always reserves room for a horizontal bar (flickable.height = height - 8); the safety-net ScrollViews have no horizontal bar now, so a card placed by its measured height is no longer cut (Hardware, 1280x800).
+- Zoom: a window bigger than 1920x1080 dp scales (Backend.window-size -> main.cpp: scale factor = desktop scale x min(w/1920, h/1080), 1..3; base = the scale the system set, so a 200 % desktop is not scaled twice). 2560x1440 -> 1.33, 3840x2160 -> 2. Done in a 1 ms timer: inside the first property change the first frame's texts kept the old size. `APKLAYER_ZOOM_DEBUG=1` prints it.
+- The navigation rail is 96 dp wide (the pages' width was computed with 96 but the layout gave the rail a share of the spare room: chips and segmented rows ran past the right edge at 800x600). Settings' Data cards sit under their Data/Options row. 320 dp: the three filter chips fit, Upscale choices keep their names.
+- tests: manager/tests/ui.sh clicks Window before On (the navbar row is under the Window tab); it passes fully. Group padnav not run: the VM's prebuilts are behind the lock file.
+- Checked every page and app section at 320x568 ... 3840x2160 (Xvfb, software renderer, UTM, contact sheets).
+
 ## 2026-12-21: manager, no scrolls (round 4): ScrollView back as a safety net
 - ScrollView restored on the app detail, Settings, Properties and Hardware pages (scrollbar only when a page is taller than the window: huge fonts, long translations); paging keeps it from triggering at the 9 test sizes. Hardware columns are 16 dp narrower so the scrollbar's room does not cut the cards' right border.
 
