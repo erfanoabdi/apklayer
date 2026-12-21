@@ -17,7 +17,7 @@ import instance  # noqa: E402  (changes into the repo root)
 import pixels  # noqa: E402
 
 EXT = os.environ.get('APKLAYER_X11_DISPLAY')  # an existing X server (a GPU-backed one with DRI3, e.g. rootless Xwayland): no Xvfb/openbox
-missing = [t for t in (() if EXT else ('Xvfb', 'openbox')) + ('xdotool', 'xwininfo', 'import', 'weston') if not shutil.which(t)]
+missing = [t for t in (() if EXT else ('Xvfb', 'openbox', 'xprop')) + ('xdotool', 'xwininfo', 'import', 'weston') if not shutil.which(t)]
 if missing:
     sys.exit('SKIP needs ' + ' '.join(missing))
 PKG = 'hello.input'
@@ -69,6 +69,8 @@ try:
         procs.append(subprocess.Popen(['Xvfb', DISP, '-screen', '0', '1600x1000x24', '-nolisten', 'tcp'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         until('Xvfb', lambda: subprocess.run(['xwininfo', '-root'], env=XENV, capture_output=True).returncode == 0)
         procs.append(subprocess.Popen(['openbox'], env=XENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        # the window manager must run before weston maps its window: framed after, the window stayed unviewable and the root capture black in about half of the runs
+        until('openbox', lambda: 'window id' in x('xprop', '-root', '_NET_SUPPORTING_WM_CHECK'))
     DRI3 = 'DRI3' in x('xdpyinfo') and 'Present' in x('xdpyinfo')
     print('INFO X server: DRI3+Present %s' % DRI3, flush=True)
     app = subprocess.Popen(['bin/apklayer', 'run', PKG], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -154,13 +156,77 @@ try:
     time.sleep(2)
     until('a long press and drag selected the word, Q replaced it', lambda: text()[-1] == 'Q', 20)
     print('PASS pointer press, hold and drag selected the text, Q replaced it', flush=True)
-    # the desktop's X clipboard into the app: weston's X11 backend does not bridge X selections to its Wayland clients (docs/X11.md), so this is
-    # reported, not asserted; the native X11 backend (xcb selections) closes it
-    if shutil.which('xclip'):
-        subprocess.run(['xclip', '-selection', 'clipboard', '-i'], input='from-x11', text=True, env=XENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
-        click(240, 232)  # "Paste host text"
-        time.sleep(3)
-        print('INFO X clipboard -> app: ' + ('arrived' if any('from-x11' in l for l in seen) else 'not bridged by the nested compositor'), flush=True)
+    # the X clipboard both ways (bridge/shell/xclip.c: weston's x11 backend bridges nothing). Needs xclip.
+    if not shutil.which('xclip'):
+        print('INFO X clipboard not checked: no xclip', flush=True)
+    else:
+        def xclip(*args, data=None):  # -i forks a daemon that keeps stdout open: no pipes for it
+            quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if '-i' in args else dict(capture_output=True)
+            return subprocess.run(['xclip', '-selection', 'clipboard', *args], input=data, env=XENV, timeout=10, **quiet)
+        # app -> X: the Copy button put "android-copy" on the clipboard before; the shell owns CLIPBOARD now
+        got = None
+        for _ in range(20):
+            got = xclip('-o').stdout
+            if got == b'android-copy': break
+            time.sleep(0.3)
+        assert got == b'android-copy', 'xclip -o after the app copied: %r' % got
+        print('PASS clipboard app -> X: xclip -o returned %r' % got.decode(), flush=True)
+        # X -> app: xclip owns CLIPBOARD (it forks and serves), the app sees it and a Ctrl+V pastes it into the field
+        xclip('-i', data=b'from-x11')
+        until('the X text reaching the app', lambda: any('other clip length=8' in l for l in seen), 20)
+        click(240, 82)
+        x('xdotool', *KEY, 'ctrl+a')
+        x('xdotool', *KEY, 'ctrl+v')
+        until('Ctrl+V pasting the X text', lambda: text()[-1] == 'from-x11', 20)
+        print('PASS clipboard X -> app: xclip -i, Ctrl+V pasted %r' % text()[-1], flush=True)
+        # HTML and PNG both ways with the clip-logging app (the same rules as group clipboard-rich, through xclip instead of wl-copy)
+        import hashlib, tempfile
+        seen_clip = []
+        clip = subprocess.Popen(['bin/apklayer', 'run', 'hello.clip'], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        procs.append(clip)
+        threading.Thread(target=lambda: [seen_clip.append(l.rstrip()) for l in clip.stdout], daemon=True).start()
+        until('hello-clip ready', lambda: any('[hello-clip] ready' in l for l in seen_clip), 90)
+        subprocess.run(['bin/apklayer', 'stop', 'hello.input'], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # one app left: the focus is hello-clip's
+        time.sleep(2)
+        xclip('-i', '-t', 'text/html', data=b'<b>hello-html</b>')
+        until('X HTML reaching the app', lambda: any('html=<b>hello-html</b>' in l for l in seen_clip), 20)
+        print('PASS clipboard X HTML -> app', flush=True)
+        png = Path(tempfile.mkdtemp(prefix='x11c-')) / 'x.png'
+        subprocess.run(['convert', '-size', '200x200', 'plasma:fractal', str(png)], check=True)
+        data = png.read_bytes()
+        xclip('-i', '-t', 'image/png', data=data)
+        until('X PNG reaching the app', lambda: any('image=%d sha=%s' % (len(data), hashlib.sha1(data).hexdigest()) in l for l in seen_clip), 20)
+        print('PASS clipboard X PNG -> app (%d bytes)' % len(data), flush=True)
+        subprocess.run(['convert', '-size', '1100x1100', 'xc:gray', '+noise', 'random', '-depth', '8', str(png)], check=True)  # a few MB: more than one request's worth
+        data = png.read_bytes()
+        xclip('-i', '-t', 'image/png', data=data)
+        until('a large X PNG reaching the app', lambda: any('image=%d sha=%s' % (len(data), hashlib.sha1(data).hexdigest()) in l for l in seen_clip), 30)
+        print('PASS clipboard X large PNG -> app (%d bytes)' % len(data), flush=True)
+        shutil.rmtree(png.parent)
+
+        def app_copy(kind):  # a text clip arms the app, one key press makes it copy (the app's own onKeyDown)
+            xclip('-i', data=('go-%s-x11' % kind).encode())
+            until('armed ' + kind, lambda: any('armed ' + kind in l for l in seen_clip), 20)
+            x('xdotool', *KEY, 'a')
+            until('set ' + kind, lambda: any('[hello-clip] set ' + kind in l for l in seen_clip), 20)
+        app_copy('html')
+        got = None
+        for _ in range(20):
+            got = xclip('-o', '-t', 'text/html').stdout
+            if got == b'<b>app bold</b>': break
+            time.sleep(0.3)
+        assert got == b'<b>app bold</b>', 'xclip -o text/html: %r' % got
+        print('PASS clipboard app HTML -> X', flush=True)
+        app_copy('image')
+        line = [l for l in seen_clip if '[hello-clip] set image' in l][-1]
+        want = line.split('sha=')[1].strip()
+        got = b''
+        for _ in range(20):
+            got = xclip('-o', '-t', 'image/png').stdout
+            if hashlib.sha1(got).hexdigest() == want: break
+            time.sleep(0.3)
+        assert hashlib.sha1(got).hexdigest() == want, 'xclip -o image/png: %d bytes' % len(got)
+        print('PASS clipboard app PNG -> X (%d bytes)' % len(got), flush=True)
 finally:
     unclean = instance.stop()
     for p in reversed(procs):

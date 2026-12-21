@@ -319,17 +319,28 @@ static void source_unref(struct source_clip *s)
     free(s);
 }
 
+/* what a source offers under a mime name (NULL: nothing) */
+static const char *source_data(struct source_clip *src, const char *mime, size_t *len)
+{
+    const char *data = NULL;
+    if (!strncmp(mime, "text/plain", 10) || !strcmp(mime, "UTF8_STRING")) { data = src->text; *len = src->tlen; }
+    else if (!strcmp(mime, "text/html")) { data = src->html; *len = src->hlen; }
+    else if (src->uris && !strcmp(mime, "text/uri-list")) { data = src->uris; *len = src->ulen; }
+    else if (src->img && !strcmp(mime, src->img_mime)) { data = src->img; *len = src->ilen; }
+    return data && *len ? data : NULL;
+}
+const char *clipboard_source_data(const char *mime, size_t *len)  /* xclip.c: our current selection, for X requests */
+{
+    return our_source ? source_data(wl_data_source_get_user_data(our_source), mime, len) : NULL;
+}
+
 static void src_target(void *d, struct wl_data_source *s, const char *m) { (void)d; (void)s; (void)m; }
 static void src_send(void *d, struct wl_data_source *s, const char *mime, int32_t fd)
 {
     (void)s;
     struct source_clip *src = d;
-    const char *data = NULL;
     size_t len = 0;
-    if (!strncmp(mime, "text/plain", 10) || !strcmp(mime, "UTF8_STRING")) { data = src->text; len = src->tlen; }
-    else if (!strcmp(mime, "text/html")) { data = src->html; len = src->hlen; }
-    else if (src->uris && !strcmp(mime, "text/uri-list")) { data = src->uris; len = src->ulen; }
-    else if (src->img && !strcmp(mime, src->img_mime)) { data = src->img; len = src->ilen; }
+    const char *data = source_data(src, mime, &len);
     for (int i = 0; data && len && i < CLIPBOARD_FDS - 1; i++) {
         if (outgoing[i].src) continue;
         src->refs++;
@@ -391,9 +402,10 @@ void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, si
     if (html) wl_data_source_offer(s, "text/html");
     if (img) wl_data_source_offer(s, src->img_mime);
     if (uris) wl_data_source_offer(s, "text/uri-list");
-    wl_data_device_set_selection(data_dev, s, last_input_serial);
+    wl_data_device_set_selection(data_dev, s, xclip_serial(last_input_serial));
     if (our_source) source_destroy(our_source);
     our_source = s;
+    xclip_own(c);
     if (debug_input) fprintf(stderr, "[shell] clipboard set from app (%zu bytes text, %zu html, %zu image)\n", tlen, src->hlen, src->ilen);
 }
 

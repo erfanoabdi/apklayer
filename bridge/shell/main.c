@@ -74,6 +74,7 @@ int main(int argc, char **argv)
     if (!compositor || !shm || (!wm_base && !wl_shell_global)) { fprintf(stderr, "[shell] missing Wayland globals\n"); return 1; }
 
     clipboard_init();
+    xclip_init();
     gamepad_init();
     int lfd = listen_socket(path);
     fprintf(stderr, "[shell] listening on %s\n", path);
@@ -86,8 +87,8 @@ int main(int argc, char **argv)
     }
 
     for (;;) {
-        struct pollfd pfd[3 + CLIPBOARD_FDS + MALIIT_FDS + GAMEPAD_FDS + MAX_CLIENTS];
-        struct client *who[3 + CLIPBOARD_FDS + MALIIT_FDS + GAMEPAD_FDS + MAX_CLIENTS];
+        struct pollfd pfd[4 + CLIPBOARD_FDS + MALIIT_FDS + GAMEPAD_FDS + MAX_CLIENTS];
+        struct client *who[4 + CLIPBOARD_FDS + MALIIT_FDS + GAMEPAD_FDS + MAX_CLIENTS];
         int n = 0;
         while (wl_display_prepare_read(display) != 0) wl_display_dispatch_pending(display);
         wl_display_flush(display);
@@ -100,6 +101,7 @@ int main(int argc, char **argv)
         gamepad_pollfds(pfd + n);
         n += GAMEPAD_FDS;
         { int wfd = sharpen_win_fd(); if (wfd >= 0) pfd[n++] = (struct pollfd){ .fd = wfd, .events = POLLIN }; }  /* the render filter's job is done (drained by sharpen_win_poll) */
+        { int xfd = xclip_fd(); if (xfd >= 0) pfd[n++] = (struct pollfd){ .fd = xfd, .events = POLLIN }; }  /* X CLIPBOARD (xclip.c) */
         int cbase = n;
         for (int i = 0; i < MAX_CLIENTS; i++) {
             if (clients[i].fd < 0) continue;
@@ -125,6 +127,7 @@ int main(int argc, char **argv)
         }
         wl_display_dispatch_pending(display);
         sharpen_win_poll();
+        xclip_poll();
         pointer_motion_due();
         keymap_tick();
         vsync_due();
