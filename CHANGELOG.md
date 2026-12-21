@@ -1,3 +1,8 @@
+## 2026-12-21: X11 desktops get a real X window per app with 12to11 (docs/X11.md)
+- `cli/nested.cpp` prefers `12to11` (fork `fish4terrisa-MSDSM`, checked at 808ed7f; AUR only, found on PATH), falls back to weston when it is missing or exits at start; `APKLAYER_NESTED` picks one. 12to11 gets no D-Bus session bus (it would set `GDK_BACKEND=x11` in the desktop's activation environment).
+- `x11` on Parallels (private Xvfb + openbox) PASS with 12to11 (two app windows, keys, pointer, clipboard text/HTML/PNG, WM resize) and with weston. Not proven: app content on screen (no X server with DRI3 there).
+- Seen: with the instance's stack never ready (`APKLAYER_GPU=platform-vgem`: vgem dumb buffers are refused on the render node), `apklayer run` waits in `aprop wait apklayer.stack.ready` and `apklayer stop` hung behind it for over an hour.
+
 ## 2026-12-21: gles1 and the hub's dialogs on the MacBook (x86_64, KDE)
 - gles1 / gpu-multi: nothing was drawn because every translator matrix was zero. gfxstream takes the host's GLM when installed (libglm-dev 0.9.9), whose `glm::mat4()` is not the identity; built with `GLM_FORCE_CTOR_INIT`. An existing `gfxstream-build` dir keeps the old flags (fresh build dir needed). PASS on the MacBook.
 - permissions / USB attach offer: not test input. Under KDE's server-side decorations the shell drew its desktop navigation bar over the hub's dialogs, covering the buttons (real clicks too); the dialog now turns it off. `permissions` PASS.

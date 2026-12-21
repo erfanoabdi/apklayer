@@ -1,5 +1,5 @@
 // Windowing backend of the session (docs/X11.md): the shell speaks Wayland only, so on an X11 desktop apklayer starts a nested Wayland compositor
-// (weston on its X11 backend) and points WAYLAND_DISPLAY at it. APKLAYER_BACKEND=auto|wayland|x11|nested.
+// (12to11, else weston on its X11 backend) and points WAYLAND_DISPLAY at it. APKLAYER_BACKEND=auto|wayland|x11|nested.
 #pragma once
 
 #include <string>

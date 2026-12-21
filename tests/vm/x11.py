@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """apklayer on an X11 desktop with no Wayland compositor (docs/X11.md): a private Xvfb with openbox, WAYLAND_DISPLAY unset, so cli/nested.cpp starts
-the nested Wayland compositor (weston, x11 backend). Checks the window on the X side (xwininfo), the app's own picture (`apklayer screenshot`) and the
-X side's (ImageMagick import), keys and a click through xdotool into the app, resize, and `apklayer status` naming the backend.
+a nested Wayland compositor: 12to11 (one X window per app window) when it is on PATH, else
+weston's x11 backend (APKLAYER_NESTED picks one). Checks the window on the X side (xwininfo), the app's own picture (`apklayer screenshot`) and the
+X side's (ImageMagick import), keys and a click through xdotool into the app, resize, and `apklayer status` naming the backend; with 12to11 also two apps in two windows of their own and a resize by the
+window manager.
 Needs Xvfb, openbox, xdotool, xwininfo, import and weston on the host (apt install xvfb openbox xdotool x11-utils imagemagick weston)."""
 import os
 import selectors
@@ -17,7 +19,9 @@ import instance  # noqa: E402  (changes into the repo root)
 import pixels  # noqa: E402
 
 EXT = os.environ.get('APKLAYER_X11_DISPLAY')  # an existing X server (a GPU-backed one with DRI3, e.g. rootless Xwayland): no Xvfb/openbox
-missing = [t for t in (() if EXT else ('Xvfb', 'openbox', 'xprop')) + ('xdotool', 'xwininfo', 'import', 'weston') if not shutil.which(t)]
+NESTED = os.environ.get('APKLAYER_NESTED') or ('12to11' if shutil.which('12to11') else 'weston')
+ROOTLESS = NESTED == '12to11'  # each app window is an X window of its own, framed by the window manager
+missing = [t for t in (() if EXT else ('Xvfb', 'openbox')) + ('xprop', 'xdotool', 'xwininfo', 'import', NESTED) if not shutil.which(t)]
 if missing:
     sys.exit('SKIP needs ' + ' '.join(missing))
 PKG = 'hello.input'
@@ -25,6 +29,7 @@ DISP = EXT or ':%d' % (60 + os.getpid() % 30)
 instance.ENV.pop('WAYLAND_DISPLAY', None)  # no desktop compositor: the nested route
 instance.ENV['DISPLAY'] = DISP
 instance.ENV['APKLAYER_BACKEND'] = 'auto'
+instance.ENV['APKLAYER_NESTED'] = NESTED
 instance.ENV.setdefault('APKLAYER_NESTED_RENDERER', 'pixman')  # the Xvfb has no DRI3
 XENV = dict(os.environ, DISPLAY=DISP)
 ENV = dict(instance.ENV, APKLAYER_RUNTIME_DEBUG='1', APKLAYER_DEBUG_INPUT='1', APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600',
@@ -50,10 +55,22 @@ def weston_window():
     return x('xdotool', 'search', '--class', 'weston').split()[:1]
 
 
+def app_window(pkg):
+    """12to11: the X window of an app (WM_CLASS is its package)."""
+    for i in x('xprop', '-root', '_NET_CLIENT_LIST').replace(',', ' ').split():
+        if i.startswith('0x') and '"%s"' % pkg in x('xprop', '-id', i, 'WM_CLASS'): return [i]
+    return []
+
+
+def geometry(win):
+    info = dict(l.strip().split(':', 1) for l in x('xwininfo', '-id', win).splitlines() if ':' in l)
+    return tuple(int(info[k]) for k in ('Absolute upper-left X', 'Absolute upper-left Y', 'Width', 'Height'))
+
+
 def xshot(name):
     path = instance.OUT / (name + '.png')
     # a rootless server (Xwayland) cannot give its root's picture: the compositor's own window then
-    subprocess.run(['import', '-window', weston_window()[0] if EXT else 'root', str(path)], env=XENV, check=True)
+    subprocess.run(['import', '-window', weston_window()[0] if EXT and not ROOTLESS else 'root', str(path)], env=XENV, check=True)
     print('CAPTURED ' + str(path), flush=True)
     return path
 
@@ -76,8 +93,9 @@ try:
     app = subprocess.Popen(['bin/apklayer', 'run', PKG], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     procs.append(app)
     threading.Thread(target=reader, args=(app,), daemon=True).start()
-    until('the nested compositor window on the X server', weston_window, 90)
-    win = weston_window()[0]
+    first = (lambda: app_window(PKG)) if ROOTLESS else weston_window
+    until('the %s window on the X server' % ('app' if ROOTLESS else 'nested compositor'), first, 90)
+    win = first()[0]
     print('PASS X window: ' + x('xdotool', 'getwindowname', win).strip(), flush=True)
     status = subprocess.run(['bin/apklayer', 'status'], env=ENV, capture_output=True, text=True).stdout
     line = [l for l in status.splitlines() if l.startswith('display\t')]
@@ -95,35 +113,43 @@ try:
     # the X server's picture: the shell's own title bar (shm, drawn by the shell: 236 grey, 480 wide) inside the compositor window. The app's content
     # needs a buffer the compositor can read: on this VM's virtio GPU the app's dmabufs are not (Xvfb has no DRI3), so only the bar is asserted; a real
     # X server with DRI3 shows the content (an INFO line says which)
-    BAR = (236, 236, 236)
-    bar = None
-    for _ in range(30):
-        xs = xshot('x11-root')
-        im = pixels.Image.open(xs).convert('RGB')
-        w, h = im.size
-        px = im.load()
+    if ROOTLESS:  # server-side decorations, no title bar of the shell: the whole window is the app's content
+        cx, cy, cw, ch = geometry(win)
+        assert (cw, ch) == (480, 600), 'app window size %dx%d' % (cw, ch)
+        print('PASS X window %dx%d, framed by the window manager (%s)' % (cw, ch, x('xprop', '-id', win, '_NET_FRAME_EXTENTS').strip()), flush=True)
+        for _ in range(20):
+            ncol = len(pixels.Image.open(xshot('x11-root')).convert('RGB').crop((cx, cy, cx + cw, cy + ch)).getcolors(1 << 20))
+            if ncol > 50 or not DRI3: break
+            time.sleep(1)
+    else:
+        BAR = (236, 236, 236)
         bar = None
-        for yy in range(h):  # the bar's top: the first row with a full 480 px run of its grey (rounded corners: a few rows later than its edge)
-            xs_ = [xx for xx in range(w) if px[xx, yy] == BAR]
-            if len(xs_) >= 470 and xs_[-1] - xs_[0] < 500:
-                bar = (xs_[0], yy)
-                break
-        n = pixels.count(xs, lambda r, g, b: (r, g, b) == BAR)
-        # the app's area under the bar (the picture may still be its splash): many colours = drawn, one = black or flat
-        ncol = len(im.crop((bar[0], bar[1] + 46, bar[0] + 480, bar[1] + 500)).getcolors(1 << 20)) if bar else 0
-        if n > 15000 and bar and (ncol > 50 or not DRI3): break
-        time.sleep(1)
-    assert n > 15000, 'the shell window is not in the X capture (%d title-bar pixels)' % n
-    print('PASS X capture: shell title bar %d pixels, its top left at %s' % (n, bar), flush=True)
-    # with DRI3 and weston's GL renderer the app's dmabufs are imported: the content shows; on Xvfb (pixman) or without DRI3 it is only reported
-    print('%s app content in the X capture: %d colors under the bar' % ('PASS' if DRI3 and ncol > 50 else 'INFO', ncol), flush=True)
+        for _ in range(30):
+            xs = xshot('x11-root')
+            im = pixels.Image.open(xs).convert('RGB')
+            w, h = im.size
+            px = im.load()
+            bar = None
+            for yy in range(h):  # the bar's top: the first row with a full 480 px run of its grey (rounded corners: a few rows later than its edge)
+                xs_ = [xx for xx in range(w) if px[xx, yy] == BAR]
+                if len(xs_) >= 470 and xs_[-1] - xs_[0] < 500:
+                    bar = (xs_[0], yy)
+                    break
+            n = pixels.count(xs, lambda r, g, b: (r, g, b) == BAR)
+            # the app's area under the bar (the picture may still be its splash): many colours = drawn, one = black or flat
+            ncol = len(im.crop((bar[0], bar[1] + 46, bar[0] + 480, bar[1] + 500)).getcolors(1 << 20)) if bar else 0
+            if n > 15000 and bar and (ncol > 50 or not DRI3): break
+            time.sleep(1)
+        assert n > 15000, 'the shell window is not in the X capture (%d title-bar pixels)' % n
+        print('PASS X capture: shell title bar %d pixels, its top left at %s' % (n, bar), flush=True)
+        cx, cy = bar[0], bar[1] + 46  # content origin in root coordinates: the bar's top left, 46 px below it
+    # with DRI3 and a GL renderer the app's dmabufs are imported: the content shows; on Xvfb (pixman) or without DRI3 it is only reported
+    print('%s app content in the X capture: %d colors' % ('PASS' if DRI3 and ncol > 50 else 'INFO', ncol), flush=True)
     assert ncol > 50 or not DRI3 or instance.ENV.get('APKLAYER_NESTED_RENDERER') == 'pixman', 'app content black on a DRI3 X server'
-    # content origin in root coordinates: the bar's top left, 46 px below it
     if EXT and os.environ.get('APKLAYER_X11_INPUT') != '1':
         # a headless weston parent has no seat: any XTEST/XWarpPointer on its Xwayland ends the server (seen 2026-12-21, weston 13 / Xwayland 23.2)
         print('INFO X input steps skipped: the external X server (rootless Xwayland under a headless compositor) has no seat', flush=True)
         raise SystemExit(0)
-    cx, cy = bar[0], bar[1] + 46
 
     def text():
         return [l[l.index('text=') + 5:] for l in seen if '[hello-input] text=' in l]
@@ -156,7 +182,7 @@ try:
     time.sleep(2)
     until('a long press and drag selected the word, Q replaced it', lambda: text()[-1] == 'Q', 20)
     print('PASS pointer press, hold and drag selected the text, Q replaced it', flush=True)
-    # the X clipboard both ways (bridge/shell/xclip.c: weston's x11 backend bridges nothing). Needs xclip.
+    # the X clipboard both ways (12to11's own bridge; with weston bridge/shell/xclip.c, its x11 backend bridges nothing). Needs xclip.
     if not shutil.which('xclip'):
         print('INFO X clipboard not checked: no xclip', flush=True)
     else:
@@ -186,8 +212,23 @@ try:
         procs.append(clip)
         threading.Thread(target=lambda: [seen_clip.append(l.rstrip()) for l in clip.stdout], daemon=True).start()
         until('hello-clip ready', lambda: any('[hello-clip] ready' in l for l in seen_clip), 90)
+        time.sleep(3)
+        if ROOTLESS:
+            until('a second app window', lambda: app_window('hello.clip'), 30)
+            two = app_window(PKG) + app_window('hello.clip')
+            assert len(set(two)) == 2, 'windows: %s' % two
+            print('PASS two apps in two X windows: %s' % [x('xdotool', 'getwindowname', i).strip() for i in two], flush=True)
+        xshot('x11-all-' + NESTED)  # the whole X screen with both apps
+        if ROOTLESS:
+            w2 = app_window('hello.clip')[0]
+            x('xdotool', 'windowsize', w2, '640', '500')
+            until('the resize reaching the shell', lambda: 'toplevel configure 640x500' in (Path(instance.LOGDIR) / 'shell.log').read_text(errors='replace'), 20)
+            until('the X window at its new size', lambda: geometry(w2)[2:] == (640, 500), 20)
+            print('PASS resize by the window manager: the shell configured 640x500', flush=True)
+            xshot('x11-resized-' + NESTED)
         subprocess.run(['bin/apklayer', 'stop', 'hello.input'], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # one app left: the focus is hello-clip's
         time.sleep(2)
+        if ROOTLESS: x('xdotool', 'windowactivate', '--sync', app_window('hello.clip')[0])
         xclip('-i', '-t', 'text/html', data=b'<b>hello-html</b>')
         until('X HTML reaching the app', lambda: any('html=<b>hello-html</b>' in l for l in seen_clip), 20)
         print('PASS clipboard X HTML -> app', flush=True)
