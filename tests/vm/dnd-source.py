@@ -28,12 +28,14 @@ for kind in ('text', 'file', 'png'):
     box = Gtk.EventBox()
     box.add(Gtk.Label(label=kind))
     box.set_size_request(200, 100)
+    box.set_vexpand(True)  # a tiled window (dnd-wayland.py) splits its height in three: the boxes sit at known fractions of the screen
     box.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, [], Gdk.DragAction.COPY)
     if kind == 'text': box.drag_source_add_text_targets()
     elif kind == 'file': box.drag_source_add_uri_targets()
     else: box.drag_source_set_target_list(Gtk.TargetList.new([Gtk.TargetEntry.new('image/png', 0, 0)]))
     box.connect('drag-data-get', data, kind)
     boxes.add(box)
+window.connect('map-event', lambda *a: print('source ready', flush=True))
 window.show_all()
 GLib.timeout_add_seconds(150, Gtk.main_quit)  # never left behind
 Gtk.main()
