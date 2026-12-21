@@ -1,6 +1,6 @@
 // apklayer-manager: Material 3, one window for phones and desktops. Compact (< 600 dp): navigation bar and an extended FAB; medium and
 // expanded: navigation rail with its FAB; expanded (>= 840 dp) also shows the apps' list and detail side by side.
-import { MaterialWindow, MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, NavigationBar, NavigationRail, NavigationItem,
+import { MaterialWindow, MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, NavigationRail, NavigationItem,
          SmallAppBar, FloatingActionButton, FABStyle, TextField, LinearProgressIndicator, TextButton } from "@material";
 import { Palette } from "std-widgets.slint";
 import { Backend, AppIcons, PropEntry } from "backend.slint";
@@ -12,6 +12,7 @@ import { HardwarePage } from "hardware.slint";
 import { SettingsPage } from "settings.slint";
 import { FirstRunPage, UpdateBanner } from "setup.slint";
 import { PageDialog } from "dialog.slint";
+import { BottomBar } from "widgets.slint";
 
 export { Backend }
 
@@ -21,7 +22,7 @@ export component AppWindow inherits MaterialWindow {
     preferred-width: 1024px;
     preferred-height: 720px;
     min-width: 320px;
-    min-height: 480px;
+    min-height: 320px;  // a phone turned on its side has ~390 dp
     // Lomiri draws no decorations, and winit's own (an Adwaita-style title bar) does not belong on a phone: the shell shows apps full screen
     in property <bool> frameless;
     no-frame: frameless;
@@ -32,8 +33,10 @@ export component AppWindow inherits MaterialWindow {
     // set on a width change, not bound to the width: the rail's presence changes the window's own minimum width (a binding loop)
     property <bool> wide;
     property <bool> expanded;
-    function classify() { root.wide = root.width >= 600px; root.expanded = root.width >= 840px; }
+    // the rail needs ~480 dp of height (a turned phone keeps the bottom bar)
+    function classify() { root.wide = root.width >= 600px && root.height >= 480px; root.expanded = root.wide && root.width >= 840px; }
     changed width => { root.classify(); }
+    changed height => { root.classify(); }
     init => { root.classify(); }
     property <[NavigationItem]> nav: [
         { icon: AppIcons.apps, text: "Apps" },
@@ -166,7 +169,7 @@ export component AppWindow inherits MaterialWindow {
                     TouchArea { clicked => { snackbar.opacity = 0; } }
                 }
             }
-            if !root.wide : NavigationBar {
+            if !root.wide : BottomBar {
                 items: root.nav;
                 current-index: root.page;
                 index-changed(i) => { root.page = i; }

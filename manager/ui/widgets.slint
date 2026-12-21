@@ -1,5 +1,5 @@
 // Small pieces the pages share: a Material 3 list item with a leading picture and trailing actions, a page frame with a top app bar.
-import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, StateLayerArea, Icon } from "@material";
+import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, StateLayerArea, Icon, NavigationItem } from "@material";
 
 // M3 list item: 56 dp (one line) / 72 dp (two lines); leading icon (tinted) or picture (an app icon, untinted); trailing slot
 export component Row {
@@ -157,6 +157,40 @@ export component DragSlider {
                 root.value = root.at(self.mouse-x);
                 root.edited(root.value);
             }
+        }
+    }
+}
+
+// The compact navigation bar. Material's pads every item by 20px a side, which cuts six labels short on a ~400dp phone ("Propert…").
+export component BottomBar inherits Rectangle {
+    in property <[NavigationItem]> items;
+    in property <int> current-index;
+    callback index-changed(int);
+    height: 80px;
+    background: MaterialPalette.surface_container;
+    HorizontalLayout {
+        for item[i] in root.items : Rectangle {
+            horizontal-stretch: 1;
+            accessible-role: button;
+            accessible-label: item.text;
+            accessible-action-default => { root.index-changed(i); }
+            Rectangle {
+                y: 12px;
+                width: min(56px, parent.width);
+                height: 32px;
+                border-radius: 16px;
+                background: i == root.current-index ? MaterialPalette.secondary_container : transparent;
+                Image { source: item.icon; width: 24px; height: 24px; colorize: MaterialPalette.on_surface; }
+            }
+            MaterialText {
+                y: 48px;
+                width: parent.width;
+                text: item.text;
+                font-size: 11px;
+                horizontal-alignment: center;
+                color: MaterialPalette.on_surface;
+            }
+            TouchArea { clicked => { root.index-changed(i); } }
         }
     }
 }

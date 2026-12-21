@@ -3,6 +3,12 @@
 - The `virtual-display frames=0` line of hello.encsurface is the test's own: the surface is still connected to `lockCanvas`, the same on Parallels.
 - android-auto-usb failed with fresh app data only (a pinned certificate hides it): AARE refuses the car's new certificate, its service ends ~3 s later and takes the Trust card with it (AARE's own behaviour), so the test's one tap came too late. The test now starts AARE with its loopback head-unit server, which keeps the service alive (`tests/vm/android-auto-usb.py`). MacBook 6 of 6 with fresh data.
 - Rerun, all pass. MacBook: android-auto, android-auto-usb, android-auto-touch, codec2, native-media, gpu, vdisplay, view. Parallels: android-auto, android-auto-usb, android-auto-touch, codec2, native-media, gles1, permissions, gpu, vdisplay; gpu-multi SKIPs there (one GPU). The trust tap of `tests/lib/aare.py` waits 60 s (was 25).
+## 2026-12-21: manager on Ubuntu Touch (Xiaomi haydn, UT 24.04)
+- The window kept its 1024x720 dp (wider than the 1080 px screen, not full height): maximized on Lomiri (GRID_UNIT_PX).
+- False "0.5.22 is available": the installed "0.5.22-1~noble1" was compared as a pre-release; the package revision is cut before comparing.
+- Six bottom-bar labels were cut off: own BottomBar (material's pads each item 20 px a side). Short windows (a turned phone, < 480 dp high) keep the bottom bar, minimum height 320.
+- Checked on the phone's screen: the six tabs in portrait (click 0.5.22.3 built on the phone from 0.5.22 plus the new manager). Landscape and desktop: `--screenshot` on Parallels only; on-screen keyboard and real rotation not checked (screen locked).
+
 ## 2026-12-21: apklayer apps in a real KDE Plasma X11 session (docs/X11.md)
 - MacBook (KWin 5.27, both GPUs, 200 %): 12to11 windows with visible content; keys, click, clipboard, resize, maximize, close work. Fixed: fonts scaled twice (bridge/portal/settings.py divides KDE's X11 text factor by the window scale); generic window icons (patches/12to11/0001, `DESKTOP_FILE_PREFIX` from cli/nested.cpp).
 - Open: WebView blank when NewPipe already runs (also under Wayland, docs/PLAN.md). Fixed: `apklayer stop` hung while another process held start.lock (cli/stop.cpp waits 5 s at most).
