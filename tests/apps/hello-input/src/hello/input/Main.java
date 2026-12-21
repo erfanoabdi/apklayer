@@ -98,7 +98,12 @@ public class Main extends Activity {
             }
         };
         layout.setOrientation(LinearLayout.VERTICAL);
-        EditText field = new EditText(this);
+        EditText field = new EditText(this) {
+            @Override protected void onSelectionChanged(int start, int end) {  // tests/vm/ime-fields.py waits for Select all to take effect before it deletes
+                super.onSelectionChanged(start, end);
+                System.out.println("[hello-input] selection=" + start + "-" + end);
+            }
+        };
         field.setHint("Type or paste here");
         field.setTextSize(24);
         field.addTextChangedListener(new TextWatcher() {

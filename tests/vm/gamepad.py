@@ -154,9 +154,14 @@ try:
     out.expect('gamepad %s removed' % raw_id, n)  # the raw node leaves the apps' device list when the virtual pad appears
     virt_id = re.search(r'gamepad (\d+) added: Microsoft_X-Box_360_pad_0 \(45e:28e\)', out.expect('added: Microsoft_X-Box_360_pad_0', n)).group(1)
     n = made('Steam_Deck_Raw2', 'raw2', '28de', '1205')  # another raw node while the virtual one exists: never offered to the apps
-    instance.inject(PKG, 'focus')
+    # the shell sees the node through inotify some time after the helper made it, and only logs the hiding (no message to the host): wait for that line
+    # (it was read at once before: 9 of 10 runs on Parallels looked before the shell had)
+    end = time.monotonic() + 30
+    while 'hidden: Steam Input' not in (instance.STATE / 'shell.log').read_text(errors='replace'):
+        assert time.monotonic() < end, 'the shell did not hide the raw node beside the virtual pad:\n' + (instance.STATE / 'shell.log').read_text(errors='replace')[-1500:]
+        time.sleep(0.05)
+    instance.inject(PKG, 'focus')  # a round trip to the app: a pad the shell had offered would be in its device list by now
     assert not any('Steam_Deck_Raw2' in l for l in out.seen[n:]), out.seen[n:]
-    assert 'hidden: Steam Input' in (instance.STATE / 'shell.log').read_text(errors='replace')
     pad('destroy raw2', 'use virt')
     n = len(out.seen)
     pad('destroy virt')
