@@ -43,6 +43,7 @@ final class HubProtocol {
     static final int AUTOFILL_FILL = 72;  // {AssistStructure, focused AutofillId} -> count, then {AutofillId, AutofillValue} of the dataset the person chose in the hub's picker (HubAutofill)
     static final int BLUETOOTH_ADAPTER = 71;  // {} -> the adapter's last state (bluez.py's adapter event, JSON) from the hub's own BlueZ client (HubBluetooth.adapter): no helper per app for a state read
     static final int MAY_END = 70;  // {status bits, HubTrim} -> whether the caller, an unneeded component host, ends now: nothing needed binds it
+    static final int WIFI = 75;  // {op, ssid, bssid, key}: "join" -> "interface\taddress" of the network joined (a WifiNetworkSpecifier request; HubWifi), "leave" -> ""
     static final int USB_ACCESSORY = 74;  // {op, ask}: "get" -> 0, or 1 and the accessory's six strings; "permission" -> whether the caller may open it (ask: the person decides now); "open" -> its byte stream (HubUsbAccessory)
     static final int USB_OPEN = 69;  // {device name} -> the device node opened read-write by the hub (as the user: an app uid of the sandbox cannot), null without the caller's permission (HubUsb.open)
     static final int VPN = 68;  // {op}: "consent" -> whether the person lets the caller set up a VPN (HubVpn; asks once per app); "protect" {socket fd} -> whether the VPN's guard bound the owner's socket to the host's own interface; "disconnect" (the CLI, the manager) -> whether a VPN ended: its owner is revoked

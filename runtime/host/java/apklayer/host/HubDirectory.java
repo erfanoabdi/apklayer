@@ -56,6 +56,7 @@ final class HubDirectory extends Binder {
     HubAutofill autofill() { return autofill; }
     private final HubBluetooth bluetooth = new HubBluetooth(this);
     private final HubGnss gnss = new HubGnss(this);
+    private final HubWifi wifi = new HubWifi(this);
     private final HubCallAudio callAudio;
     final HubUsb usb;
     final HubUsbAccessory accessory;
@@ -671,6 +672,12 @@ final class HubDirectory extends Binder {
                 try { pipes = bluetooth.open(caller, address, uuid, name, secure); } catch (IOException failure) { throw new IllegalStateException("Bluetooth: " + failure, failure); }
                 reply.writeNoException(); for (var pipe : pipes) { reply.writeTypedObject(pipe, 0); HubBluetooth.close(pipe); }  // the parcel holds its own copy
                 return true;
+            }
+            case HubProtocol.WIFI -> {
+                Peer caller = caller(); String op = request.readString(), ssid = request.readString(), bssid = request.readString(), key = request.readString(); request.enforceNoDataAvail();
+                String result;
+                try { result = wifi.call(caller, op, ssid, bssid, key); } catch (IOException failure) { throw new IllegalStateException("Wi-Fi: " + failure.getMessage(), failure); }
+                reply.writeNoException(); reply.writeString(result); return true;
             }
             case HubProtocol.BLUETOOTH_ADAPTER -> {
                 Peer caller = caller(); request.enforceNoDataAvail();

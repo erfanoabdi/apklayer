@@ -120,6 +120,7 @@ def on_properties(path, interface, changed):
         if 'RSSI' in changed:
             seen(path)
         if 'Connected' in changed:
+            emit_adapter()  # the bonded devices' `connected` (BluetoothDevice.isConnected) first, then the event (the hub's ACL broadcast reads that state)
             emit(ev='conn', address=address, connected=changed['Connected'], status=0)
         if 'Paired' in changed:
             emit(ev='bond', address=address, state=12 if changed['Paired'] else 10)
