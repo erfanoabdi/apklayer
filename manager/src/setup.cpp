@@ -30,6 +30,8 @@ std::string marker() { std::string r = runtimeRoot(); return r.substr(0, r.rfind
 Setup::State probe(const Cli& cli) {
     Setup::State s;
     for (const auto& row : parseRows(cli.run({"--version"}).out)) if (field(row, 0) == "version") s.version = field(row, 1);
+    // a package's revision ("0.5.22-1~noble1", "-1.fc43") is not a pre-release ("-rc1"): the release index names the upstream version
+    if (size_t dash = s.version.find('-'); dash != std::string::npos && dash + 1 < s.version.size() && isdigit(static_cast<unsigned char>(s.version[dash + 1]))) s.version.resize(dash);
     s.runtime = installedRuntime(runtimeRoot());
     for (const auto& row : cli.rows({"list", "--tsv"})) if (field(row, 8) == "1") s.stale.push_back(row);
     std::string file = downloadsDir() + "/releases.json";

@@ -717,6 +717,8 @@ int main(int argc, char** argv) {
     ui->set_page(page);
     m.setup().firstRun(firstRun);
     if (shot.empty()) {
+        // Lomiri keeps a window at the size it asks for (1024x720 dp: wider than a phone, not as high): maximized, it gets the screen's, also turned
+        if (getenv("GRID_UNIT_PX")) ui->window().set_maximized(true);
         m.refresh();
         m.setup().check(false);
         if (share) { ui->invoke_show_dialog("install"); m.chooseApk("import"); }
