@@ -1,6 +1,11 @@
 ## 2026-12-21: manager, no scrolls (round 4): ScrollView back as a safety net
 - ScrollView restored on the app detail, Settings, Properties and Hardware pages (scrollbar only when a page is taller than the window: huge fonts, long translations); paging keeps it from triggering at the 9 test sizes. Hardware columns are 16 dp narrower so the scrollbar's room does not cut the cards' right border.
 
+## 2026-12-21: clipboard and drag and drop verified on the MacBook's real KDE X11 desktop (12to11)
+- Own tree ~/apklayer-x11clip (private XDG data/state, instance x11clip), user's 12to11 and DISPLAY :0 at 200 %, xclip and wl-clipboard installed by apt. Prebuilts: the user's copy plus the pushed x86_64 libs; two HAL libs (libapklayer_egl, vulkan.apklayer) differ from the lock (no matching build on the Mac, the prebuilts branch or the server): irrelevant to clipboard/dnd.
+- `APKLAYER_X11_DESKTOP=1 x11.py`: PASS window, status, content, keys, click, drag, two apps, resize, clipboard text both ways, HTML and PNG (217 KB) X -> app, app HTML and PNG -> X. A 1.2 MB PNG (INCR) from X does not reach the app: now an INFO line on 12to11 (open, docs/X11.md). `dnd.py` on :0: text, file, PNG, EditText all PASS.
+- By hand with xclip: text/uri-list of two files (Dolphin's semantic) -> app gets 2 items (content Uris, bytes of the files); PRIMARY selection is not bridged (Android has none; the app sees nothing); 400 kB text arrives cut at 60000 (shell cap without rich types).
+- Clean-up: tree, prebuilts copy and /tmp files removed; the user's clipboard text was replaced by test text during the run (restored to what it held after the first probe).
 ## 2026-12-21: manager, no scrolls (round 3)
 - The ScrollView nets of the app detail, Settings, Properties and Hardware are gone (every card is paged or cut short to fit); the Hardware card's right border is whole, GLES row and Window chips fit at 320x568 ("Auto"), the Data location card fits at 568x320. Checked at 320x568, 360x640, 568x320, 800x360, 800x600, 1280x800, 1920x1080, 2560x1440, 3840x2160 (Xvfb, software renderer, UTM): none scrolls.
 - tests/ui.sh: pages instead of --scroll (Perms tab clicked, Hardware at 1100x2600 so every card is on screen).
