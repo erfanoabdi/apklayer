@@ -29,8 +29,11 @@ final class ActivityTask {
     /** Until then an empty stack does not end the run (a launcher activity that finished itself, its real screen still to come). */
     long graceUntilMs;
 
-    ActivityTask(BooleanSupplier windowActive) {
+    private final java.util.function.IntConsumer preOrient;  // AppHost.preOrient
+
+    ActivityTask(BooleanSupplier windowActive, java.util.function.IntConsumer preOrient) {
         this.windowActive = windowActive;
+        this.preOrient = preOrient;
         current = this;
     }
 
@@ -221,6 +224,7 @@ final class ActivityTask {
         // the manifest's screenOrientation is the activity's requested orientation from the start (Robolectric starts it at -1): AppHost.followOrientation
         // reshapes the window, so a landscape-locked game gets a landscape surface and landscape pointer coordinates
         if (info.screenOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) built.get().setRequestedOrientation(info.screenOrientation);
+        if (bottom) preOrient.accept(info.screenOrientation);  // the window has that shape before onCreate, as Android starts it: no relaunch for the turn
         android.os.Bundle savedState = intent.getBundleExtra(SAVED_STATE);  // a restarted activity gets what it saved before its process died
         intent.removeExtra(SAVED_STATE);
         own.removeExtra(SAVED_STATE);

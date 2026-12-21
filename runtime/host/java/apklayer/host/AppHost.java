@@ -48,7 +48,7 @@ public final class AppHost implements Runnable {
     private final Path describe;
     private Handler main;
     private boolean windowActive = true, stoppedByMinimize; // lifecycle driven by the window state
-    private final ActivityTask task = new ActivityTask(() -> windowActive);
+    private final ActivityTask task = new ActivityTask(() -> windowActive, o -> preOrient(o));
     private int logicalDpi; // 0: 160 x scale
     private int logicalW, logicalH, logicalScale = 100; // current window size in dp and scale %
     private int outputPxW, outputPxH;                    // the shell's output (screen) in pixels, 0: unknown
@@ -427,6 +427,15 @@ public final class AppHost implements Runnable {
      * PLAN archive P2.3: a portrait/landscape request from the top activity (manifest screenOrientation or
      * setRequestedOrientation) reshapes the window. Other values keep the current shape.
      */
+    /** The first activity's manifest orientation turns the window (size and configuration) before its onCreate; followOrientation then finds nothing to turn. */
+    private void preOrient(int req) {
+        if (logicalW == 0 || !stack.isEmpty()) return;
+        boolean turn = ((req == 0 || req == 6 || req == 11) && logicalW < logicalH) || ((req == 1 || req == 7 || req == 12) && logicalW > logicalH);
+        if (!turn) return;
+        System.out.println("[apklayer] orientation " + (logicalW < logicalH ? "landscape" : "portrait") + " before onCreate");
+        hostResize(logicalH, logicalW, logicalScale, logicalDpi, 0);
+    }
+
     private void followOrientation() {
         if (stack.isEmpty() || logicalW == 0) return;
         int req = stack.peek().get().getRequestedOrientation();

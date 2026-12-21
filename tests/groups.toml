@@ -144,6 +144,10 @@ run = ["tests/vm/settings.sh"]
 apps = ["hello-devices"]
 run = ["tests/vm/devices.sh"]
 
+[orient-start]  # a manifest screenOrientation without configChanges: one onCreate, already turned (no relaunch); a later request still recreates once
+apps = ["hello-orient"]
+run = ["python3 -u tests/vm/orient-start.py"]
+
 [camera]
 apps = ["hello-camera"]
 run = ["tests/vm/camera.sh", "tests/vm/camera-reload.sh", "python3 -u tests/vm/camera-portrait.py", "CAMERA1=1 python3 -u tests/vm/camera-portrait.py"]
