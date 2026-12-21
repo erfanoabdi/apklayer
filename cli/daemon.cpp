@@ -152,6 +152,8 @@ int startRequest(const Layout& l, int conn, const std::string& exe, const sigset
         env.push_back("APKLAYER_PEER_PID=" + std::to_string(peer.pid));
         env.push_back("APKLAYER_PEER_UID=" + std::to_string(peer.uid));
         cwd = "/";
+    } else {  // apklayerd sets these only for an app's request. A hub that an app's request started still carries them in its environment.
+        std::erase_if(env, [](const std::string& e) { return e.rfind("APKLAYER_PEER_", 0) == 0; });
     }
     pid_t child = fork();
     if (child == 0) {
