@@ -69,7 +69,7 @@ def start_app(booleans=('hu_server', 'hu_server_localhost')):
     instance.wait_file(APPLOG, 'head unit server listening on @aare_hu (adb) and TCP 5277 (localhost)', 90)
 
     def trust():
-        r = subprocess.run(['bin/apklayer', 'ui', 'wait', PKG, 'timeout=25000', 'text~=Trust this'], env=ENV, capture_output=True)
+        r = subprocess.run(['bin/apklayer', 'ui', 'wait', PKG, 'timeout=60000', 'text~=Trust this'], env=ENV, capture_output=True)
         if r.returncode == 0: subprocess.run(['bin/apklayer', 'ui', 'tap', PKG, 'text~=Trust this'], env=ENV, capture_output=True)
     threading.Thread(target=trust, daemon=True).start()
     return app

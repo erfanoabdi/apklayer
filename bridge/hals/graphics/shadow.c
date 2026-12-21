@@ -158,7 +158,7 @@ __attribute__((target("sse4.1"))) static void copy_stream(void *dst, const void 
 #endif
 
 /* memcpy from a possibly uncached mapping */
-static void copy_from_mapping(uint8_t *dst, const uint8_t *src, size_t n)
+void apklayer_gfx_copy_from_mapping(uint8_t *dst, const uint8_t *src, size_t n)
 {
 #if defined(__x86_64__)
     if (__builtin_cpu_supports("sse4.1") && !((uintptr_t)src & 15)) {
@@ -186,7 +186,7 @@ void *apklayer_gfx_shadow_linear(int fd, uint32_t width, uint32_t height, uint32
         s->map_len = len;
         if (apklayer_gfx_dmabuf_access(s->fd, false, false) < 0) r = -errno;
         else {
-            copy_from_mapping(s->pixels, s->mapped + offset, s->bytes);
+            apklayer_gfx_copy_from_mapping(s->pixels, s->mapped + offset, s->bytes);
             apklayer_gfx_dmabuf_access(s->fd, false, true);
         }
     }

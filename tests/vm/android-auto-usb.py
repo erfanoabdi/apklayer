@@ -24,6 +24,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import instance  # noqa: E402  (changes into the repo root)
+import aare  # noqa: E402
 PKG = 'net.prototux.aare'
 ENV = dict(instance.ENV)
 CACHE = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'apklayer' / 'aare'
@@ -94,8 +95,9 @@ try:
     # the phone side: the daemon through the CLI (what a user runs), the app that will get the accessory
     cli('car', 'usb', 'on')
     wait(SOCK.exists, 10, 'the daemon socket %s' % SOCK)
-    app = subprocess.Popen(['bin/apklayer', 'run', PKG], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-    threading.Thread(target=lambda: [None for _ in app.stdout], daemon=True).start()
+    # The loopback head-unit server is not used: it keeps AARE's service alive after it refused the car's new certificate. Without it the service ends
+    # ~3 s after a refused USB session and takes the Trust card on the home screen with it (the tap came too late in most runs on the MacBook).
+    app = aare.start_app()  # also taps the card once: the head unit's certificate is pinned
     wait(lambda: HUBLOG.exists() and APPLOG.exists(), 60, 'AARE and the hub started')
     assert cli('car', 'usb', 'status').strip() == 'car-usb\ton'
     print('PASS the daemon runs (apklayer car usb on), AARE started', flush=True)
@@ -145,10 +147,6 @@ try:
         wait(SOCK.exists, 10, 'the daemon socket again')
         time.sleep(1)  # the hub's inotify watch connects to the new socket
 
-    def trust():  # the pinned head-unit certificate, tapped once on AARE's home screen
-        r = subprocess.run(['bin/apklayer', 'ui', 'wait', PKG, 'timeout=60000', 'text~=Trust this'], env=ENV, capture_output=True)
-        if r.returncode == 0: subprocess.run(['bin/apklayer', 'ui', 'tap', PKG, 'text~=Trust this'], env=ENV, capture_output=True)
-    threading.Thread(target=trust, daemon=True).start()
     out = ''
     for attempt in range(2):  # the first session pins the head unit's new certificate (AARE refuses until the tap above, and ends the session): the cable is replugged
         plug()

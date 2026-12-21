@@ -12,8 +12,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
-- MacBook x86_64 2026-12-21: hello.encsurface encodes 20-25 of 90 canvas frames, 45 of 90 with 150 ms between posts, 0 from its VirtualDisplay (arm64 VMs: 90); not encoder throughput; next: count frames in the input surface path (Codec2 InputSurface).
-- MacBook 2026-12-21: android-auto-usb stops at AARE's "Trust this head unit" step: the card showed in some runs only; after a tap (result not checked) the next session was still refused.
 - videoview passes on the MacBook with APKLAYER_GPU=renderD129 (AMD LINEAR path, 2026-12-16); the test does not assert which GPU ran.
 - Frame generation: first picture of a pair 13-15 ms at 1080p is GPU work (ZeroFG 6 + GL passes 3-4 + CPU 2 ms); only a cheaper flow would shrink it.
 - 25 stale dbus-daemon sessions on the MacBook (owner's).
