@@ -33,8 +33,18 @@ export component AppWindow inherits MaterialWindow {
     // set on a width change, not bound to the width: the rail's presence changes the window's own minimum width (a binding loop)
     property <bool> wide;
     property <bool> expanded;
+    // a phone turned on its side: no app bar, a bottom bar of icons (the room goes to the page)
+    property <bool> short: root.height < 420px;
     // the rail needs ~480 dp of height (a turned phone keeps the bottom bar)
-    function classify() { Metrics.content-width = root.width - (root.width >= 600px && root.height >= 480px ? 96px : 0px); root.wide = root.width >= 600px && root.height >= 480px; root.expanded = root.wide && root.width >= 840px; }
+    function classify() {
+        root.wide = root.width >= 600px && root.height >= 480px;
+        root.expanded = root.wide && root.width >= 840px;
+        Metrics.content-width = root.width - (root.wide ? 96px : 0px);
+        Metrics.compact = !root.wide;
+        Metrics.cols = Math.max(1, Math.min(3, Math.floor(Metrics.content-width / 640px)));
+        Metrics.col-width = Math.min(840px, Metrics.content-width / Metrics.cols);
+        Metrics.page-max = Metrics.cols * 840px;
+    }
     changed width => { root.classify(); }
     changed height => { root.classify(); }
     init => { root.classify(); }
@@ -94,7 +104,7 @@ export component AppWindow inherits MaterialWindow {
             fab-clicked => { root.fab-clicked(); }
         }
         VerticalLayout {
-            HorizontalLayout {
+            if !root.short : HorizontalLayout {
                 padding-left: MaterialStyleMetrics.padding_12;  // M3: 16 dp to the title; the bar without a leading button has 4
                 SmallAppBar {
                     title: root.titles[root.page] + "  ·  " + Backend.instance;
@@ -141,7 +151,8 @@ export component AppWindow inherits MaterialWindow {
                     x: parent.width - self.width - MaterialStyleMetrics.padding_16;
                     y: parent.height - self.height - MaterialStyleMetrics.padding_16;
                     icon: root.fab-icon;
-                    text: root.fab-text;
+                    text: root.width >= 480px ? root.fab-text : "";  // the pager shares the row on a phone
+                    accessible-label: root.fab-text;
                     clicked => { root.fab-clicked(); }
                 }
                 // M3 snackbar: the latest result for four seconds
@@ -170,6 +181,7 @@ export component AppWindow inherits MaterialWindow {
                 }
             }
             if !root.wide : BottomBar {
+                short: root.short;
                 items: root.nav;
                 current-index: root.page;
                 index-changed(i) => { root.page = i; }
