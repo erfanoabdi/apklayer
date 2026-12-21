@@ -149,6 +149,12 @@ void *apklayer_gfx_map(struct apklayer_gfx *gfx, const struct apklayer_gfx_buffe
         uint64_t bytes = (uint64_t)buf->stride[0] * buf->alloc_height;
         if (bytes && bytes <= SIZE_MAX - offset &&
             (addr = map_linear_dma_buf(buf->fd[0], offset + (size_t)bytes, write, m))) {
+            /* a discrete GPU's mmap is uncached: a software encoder reading it byte by byte took 0.5 s a 640x360 frame. A read lock gets a copy. */
+            if (!write && (m->stage = malloc((size_t)bytes))) {
+                apklayer_gfx_copy_from_mapping(m->stage, addr + offset, (size_t)bytes);
+                addr = m->stage;
+                offset = 0;
+            }
             *stride = buf->stride[plane];
             *mapping = m;
             return addr + offset;

@@ -50,6 +50,9 @@ void *apklayer_gfx_shadow_linear(int fd, uint32_t width, uint32_t height, uint32
 int apklayer_gfx_shadow_flush(void *token, uint32_t top, uint32_t bottom);
 /* map.c: DMA_BUF_IOCTL_SYNC start (end false) or end of a CPU read (write false) or read+write access to the dma-buf; 0 or -1 (errno). */
 int apklayer_gfx_dmabuf_access(int fd, bool write, bool end);
+
+/* memcpy from a possibly uncached mapping (streaming loads on x86_64) */
+void apklayer_gfx_copy_from_mapping(uint8_t *dst, const uint8_t *src, size_t n);
 /* Whether the allocation (dma-buf inode) has a copy: readback.c then keeps its import however large. */
 bool apklayer_gfx_shadow_owns(dev_t dev, ino_t ino);
 /* Drops the copies not in use (the device is closing). */
