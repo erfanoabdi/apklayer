@@ -3,6 +3,15 @@
 - The `virtual-display frames=0` line of hello.encsurface is the test's own: the surface is still connected to `lockCanvas`, the same on Parallels.
 - android-auto-usb failed with fresh app data only (a pinned certificate hides it): AARE refuses the car's new certificate, its service ends ~3 s later and takes the Trust card with it (AARE's own behaviour), so the test's one tap came too late. The test now starts AARE with its loopback head-unit server, which keeps the service alive (`tests/vm/android-auto-usb.py`). MacBook 6 of 6 with fresh data.
 - Rerun, all pass. MacBook: android-auto, android-auto-usb, android-auto-touch, codec2, native-media, gpu, vdisplay, view. Parallels: android-auto, android-auto-usb, android-auto-touch, codec2, native-media, gles1, permissions, gpu, vdisplay; gpu-multi SKIPs there (one GPU). The trust tap of `tests/lib/aare.py` waits 60 s (was 25).
+## 2026-12-21: apklayer apps in a real KDE Plasma X11 session (docs/X11.md)
+- MacBook (KWin 5.27, both GPUs, 200 %): 12to11 windows with visible content; keys, click, clipboard, resize, maximize, close work. Fixed: fonts scaled twice (bridge/portal/settings.py divides KDE's X11 text factor by the window scale); generic window icons (patches/12to11/0001, `DESKTOP_FILE_PREFIX` from cli/nested.cpp).
+- Open: WebView blank when NewPipe already runs (also under Wayland, docs/PLAN.md). Fixed: `apklayer stop` hung while another process held start.lock (cli/stop.cpp waits 5 s at most).
+
+## 2026-12-21: X11 desktops get a real X window per app with 12to11 (docs/X11.md)
+- `cli/nested.cpp` prefers `12to11` (fork `fish4terrisa-MSDSM`, checked at 808ed7f; AUR only, found on PATH), falls back to weston when it is missing or exits at start; `APKLAYER_NESTED` picks one. 12to11 gets no D-Bus session bus (it would set `GDK_BACKEND=x11` in the desktop's activation environment).
+- `x11` on Parallels (private Xvfb + openbox) PASS with 12to11 (two app windows, keys, pointer, clipboard text/HTML/PNG, WM resize) and with weston. Not proven: app content on screen (no X server with DRI3 there).
+- Seen: with the instance's stack never ready (`APKLAYER_GPU=platform-vgem`: vgem dumb buffers are refused on the render node), `apklayer run` waits in `aprop wait apklayer.stack.ready` and `apklayer stop` hung behind it for over an hour.
+
 ## 2026-12-21: gles1 and the hub's dialogs on the MacBook (x86_64, KDE)
 - gles1 / gpu-multi: nothing was drawn because every translator matrix was zero. gfxstream takes the host's GLM when installed (libglm-dev 0.9.9), whose `glm::mat4()` is not the identity; built with `GLM_FORCE_CTOR_INIT`. An existing `gfxstream-build` dir keeps the old flags (fresh build dir needed). PASS on the MacBook.
 - permissions / USB attach offer: not test input. Under KDE's server-side decorations the shell drew its desktop navigation bar over the hub's dialogs, covering the buttons (real clicks too); the dialog now turns it off. `permissions` PASS.

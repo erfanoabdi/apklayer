@@ -13,7 +13,21 @@ KEYS = {('org.freedesktop.appearance', k) for k in ('color-scheme', 'accent-colo
        {('org.gnome.desktop.interface', k) for k in ('enable-animations', 'text-scaling-factor', 'clock-format')}
 
 
+def window_scale():
+    """KDE on X11 writes the whole font DPI, window scale included, as text-scaling-factor (2.0 at 200%). The nested compositor already scales our
+    windows by XSETTINGS' Gdk/WindowScalingFactor, which KDE keeps in xsettingsd.conf: without this division fonts are scaled twice."""
+    if not os.environ.get('WAYLAND_DISPLAY', '').endswith('apklayer-nested/wayland-0'):  # 12to11; weston does not scale
+        return 1
+    try:
+        with open(os.path.join(os.environ.get('HOME', ''), '.config/xsettingsd/xsettingsd.conf')) as f:
+            return max([int(line.split()[1]) for line in f if line.startswith('Gdk/WindowScalingFactor ')] + [1])
+    except (OSError, ValueError, IndexError):
+        return 1
+
+
 def show(key, value):
+    if key == 'text-scaling-factor':
+        value = value / window_scale()
     if isinstance(value, bool):
         value = 'true' if value else 'false'
     elif isinstance(value, tuple):
