@@ -1,3 +1,8 @@
+## 2026-12-22: prebuilts level with the locks (libapklayer_egl, vulkan.apklayer)
+- Local branch `halsync-prebuilts` (on `origin/prebuilts` 05997396): arm64 and x86_64 copied read-only from the server's `vendor/apklayer-wgpu` outputs (sha256 = lock rows); x86_64_v3 built.
+- Build log (server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, `APKLAYER_X86_64_V3=1`, `bash ~/los24-build-x86v3.sh ~/x86v3-halsync-targets.txt`, flock, log `~/los24-build-halsync-v3.log`, `BUILDEXIT=0`, 4:17, nothing removed): haswell libapklayer_egl.so f11e7c1c..., vulkan.apklayer.so 9a0ad61b... from `vendor/apklayer-wgpu` (HAL sources identical to `aosp/`); v3 lock rows updated.
+- `tests/run gpu view vulkan` PASS: Parallels (arm64) and MacBook (x86_64, private headless weston, no sound), there with the v3 set and with `APKLAYER_X86_64_V3=0`.
+
 ## 2026-12-21: Android Auto on the phone: click 0.5.22.7, real Wi-Fi run, Bluetooth handover not reached
 - Click 0.5.22.7 (built on Parallels from main plus `car usb` change) installed on haydn: it has the f_accessory daemon with the restore guard (0.5.22.6 did not). Wired not rerun with it.
 - `apklayer car usb on|off` in a terminal asks for the sudo password (`sudo -v`); not run on the phone. No sudo-less route (owner: sudo is fine).
