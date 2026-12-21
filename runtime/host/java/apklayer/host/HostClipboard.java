@@ -37,6 +37,7 @@ final class HostClipboard {
     ShellClient shell;
     private volatile int lastSig;                // of the last rich clip exchanged either way: no echo, no repeat
     private final List<File> lastFolders = new ArrayList<>();  // the previous incoming clip's folders in the cache, deleted with the next
+    private final List<File> dropFolders = new ArrayList<>();  // the same of the previous drop: a selection change must not delete a drop's files
     private final ExecutorService io = Executors.newSingleThreadExecutor(r -> { Thread t = new Thread(r, "apklayer-clipboard"); t.setDaemon(true); return t; });
 
     private static boolean shared() { return "1".equals(System.getenv("APKLAYER_SANDBOX")); }
@@ -99,18 +100,26 @@ final class HostClipboard {
     }
 
     /** A copy of `source` (or `bytes`) in the app's cache as an opened file: its Uri. */
-    private Uri keep(File cache, byte[] bytes, Path source, String type, String name) throws IOException {
+    private static Uri keep(List<File> folders, File cache, byte[] bytes, Path source, String type, String name) throws IOException {
         String token = String.format("%016x", new SecureRandom().nextLong());
         File folder = new File(cache, "opened/" + token);
         Files.createDirectories(folder.toPath());
         if (bytes != null) Files.write(new File(folder, "data").toPath(), bytes); else Files.copy(source, new File(folder, "data").toPath());
         Files.writeString(new File(folder, "type").toPath(), type);
-        lastFolders.add(folder);
+        folders.add(folder);
         return Uri.parse("content://" + HostOpenedFiles.AUTHORITY + "/" + token + "/" + Uri.encode(name));
     }
 
-    /** The system selection has text, HTML, an image and/or files: one ClipData with all of them. */
+    /** The system selection has text, HTML, an image and/or files: it becomes the app's primary clip. */
     void in(ShellClient.ClipRich r) {
+        ClipData clip = read(r, false);
+        if (clip == null) return;
+        System.out.println("[apklayer] clipboard from the system: " + clip.getDescription() + " items " + clip.getItemCount());
+        RuntimeEnvironment.getApplication().getSystemService(android.content.ClipboardManager.class).setPrimaryClip(clip);
+    }
+
+    /** One ClipData with all the parts of a selection or a drop (their files read and removed); null when there is nothing, or the selection is a repeat. */
+    ClipData read(ShellClient.ClipRich r, boolean drop) {
         byte[] htmlBytes = take(r.htmlPath(), HTML_MAX), image = take(r.imagePath(), IMAGE_MAX), textBytes = take(r.textPath(), TEXT_FILE_MAX);
         List<Path> files = listFiles(r.filesDir());
         String html = htmlBytes == null ? null : new String(htmlBytes, StandardCharsets.UTF_8);
@@ -119,22 +128,25 @@ final class HostClipboard {
         for (Path f : files) fileSig.append(f.getFileName()).append(f.toFile().length()).append(';');
         // a file selection also offers its uri-list as text (wl-copy, file managers): that is the files' names, not text to paste
         if (!files.isEmpty() && html == null && image == null && text.lines().allMatch(l -> l.isBlank() || l.startsWith("file://"))) text = "";
-        if (html == null && image == null && text.isEmpty() && files.isEmpty()) { drop(r.filesDir()); return; }
+        if (html == null && image == null && text.isEmpty() && files.isEmpty()) { drop(r.filesDir()); return null; }
         if (text.isEmpty() && html != null) text = android.text.Html.fromHtml(html, android.text.Html.FROM_HTML_MODE_LEGACY).toString();
-        int sig = sig(text, html, image, fileSig.toString());
-        if (sig == lastSig) { drop(r.filesDir()); return; }
-        lastSig = sig;
+        if (!drop) {
+            int sig = sig(text, html, image, fileSig.toString());
+            if (sig == lastSig) { drop(r.filesDir()); return null; }
+            lastSig = sig;
+        }
         android.app.Application app = RuntimeEnvironment.getApplication();
         File cache = app.getCacheDir();
-        for (File old : lastFolders) deleteFolder(old);
-        lastFolders.clear();
+        List<File> folders = drop ? dropFolders : lastFolders;
+        for (File old : folders) deleteFolder(old);
+        folders.clear();
         List<String> types = new ArrayList<>();
         if (!text.isEmpty()) types.add(ClipDescription.MIMETYPE_TEXT_PLAIN);
         if (html != null) types.add(ClipDescription.MIMETYPE_TEXT_HTML);
         Uri uri = null;
         if (image != null && r.imageMime().startsWith("image/")) {
             try {
-                uri = keep(cache, image, null, r.imageMime(), "clip." + extension(r.imageMime()));
+                uri = keep(folders, cache, image, null, r.imageMime(), "clip." + extension(r.imageMime()));
                 types.add(r.imageMime());
             } catch (IOException e) {
                 System.out.println("[apklayer] clipboard image not kept: " + e);
@@ -146,18 +158,17 @@ final class HostClipboard {
             try {
                 String type = Files.probeContentType(f);
                 if (type == null) type = "application/octet-stream";
-                items.add(new ClipData.Item(keep(cache, null, f, type, f.getFileName().toString())));
+                items.add(new ClipData.Item(keep(folders, cache, null, f, type, f.getFileName().toString())));
                 if (!types.contains(type)) types.add(type);
             } catch (IOException e) {
                 System.out.println("[apklayer] clipboard file not kept: " + f.getFileName() + ": " + e);
             }
         }
         drop(r.filesDir());
-        if (items.isEmpty()) return;
-        System.out.println("[apklayer] clipboard from the system: " + types + " items " + items.size());
+        if (items.isEmpty()) return null;
         ClipData clip = new ClipData(new ClipDescription(SYSTEM, types.toArray(new String[0])), items.get(0));
         for (int i = 1; i < items.size(); i++) clip.addItem(items.get(i));
-        app.getSystemService(android.content.ClipboardManager.class).setPrimaryClip(clip);
+        return clip;
     }
 
     private static void deleteFolder(File folder) {

@@ -19,6 +19,9 @@ enum { ST_TEXT, ST_HTML, ST_IMAGE, ST_URIS, ST_END };
  * with only text is the old path: `rich` stays 0 and the stage after the text is the end. */
 static struct {
     int fd, out, stage, rich, pid;
+    struct wl_data_offer *offer;  /* being read: the selection's (cur_offer) or a drop's */
+    int drop, id, x, y;           /* a drag and drop's drop, at x, y (the app's pixels) */
+    char mime[64];                /* a drop's image type */
     struct client *target;
     size_t len, got;
     uint64_t h[4];           /* clip_fnv of text, html, image, uri-list */
@@ -32,15 +35,19 @@ static struct {
 static void source_unref(struct source_clip *s);
 static struct { int fd; struct source_clip *src; const char *data; size_t len, offset; } outgoing[CLIPBOARD_FDS - 1];
 
-struct offer_info { int text; char *html, *image; int uris; };  /* user data of every wl_data_offer: what it offers (the mime names to ask for) */
+/* The drag over one of our windows, until it leaves or drops (then the offer is incoming.offer). shortcut: a source that never writes keeps selection
+ * updates waiting until the next drag; a timeout if that is ever seen */
+static struct { struct wl_data_offer *offer; struct window *w; int x, y; } drag;
+
+struct offer_info { const char *text; char *html, *image; int uris; };  /* user data of every wl_data_offer: what it offers (the mime names to ask for) */
 
 static void offer_mime(void *d, struct wl_data_offer *o, const char *mime)
 {
     (void)o;
     struct offer_info *info = d;
-    if (!strcmp(mime, "text/plain;charset=utf-8") || !strcmp(mime, "text/plain")
-        || !strcmp(mime, "UTF8_STRING"))
-        info->text = 1;
+    if (!strcmp(mime, "text/plain;charset=utf-8")) info->text = "text/plain;charset=utf-8";
+    else if (!strcmp(mime, "UTF8_STRING")) { if (!info->text) info->text = "UTF8_STRING"; }
+    else if (!strcmp(mime, "text/plain")) { if (!info->text) info->text = "text/plain"; }
     else if (!info->html && !strncmp(mime, "text/html", 9)) info->html = strdup(mime);
     else if (!strcmp(mime, "text/uri-list")) info->uris = 1;
     else if (!strncmp(mime, "image/", 6) && (!info->image || !strcmp(mime, "image/png"))) { free(info->image); info->image = strdup(mime); }  /* png preferred */
@@ -73,7 +80,18 @@ static void drop_files(void)
     incoming.html[0] = incoming.img[0] = incoming.txt[0] = 0;
 }
 
+static void end_drop(int done)
+{
+    if (!incoming.drop) return;
+    if (done && wl_data_offer_get_version(incoming.offer) >= WL_DATA_OFFER_FINISH_SINCE_VERSION) wl_data_offer_finish(incoming.offer);
+    offer_free(incoming.offer);
+    wl_data_offer_destroy(incoming.offer);
+    incoming.offer = NULL;
+    incoming.drop = 0;
+}
+
 static void cancel_read(void) {
+    end_drop(0);
     if (incoming.fd >= 0) { close(incoming.fd); drop_files(); }  /* cut short: the files it started are no use */
     if (incoming.out >= 0) close(incoming.out);
     incoming.fd = incoming.out = -1;
@@ -94,6 +112,7 @@ static void remember(struct client *c, const char *text, size_t len)
 void clipboard_client_drop(struct client *c)
 {
     if (incoming.target == c) cancel_read();
+    if (drag.w && W_TARGET(drag.w) == c) drag.w = NULL;
     free(c->last_clipboard);
     c->last_clipboard = NULL;
 }
@@ -101,10 +120,10 @@ void clipboard_client_drop(struct client *c)
 /* Ask the offer for the first stage from `st` on that it has; 0 when none is left. */
 static int start_stage(int st)
 {
-    struct offer_info *info = cur_offer ? wl_data_offer_get_user_data(cur_offer) : NULL;
+    struct offer_info *info = incoming.offer ? wl_data_offer_get_user_data(incoming.offer) : NULL;
     if (!info) return 0;
     for (; st < ST_END; st++) {
-        const char *mime = st == ST_TEXT ? (info->text ? "text/plain;charset=utf-8" : NULL) : st == ST_HTML ? info->html : st == ST_IMAGE ? info->image :
+        const char *mime = st == ST_TEXT ? info->text : st == ST_HTML ? info->html : st == ST_IMAGE ? info->image :
                            info->uris ? "text/uri-list" : NULL;
         if (!mime) continue;
         if (st == ST_HTML || st == ST_IMAGE) {
@@ -120,7 +139,8 @@ static int start_stage(int st)
         incoming.got = 0;
         if (st == ST_TEXT) { incoming.len = 0; incoming.spill = 0; }
         if (st == ST_URIS) incoming.ulen = 0;
-        wl_data_offer_receive(cur_offer, mime, fds[1]);
+        if (st == ST_IMAGE) snprintf(incoming.mime, sizeof incoming.mime, "%s", mime);
+        wl_data_offer_receive(incoming.offer, mime, fds[1]);
         close(fds[1]);
         wl_display_flush(display);
         return 1;
@@ -130,11 +150,12 @@ static int start_stage(int st)
 
 void clipboard_push(struct window *w)
 {
-    if (!w || !cur_offer) return;
+    if (!w || !cur_offer || incoming.drop) return;  /* a drop is being read: pushed after it */
     struct offer_info *info = wl_data_offer_get_user_data(cur_offer);
     if (!info || !(info->text || info->html || info->image || info->uris)) return;
     cancel_read();
     drop_files();  /* the previous selection's files, if the app did not take them */
+    incoming.offer = cur_offer;
     incoming.target = W_TARGET(w);
     incoming.pid = incoming.target->pid;
     incoming.rich = info->html || info->image || info->uris;
@@ -155,6 +176,7 @@ static void deliver(void)
 {
     struct client *c = incoming.target;
     if (!c || c->fd < 0 || c->pid != incoming.pid) return;
+    int drop = incoming.drop;
     if (!incoming.rich) {
         if (!c->last_clipboard || c->last_clipboard_len != incoming.len || memcmp(c->last_clipboard, incoming.text, incoming.len)) {
             send_bytes(c, MSG_CLIPBOARD, incoming.text, incoming.len);
@@ -164,17 +186,20 @@ static void deliver(void)
         return;
     }
     uint64_t sig = clip_sig(incoming.h, incoming.n);
-    if (sig == c->last_rich_sig || (!incoming.n[0] && !incoming.n[1] && !incoming.n[2] && !incoming.n[3])) return;  /* an echo of the app's own copy, or nothing readable */
+    if ((!drop && sig == c->last_rich_sig) || (!incoming.n[0] && !incoming.n[1] && !incoming.n[2] && !incoming.n[3])) return;  /* an echo of the app's own copy, or nothing readable */
     char dir[PATH_MAX] = "";
     if (incoming.n[3] && !clip_copy_in(incoming.uris, incoming.ulen, dir, sizeof dir) && !incoming.n[0] && !incoming.n[1] && !incoming.n[2]) return;  /* no file readable */
     int spilled = incoming.spill && incoming.txt[0];
     size_t hl = incoming.n[1] ? strlen(incoming.html) : 0, il = incoming.n[2] ? strlen(incoming.img) : 0, tp = spilled ? strlen(incoming.txt) : 0, dl = strlen(dir);
     size_t inline_len = spilled ? 0 : incoming.len;
-    struct offer_info *info = cur_offer ? wl_data_offer_get_user_data(cur_offer) : NULL;
-    const char *mime = incoming.n[2] && info && info->image ? info->image : "";
-    size_t mime_len = strlen(mime), size = 4 + inline_len + hl + 1 + mime_len + 1 + il + 1 + tp + 1 + dl + 1;
+    const char *mime = incoming.n[2] ? incoming.mime : "";
+    size_t mime_len = strlen(mime), head = drop ? 12 : 0, size = head + 4 + inline_len + hl + 1 + mime_len + 1 + il + 1 + tp + 1 + dl + 1;
     char *body = malloc(size), *at = body;
     if (!body) return;
+    if (drop) {
+        int32_t at_drop[3] = { incoming.id, incoming.x, incoming.y };
+        memcpy(at, at_drop, 12); at += 12;
+    }
     uint32_t tl = (uint32_t)inline_len;
     memcpy(at, &tl, 4); at += 4;
     memcpy(at, incoming.text, inline_len); at += inline_len;
@@ -183,12 +208,13 @@ static void deliver(void)
     memcpy(at, incoming.n[2] ? incoming.img : "", il + 1); at += il + 1;
     memcpy(at, spilled ? incoming.txt : "", tp + 1); at += tp + 1;
     memcpy(at, dir, dl + 1);
-    send_bytes(c, MSG_CLIPBOARD_RICH, body, size);
+    send_bytes(c, drop ? MSG_DROP : MSG_CLIPBOARD_RICH, body, size);
     free(body);
-    c->last_rich_sig = sig;
+    if (!drop) c->last_rich_sig = sig;
     if (!incoming.n[1]) incoming.html[0] = 0;  /* unlinked at the next push; an empty one was cut by its cap */
     if (!incoming.n[2]) incoming.img[0] = 0;
     incoming.txt[0] = 0;  /* the app takes a spilled text */
+    if (drop) incoming.html[0] = incoming.img[0] = 0;
 }
 
 /* a stage is over (end of data, its cap, or an error): the next one, or the end */
@@ -208,8 +234,11 @@ static void stage_done(void)
         incoming.n[3] = incoming.ulen;
     }
     if (start_stage(incoming.stage + 1)) return;
+    int dropped = incoming.drop;
     deliver();
+    end_drop(1);
     cancel_read();  /* fd is -1: the files stay for the app (or the next push) */
+    if (dropped && keyboard_focus) clipboard_push(keyboard_focus);
 }
 
 static void stage_cap(void)  /* an HTML, image or spilled text over its cap: left out */
@@ -288,7 +317,7 @@ static void dd_selection(void *d, struct wl_data_device *dev, struct wl_data_off
 {
     (void)d; (void)dev;
     if (o == cur_offer) return;
-    cancel_read();
+    if (!incoming.drop) cancel_read();
     if (cur_offer) {
         offer_free(cur_offer);
         wl_data_offer_destroy(cur_offer);
@@ -298,13 +327,61 @@ static void dd_selection(void *d, struct wl_data_device *dev, struct wl_data_off
     if (o && keyboard_focus) clipboard_push(keyboard_focus);
 }
 
+static void drag_over(wl_fixed_t x, wl_fixed_t y)  /* as send_input: the app's pixels */
+{
+    int a = wl_fixed_to_int(x), b = wl_fixed_to_int(y);
+    window_to_app(drag.w, &a, &b);
+    drag.x = window_px(drag.w, a);
+    drag.y = window_px(drag.w, b);
+}
+static void drag_end(void)
+{
+    if (drag.offer) { offer_free(drag.offer); wl_data_offer_destroy(drag.offer); }
+    drag.offer = NULL;
+}
 static void dd_enter(void *d, struct wl_data_device *dev, uint32_t serial, struct wl_surface *s,
                      wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *o)
-{ (void)d; (void)dev; (void)serial; (void)s; (void)x; (void)y; (void)o; }
-static void dd_leave(void *d, struct wl_data_device *dev) { (void)d; (void)dev; }
+{
+    (void)d; (void)dev;
+    drag_end();
+    if (incoming.drop) cancel_read();  /* the last drop's source never finished writing */
+    drag.offer = o;
+    drag.w = s ? window_for_surface(s) : NULL;
+    if (!o) return;
+    struct offer_info *info = wl_data_offer_get_user_data(o);
+    const char *mime = !info ? NULL : info->uris ? "text/uri-list" : info->image ? info->image : info->html ? info->html : info->text;
+    if (!drag.w || !drag.w->client || drag.w->surface != s) mime = NULL;  /* not on a title bar or a navigation bar */
+    wl_data_offer_accept(o, serial, mime);
+    if (wl_data_offer_get_version(o) >= WL_DATA_OFFER_SET_ACTIONS_SINCE_VERSION) {  /* copy only: never a move, the source would delete the original */
+        uint32_t act = mime ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY : WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
+        wl_data_offer_set_actions(o, act, act);
+    }
+    if (!mime) drag.w = NULL;
+    else drag_over(x, y);
+    if (debug_input) fprintf(stderr, "[shell] dnd enter %s\n", mime ? mime : "refused");
+}
+static void dd_leave(void *d, struct wl_data_device *dev) { (void)d; (void)dev; drag_end(); }
 static void dd_motion(void *d, struct wl_data_device *dev, uint32_t t, wl_fixed_t x, wl_fixed_t y)
-{ (void)d; (void)dev; (void)t; (void)x; (void)y; }
-static void dd_drop(void *d, struct wl_data_device *dev) { (void)d; (void)dev; }
+{ (void)d; (void)dev; (void)t; if (drag.w) drag_over(x, y); }
+static void dd_drop(void *d, struct wl_data_device *dev)
+{
+    (void)d; (void)dev;
+    if (!drag.offer || !drag.w || !drag.w->client) return;  /* leave destroys the offer */
+    cancel_read();
+    drop_files();
+    incoming.offer = drag.offer;
+    drag.offer = NULL;  /* a leave after the drop must not destroy it */
+    incoming.drop = incoming.rich = 1;
+    incoming.id = W_ID(drag.w);
+    incoming.x = drag.x;
+    incoming.y = drag.y;
+    incoming.target = W_TARGET(drag.w);
+    incoming.pid = incoming.target->pid;
+    for (int i = 0; i < 4; i++) { incoming.h[i] = CLIP_FNV_INIT; incoming.n[i] = 0; }
+    incoming.len = 0;
+    if (debug_input) fprintf(stderr, "[shell] dnd drop at %d,%d\n", drag.x, drag.y);
+    if (!start_stage(ST_TEXT)) cancel_read();
+}
 static const struct wl_data_device_listener dd_listener = {
     .data_offer = dd_data_offer, .enter = dd_enter, .leave = dd_leave, .motion = dd_motion,
     .drop = dd_drop, .selection = dd_selection };
