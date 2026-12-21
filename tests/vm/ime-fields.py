@@ -50,6 +50,11 @@ def expect(what, after=0):
                 print(line, flush=True)
 
 
+def cursor():
+    """The last text cursor sent to the shell (x, top, bottom in the app's pixels; hello.input runs at scale 1)."""
+    return [int(v) for v in [l for l in seen if '[apklayer] text cursor ' in l][-1].split()[-1].split(',')]
+
+
 def focused(after=0):
     """The EditorInfo (inputType, imeOptions) the shell got for the field that took focus after line `after`."""
     expect('[apklayer] text input on, type 0x', after)
@@ -64,6 +69,12 @@ try:
     expect('[hello-input] text=h\\ni')
     instance.inject(PKG, 'text:\n')  # an IME's Enter in a multi-line field: a newline (IME_FLAG_NO_ENTER_ACTION)
     expect('[hello-input] text=h\\ni\\n')
+    typed = next(i for i, l in enumerate(seen) if l.endswith('[hello-input] text=h\\ni'))  # line 2, after the i
+    newline = next(i for i, l in enumerate(seen) if l.endswith('[hello-input] text=h\\ni\\n'))
+    expect('[apklayer] text cursor ', newline)  # line 3, at its start (the 80 dp field scrolls: the same height on screen)
+    x, top, bottom = [int(v) for v in [l for l in seen[typed:newline] if '[apklayer] text cursor ' in l][-1].split()[-1].split(',')]
+    x2, top2, bottom2 = cursor()
+    assert x2 < x and bottom2 <= 136, 'the cursor did not go to the next line\'s start inside the field: %s -> %s' % ((x, top, bottom), (x2, top2, bottom2))
     n = len(seen)
     instance.inject(PKG, 'combo:ctrl+30')  # select all
     expect('key action=1 code=129', n)  # Ctrl's release as the host got it: not yet the app's Select all (keys take two more hops through the app's looper)
@@ -77,6 +88,9 @@ try:
     kind, options = focused(n)  # TYPE_TEXT_VARIATION_EMAIL_ADDRESS, IME_ACTION_GO
     assert kind & 0x20fff == 0x21 and options & 0x400000ff == 2, (hex(kind), hex(options))
     expect('[apklayer] text input show request', n)  # the tap that focused it
+    expect('[apklayer] text cursor ', next(i for i in range(n, len(seen)) if '[apklayer] text input on' in seen[i]))  # the new field's
+    x, top, bottom = cursor()
+    assert top <= EMAIL[1] <= bottom and 0 <= x < 480, 'the cursor is not in the email field: %s' % ((x, top, bottom),)
     instance.inject(PKG, 'text:a', 'text:\n')
     expect('[hello-input] field1 action=2')  # the IME's Enter: the editor action, no newline
     assert not any(l.startswith('[hello-input] field1 text=a\\n') for l in seen), 'Enter typed into the single-line field'
@@ -97,7 +111,8 @@ try:
     shell_log = (instance.STATE / 'shell.log').read_text(errors='replace')
     assert 'text input show request\n' in shell_log, 'the shell got no show request:\n' + shell_log[-1500:]
     assert 'text input hide request\n' in shell_log, 'the shell got no hide request:\n' + shell_log[-1500:]
-    print('PASS Enter types a newline in a multi-line field and runs a single-line field\'s action, an IME deletion takes the selection, '
+    assert 'text input cursor rectangle %d,%d 1x%d' % (x2, top2, bottom2 - top2) in shell_log, 'no cursor rectangle in the shell log:\n' + shell_log[-1500:]
+    print('PASS the text cursor follows typing and the field, Enter types a newline in a multi-line field and runs a single-line field\'s action, an IME deletion takes the selection, '
           'the fields\' EditorInfo, a tap\'s show request and the app\'s hide request reach the shell', flush=True)
 finally:
     instance.stop()

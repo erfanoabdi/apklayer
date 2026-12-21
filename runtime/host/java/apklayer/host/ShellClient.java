@@ -192,6 +192,15 @@ final class ShellClient {
         }
     }
 
+    /** The text cursor (x, top, bottom in the app's screen pixels): state 5 of TEXT_INPUT. */
+    void sendCursor(int x, int top, int bottom) {
+        try {
+            send(TEXT_INPUT, buf(20).putInt(WINDOW_ID).putInt(5).putInt(x).putInt(top).putInt(bottom));
+        } catch (IOException e) {
+            System.out.println("[apklayer] text input send failed: " + e);
+        }
+    }
+
     /** state 1: a text field took focus (its EditorInfo's inputType, imeOptions), 0: none has it, 2: show the keyboard again (showSoftInput), 4: hide it (hideSoftInputFromWindow; the field keeps focus). */
     void sendTextInput(int state, int inputType, int imeOptions) {
         try {
