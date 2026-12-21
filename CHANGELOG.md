@@ -1,3 +1,7 @@
+## 2026-12-21: manager, no scrolls (round 3)
+- The ScrollView nets of the app detail, Settings, Properties and Hardware are gone (every card is paged or cut short to fit); the Hardware card's right border is whole, GLES row and Window chips fit at 320x568 ("Auto"), the Data location card fits at 568x320. Checked at 320x568, 360x640, 568x320, 800x360, 800x600, 1280x800, 1920x1080, 2560x1440, 3840x2160 (Xvfb, software renderer, UTM): none scrolls.
+- tests/ui.sh: pages instead of --scroll (Perms tab clicked, Hardware at 1100x2600 so every card is on screen).
+
 ## 2026-12-21: weston route on a 200 % X11 desktop
 - Root cause: weston's x11 output was always 1280x800 at scale 1, so the app was drawn at 100 % in a window one quarter of the screen (tiny; the test's 480*S bar assertion failed). cli/nested.cpp now passes `--scale=S` and S times the logical size (S = XSETTINGS Gdk/WindowScalingFactor, else Xft DPI/96). MacBook KDE X11 200 %: group x11 with weston passes with the gl and the pixman renderer (content 849 colors, keys, click, drag); 100 % not rerun (same arguments plus `--scale=1`).
 
