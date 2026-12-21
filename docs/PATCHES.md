@@ -12,6 +12,11 @@ additions (`JdkPatch`/`JdkMembers`, and `JdkIdentityPatch` with its templates `J
 Rule: keep a patch thin, mark it inline "apklayer patch" (in its header, and in the code where the change is not in a patch file),
 and list it here. (2026-11-14: JdkIdentityPatch also rewrites plain IndexOutOfBoundsException(String) messages to libcore's "Index: 5, Size: 3", an apklayer patch like the others.) The M1 seed's patch log is in `archive/seed-m1/docs/PATCHES.md` at git tag `archive-last`.
 
+## 12to11 (`patches/12to11/`, applied by hand by whoever builds 12to11, docs/X11.md; fork fish4terrisa-MSDSM at 808ed7f)
+| Patch | Purpose |
+|---|---|
+| 0001-kde-desktop-file | set `_KDE_NET_WM_DESKTOP_FILE` (`DESKTOP_FILE_PREFIX` + app id) so KWin shows the app's icon |
+
 ## bionic_translation (`patches/bionic_translation/`)
 | Patch | Purpose |
 |---|---|

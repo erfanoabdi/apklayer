@@ -1,3 +1,7 @@
+## 2026-12-21: apklayer apps in a real KDE Plasma X11 session (docs/X11.md)
+- MacBook (KWin 5.27, both GPUs, 200 %): 12to11 windows with visible content; keys, click, clipboard, resize, maximize, close work. Fixed: fonts scaled twice (bridge/portal/settings.py divides KDE's X11 text factor by the window scale); generic window icons (patches/12to11/0001, `DESKTOP_FILE_PREFIX` from cli/nested.cpp).
+- Open: WebView blank when NewPipe already runs (also under Wayland, docs/PLAN.md). `apklayer stop` with a SIGSTOPped compositor or shell ends in 3-6 s.
+
 ## 2026-12-21: X11 desktops get a real X window per app with 12to11 (docs/X11.md)
 - `cli/nested.cpp` prefers `12to11` (fork `fish4terrisa-MSDSM`, checked at 808ed7f; AUR only, found on PATH), falls back to weston when it is missing or exits at start; `APKLAYER_NESTED` picks one. 12to11 gets no D-Bus session bus (it would set `GDK_BACKEND=x11` in the desktop's activation environment).
 - `x11` on Parallels (private Xvfb + openbox) PASS with 12to11 (two app windows, keys, pointer, clipboard text/HTML/PNG, WM resize) and with weston. Not proven: app content on screen (no X server with DRI3 there).

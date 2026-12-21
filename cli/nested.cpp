@@ -72,6 +72,8 @@ bool launch(const Layout& l, const std::vector<std::string>& argv) {
     s.env["APKLAYER_INSTANCE"] = "nested";    // terminate() only ends processes marked as apklayer's
     // 12to11 runs `dbus-update-activation-environment --systemd GDK_BACKEND=x11 ...` at start: keep it off the desktop's session bus
     if (!weston) s.env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:";
+    // patches/12to11: window and task bar icons come from the app's desktop entry, apklayer-<package>.desktop
+    if (!weston) s.env["DESKTOP_FILE_PREFIX"] = "apklayer-";
     for (const char* k : {"WAYLAND_DISPLAY", "LD_PRELOAD"}) s.env.erase(k);
     s.logFile = join(nestedDir(l), "compositor.log");
     s.newSession = true;

@@ -158,8 +158,9 @@ try:
         x('xdotool', *MV, str(cx + px), str(cy + py), 'click', *extra, '1')
 
     x('xdotool', 'windowfocus', '--sync', win)
-    MV = ('mousemove', '--window', win) if EXT else ('mousemove',)  # rootless Xwayland: root coordinates are not the window's; the capture's are
-    KEY = ('key', '--window', win) if EXT else ('key',)  # rootless Xwayland has no keyboard focus from a seat: send to the compositor's window
+    seatless = EXT and os.environ.get('APKLAYER_X11_INPUT') != '1'
+    MV = ('mousemove', '--window', win) if seatless else ('mousemove',)  # rootless Xwayland: root coordinates are not the window's; the capture's are
+    KEY = ('key', '--window', win) if seatless else ('key',)  # rootless Xwayland has no keyboard focus from a seat: send to the compositor's window
     click(240, 82)  # the field
     x('xdotool', *KEY, 'h', 'i', 'period', 'minus', 'slash')
     until('typed text through X key events', lambda: any(t.endswith('hi.-/') for t in text()), 20)
