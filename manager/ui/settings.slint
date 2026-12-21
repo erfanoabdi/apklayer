@@ -72,7 +72,7 @@ Overlay {
   x: body.absolute-position.x - holder.absolute-position.x; y: body.absolute-position.y - holder.absolute-position.y; width: body.width; height: body.height;
   
                 vertical-stretch: 1;
-                if root.data : ScrollView {  // the net for a card taller than the window
+                if root.data : ScrollView {  // the safety net
                     width: min(parent.width, 840px);
                     height: parent.height;
                     viewport-width: self.visible_width;
@@ -100,6 +100,8 @@ Overlay {
                                     style: MaterialTypography.body_medium;
                                     color: MaterialPalette.on_surface;
                                     wrap: word-wrap;
+                                    overflow: Metrics.short ? TextOverflow.elide : TextOverflow.clip;
+                                    height: Metrics.short ? 40px : self.preferred-height;
                                 }
                                 HorizontalLayout {
                                     spacing: MaterialStyleMetrics.spacing_8;

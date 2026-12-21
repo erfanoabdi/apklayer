@@ -102,11 +102,10 @@ Overlay {
   x: body.absolute-position.x - holder.absolute-position.x; y: body.absolute-position.y - holder.absolute-position.y; width: body.width; height: body.height;
   
           vertical-stretch: 1;
-          ScrollView {  // the net for a page taller than the window
+          ScrollView {  // the safety net: a page taller than the window (huge font, long translations); no effect while the page fits
             width: parent.width;
             height: parent.height;
             viewport-width: self.visible_width;
-            init => { self.content_y = -Backend.scroll-y; }
             VerticalLayout {
                 spacing: MaterialStyleMetrics.spacing_12;
                 alignment: start;

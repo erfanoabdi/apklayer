@@ -31,7 +31,7 @@ component GlesSettingsRow {
             spacing: MaterialStyleMetrics.spacing_16;
             MaterialText {
                 horizontal-stretch: 1;
-                text: Metrics.cramped ? "Prefer ANGLE for GLES (automatic: on NVIDIA). Next start." : "GLES: Automatic prefers ANGLE on NVIDIA. Switch on to prefer ANGLE on any GPU, or off for native GLES. ANGLE uses its OpenGL ES backend when Vulkan is off or unavailable. Applies at the next instance start.";
+                text: Metrics.cramped ? "ANGLE for GLES (next start)" : "GLES: Automatic prefers ANGLE on NVIDIA. Switch on to prefer ANGLE on any GPU, or off for native GLES. ANGLE uses its OpenGL ES backend when Vulkan is off or unavailable. Applies at the next instance start.";
                 style: MaterialTypography.body_medium;
                 color: MaterialPalette.on_surface_variant;
                 wrap: word-wrap;
@@ -222,7 +222,7 @@ component DomainCard {
 export component HardwarePage {
     in-out property <int> index;
     property <length> gap: MaterialStyleMetrics.spacing_16;
-    property <length> col-w: (body.width - (Metrics.cols - 1) * root.gap) / Metrics.cols;
+    property <length> col-w: (body.width - 16px - (Metrics.cols - 1) * root.gap) / Metrics.cols;
     // what the cards may take: a window with less than this per page cuts their long texts short (Metrics.cramped)
     function cramp() { Metrics.cramped = Metrics.short || body.height < 460px; }
     changed width => { root.cramp(); }
@@ -246,12 +246,11 @@ Overlay {
   x: body.absolute-position.x - holder.absolute-position.x; y: body.absolute-position.y - holder.absolute-position.y; width: body.width; height: body.height;
   
                 vertical-stretch: 1;
-                ScrollView {
+                ScrollView {  // the safety net
                     width: parent.width;
                     height: parent.height;
                     viewport-width: self.visible_width;
                     viewport-height: max(parent.height, Backend.hw-extent(root.place, root.index));
-                    init => { self.content_y = -Backend.scroll-y; }
                     Rectangle {
                         binder := BinderRow {
                             x: root.at(0).col * (root.col-w + root.gap);

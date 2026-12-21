@@ -94,7 +94,7 @@ Overlay {
                 }
                 if root.svc : ServiceList { width: min(parent.width, 840px); height: parent.height; services: root.services; current: root.view == "Autofill" ? Backend.autofill-service-setting : Backend.credential-provider-setting;
                     key: root.view == "Autofill" ? "autofill-service" : "credential-provider"; first: pager.first; count: root.per-page; }
-                if !root.rows && !root.svc : ScrollView {  // the net for a card taller than the window
+                if !root.rows && !root.svc : ScrollView {  // the safety net
                     width: min(parent.width, 840px);
                     height: parent.height;
                     viewport-width: self.visible_width;
@@ -109,7 +109,7 @@ Overlay {
                         if root.view == "Window" && root.card(0) : TextCard {
                             tight: root.tight;
                             text: "Window style of instance " + Backend.instance + ": mobile (maximized, a navigation bar with Back and Home, no title bar) or desktop (floating windows). Automatic is mobile on a phone or in a mobile shell; applied at once. A single app: apklayer settings set window-mode.<package> ...";
-                            ChoiceRow { labels: ["Automatic","Mobile","Desktop"]; values: ["","mobile","desktop"]; current: Backend.window-mode-setting; cap: Metrics.col-width; min-cell: root.tight ? 72px : 104px; chosen(v) => { Backend.set-setting("window-mode", v); } }
+                            ChoiceRow { labels: root.tight ? ["Auto","Mobile","Desktop"] : ["Automatic","Mobile","Desktop"]; values: ["","mobile","desktop"]; current: Backend.window-mode-setting; cap: Metrics.col-width; min-cell: root.tight ? 72px : 104px; chosen(v) => { Backend.set-setting("window-mode", v); } }
                         }
                         if root.view == "Window" && root.card(1) : TextCard {
                             tight: root.tight;
