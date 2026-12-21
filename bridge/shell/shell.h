@@ -48,6 +48,7 @@
  *                109 CLIPBOARD      utf8 text: the system selection changed (a text-only selection, < 60 KB)
  *                130 CLIPBOARD_RICH the same for a selection with HTML and/or an image: the body of 60; the shell wrote the files into the
  *                                   directory above, the app reads and unlinks them (HTML <= 4 MB, image <= 16 MB)
+ *                131 DROP           {i32 id, i32 x, i32 y} (pixels) + the body of 130: a drag from the desktop was dropped here
  *                108 STATE          {i32 id, i32 flags}  bit0 = window active (focused), bit1 = minimized
  *                                    (apps pause on !active, stop on minimized, resume on active)
  *                114 DMABUF_RELEASE {i32 id, buf}: the compositor is done with that dmabuf buffer (it may be drawn into again)
@@ -119,6 +120,7 @@ enum { MSG_HELLO = 1, MSG_WINDOW_CREATE, MSG_FRAME, MSG_WINDOW_DESTROY,
 #define MSG_TABLET 117        /* shell -> app: a pen's event (tablet.c) */
 #define MSG_PAD_DEVICE 119    /* shell -> app: {i32 dev, i32 added (0: removed, nothing follows), vendor, product, version, naxes, has rumble, {code, min, max, flat, value}[naxes]} utf8 name (gamepad.c) */
 #define MSG_PAD_EVENT 120     /* shell -> app: {i32 dev, {i32 evdev type, code, value}*}: EV_KEY, EV_ABS and SYN_REPORT of a gamepad, to the focused window's app */
+#define MSG_DROP 131          /* shell -> app: {i32 id, x, y px} + the body of 130: a drag and drop from the desktop was dropped on the window (clipboard.c) */
 #define MSG_POINTER_CAPTURE 20 /* app -> shell: {own window id, on}: View.requestPointerCapture (pointerlock.c) */
 #define MSG_MOUSE 121         /* shell -> app: {id, MOUSE_*, a, b, x, y}: motion: a, b = captured deltas * 100; button: a = evdev code, b = pressed, x, y px */
 enum { MOUSE_MOTION = 0, MOUSE_BUTTON = 1, MOUSE_CAPTURE_LOST = 2 /* no capture on this compositor */ };
