@@ -20,11 +20,11 @@ logs = Path(instance.LOGDIR)
 work = Path(tempfile.mkdtemp(prefix='apklayer-audioswap-'))
 SINK = 'apklayer_swap_sink'
 ENV = dict(instance.ENV, APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='400', PIPEWIRE_REMOTE='apklayer-no-server',
-    PULSE_SERVER='unix:' + str(work / 'native'), APKLAYER_AUDIO_TARGET=SINK, APKLAYER_AUDIO_TARGET_IN=SINK + '.monitor',
+    PULSE_SERVER='unix:' + str(work / 'ready'), APKLAYER_AUDIO_TARGET=SINK, APKLAYER_AUDIO_TARGET_IN=SINK + '.monitor',
     APKLAYER_JOPTS='-Dapklayer.nativemedia=true -Dapklayer.nativeaudio=true -Dapklayer.nativeparcels=true -Dapklayer.runms=120000 -Dhello.loop=1')
 ENV['APKLAYER_HOST_LIBS'] = ':'.join(ENV['APKLAYER_NATIVE'] + '/libapklayer-' + n + '.so' for n in ('hal-graphics', 'hal-media', 'audio-pipewire'))
 server = dict(os.environ, PIPEWIRE_RUNTIME_DIR=str(work), XDG_RUNTIME_DIR=str(work), PULSE_RUNTIME_PATH=str(work),
-    DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/bus')  # the second daemon's own world
+    DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(work / 'bus'))  # the second daemon's own world: a private bus (WirePlumber 0.4 exits without one)
 procs = []
 libc = ctypes.CDLL(None)
 
@@ -68,17 +68,31 @@ log_fd, work_fd = watch(logs), watch(work)
 app = None
 try:
     app = subprocess.Popen(['bin/apklayer', 'run', 'hello.nativeaaudio'], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    run(log_fd, lambda: 'playback is silent' in text('audio.log'), lambda: 'the silent output (no server yet): ' + text('audio.log')[-1500:], 90)
+    run(log_fd, lambda: 'playback is silent' in text('audio.log') and 'recording is silent' in text('audio.log'), lambda: 'the silent output (no server yet): ' + text('audio.log')[-1500:], 90)
     assert 'a sound server answers now' not in text('audio.log')
     print('stack up, playing into the silent output', flush=True)
-    for name in ('pipewire', 'wireplumber', 'pipewire-pulse'):  # WirePlumber links the streams; no D-Bus, so it leaves the desktop's devices alone
+    procs.append(subprocess.Popen(['dbus-daemon', '--session', '--nofork', '--address=' + server['DBUS_SESSION_BUS_ADDRESS']], env=server,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True))
+    run(work_fd, lambda: (work / 'bus').exists(), 'the private bus')
+    for name in ('pipewire', 'wireplumber', 'pipewire-pulse'):  # WirePlumber links the streams
         procs.append(subprocess.Popen([name], env=server, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True))
+        if name == 'pipewire': run(work_fd, lambda: (work / 'pipewire-0').exists(), 'the core socket')  # WirePlumber started before it gives up
     run(work_fd, lambda: (work / 'native').exists(), 'the pulse socket of the new server')
     ctl = ['pactl', '--server', 'unix:' + str(work / 'native')]
     created = lambda: subprocess.run(ctl + ['load-module', 'module-null-sink', 'sink_name=' + SINK, 'rate=48000', 'channels=2'],
         env=server, capture_output=True, text=True)
     sink = created()
+    for _ in range(30):  # the socket exists before pipewire-pulse answers (a "Connection failure: Timeout" on a slow host)
+        if sink.returncode == 0: break
+        time.sleep(1)
+        sink = created()
     assert sink.returncode == 0, 'the new server has no null sink: ' + sink.stderr
+    for _ in range(60):  # WirePlumber (slow to start on an old one) links only streams that appear after its policy is up: the default sink is its sign
+        if 'default.audio.sink' in subprocess.run(['pw-metadata', '-n', 'default'], env=server, capture_output=True, text=True).stdout: break
+        time.sleep(1)
+    # the HAL knows the server by "ready", a link made now: a stream opened earlier (while pipewire-pulse answered nothing, or before WirePlumber was up) blocks
+    # the HAL's module for 30 s or is never linked to the sink, and the test's window is gone
+    os.symlink(work / 'native', work / 'ready')
     recorder = subprocess.Popen(['parec', '--server', 'unix:' + str(work / 'native'), '--device=' + SINK + '.monitor', '--format=s16le', '--rate=48000',
         '--channels=2', '--latency-msec=10', '--raw'], env=server, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
     procs.append(recorder)
