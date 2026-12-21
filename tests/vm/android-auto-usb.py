@@ -7,6 +7,7 @@
   speaks AAP over the endpoints itself; the bytes are the same); the usbip session is attached again after START by the shim (usbip's virtual controller drops it
   when the gadget unbinds; a real port re-enumerates by itself).
 Needs sudo -n, the usbip tools (linux-tools-generic), libusb-1.0-0-dev and gcc, java and ffmpeg; AARE from data/downloads.json as tests/vm/android-auto.py."""
+import glob
 import hashlib
 import json
 import os
@@ -80,9 +81,11 @@ daemon = Path(ENV['APKLAYER_NATIVE']) / 'bin/apklayer-aoa'
 assert daemon.exists(), 'apklayer-aoa is not built into %s' % daemon
 
 SUDO = ['sudo', '-n']
+# Ubuntu's /usr/bin/usbip* wrappers refuse a kernel without its own linux-tools (xanmod): any installed linux-tools' binaries work
+USBIP, USBIPD = (max(glob.glob('/usr/lib/linux-tools/*/' + t), default=t) for t in ('usbip', 'usbipd'))
 for module in ('libcomposite', 'usb_f_fs', 'usbip-vudc', 'vhci-hcd'): sh(*SUDO, 'modprobe', module)
 pidfile = '/run/apklayer-aoa-test-usbipd.pid'
-if not Path(pidfile).exists(): sh(*SUDO, 'usbipd', '-D', '--device', '--pid', pidfile)
+if not Path(pidfile).exists(): sh(*SUDO, USBIPD, '-D', '--device', '--pid', pidfile)
 instance.stop()
 HUBLOG.unlink(missing_ok=True)
 cli('install', str(apk))
@@ -104,8 +107,8 @@ try:
         """One cable plugged in: the car (the probe and START need the phone's controller attached to the host side first), then the attach offer
         (a dialog as UsbConfirmActivity) answered: the hub starts AARE's UsbAccessoryActivity with the permission, which opens the accessory."""
         global carp
-        sh(*SUDO, 'usbip', 'attach', '-r', '127.0.0.1', '-d', 'usbip-vudc.0')
-        carp = subprocess.Popen(SUDO + ['env', 'AOA_CAR_USBIP=1', str(car), str(PORT)], stdout=open(carlog, 'w'), stderr=subprocess.STDOUT, start_new_session=True)
+        sh(*SUDO, USBIP, 'attach', '-r', '127.0.0.1', '-d', 'usbip-vudc.0')
+        carp = subprocess.Popen(SUDO + ['env', 'AOA_CAR_USBIP=' + USBIP, str(car), str(PORT)], stdout=open(carlog, 'w'), stderr=subprocess.STDOUT, start_new_session=True)
         wait(lambda: 'accessory 18d1:2d00 attached' in carlog.read_text(), 40, 'the car sees the accessory 18d1:2d00')
         text = carlog.read_text()
         assert 'AOA protocol 2' in text and 'strings and START sent' in text, text
@@ -135,7 +138,7 @@ try:
     def unplug():
         subprocess.run(SUDO + ['kill', '--', '-%d' % carp.pid], capture_output=True)
         carp.wait()
-        subprocess.run(SUDO + ['sh', '-c', 'for p in $(usbip port | sed -n "s/^Port \\([0-9]*\\):.*/\\1/p"); do usbip detach -p $p; done'], capture_output=True)
+        subprocess.run(SUDO + ['sh', '-c', 'for p in $(%s port | sed -n "s/^Port \\([0-9]*\\):.*/\\1/p"); do %s detach -p $p; done' % (USBIP, USBIP)], capture_output=True)
         cli('car', 'usb', 'off')
         wait(lambda: not SOCK.exists(), 10, 'the daemon ended')
         cli('car', 'usb', 'on')
@@ -186,5 +189,5 @@ finally:
     instance.stop()
     if app is not None and app.poll() is None: os.killpg(app.pid, signal.SIGKILL)
     if app is not None: app.wait()
-    subprocess.run(SUDO + ['sh', '-c', 'for p in $(usbip port | sed -n "s/^Port \\([0-9]*\\):.*/\\1/p"); do usbip detach -p $p; done'], capture_output=True)
+    subprocess.run(SUDO + ['sh', '-c', 'for p in $(%s port | sed -n "s/^Port \\([0-9]*\\):.*/\\1/p"); do %s detach -p $p; done' % (USBIP, USBIP)], capture_output=True)
     shutil.rmtree(hu_dir, ignore_errors=True)

@@ -11,10 +11,13 @@ endif
 if gfxstream != ''
   gfx_build = meson.current_build_dir() / 'gfxstream-build'
   # -Dx86_64_level's flags (../../../../meson.build): global arguments do not reach this build of its own
-  march_opts = march.length() > 0 ? '"-Dc_args=@0@" "-Dcpp_args=@0@" '.format(' '.join(march)) : ''
+  # GLM_FORCE_CTOR_INIT: the translator's matrices are glm::mat4(); gfxstream takes the host's GLM where there is one (libglm-dev), and
+  # that one's default constructor leaves them zero (nothing is drawn) without it
+  glm_init = '-DGLM_FORCE_CTOR_INIT'
+  march_opts = march.length() > 0 ? '"-Dc_args=@0@" "-Dcpp_args=@0@ @1@" '.format(' '.join(march), glm_init) : ''
   # decoders: gles alone leaves gfxstream's inc_renderdoc_external undefined; nothing of the Vulkan decoder is built
   gfx_lib = custom_target('gfxstream-gles1.ld', output: 'gfxstream-gles1.ld',
-    command: ['sh', '-c', 'set -e; b="$1" src="$2" out="$3"; shift 3; [ -f "$b/build.ninja" ] || meson setup "$b" "$src" -Dgfxstream-build=host ' +
+    command: ['sh', '-c', 'set -e; b="$1" src="$2" out="$3"; shift 3; [ -f "$b/build.ninja" ] || CXXFLAGS="${CXXFLAGS:-} ' + glm_init + '" meson setup "$b" "$src" -Dgfxstream-build=host ' +
       '-Ddecoders=gles,vulkan -Dbuildtype=release ' + march_opts + '>/dev/null; ninja -C "$b" "$@"; ' +
       'echo "GROUP ( $(for a; do printf "%s " "$b/$a"; done))" > "$out"', 'sh', gfx_build, gfxstream, '@OUTPUT@',
       'host/gl/glestranslator/gles_cm/libglescm_translator.a', 'host/gl/OpenGLESDispatch/libgl_openglesdispatch.a',

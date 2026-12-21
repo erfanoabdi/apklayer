@@ -65,7 +65,8 @@ int main(int argc, char **argv) {
     // the device goes and comes back. A real port re-enumerates by itself; usbip's virtual controller (the test host's only UDC) drops its session
     // when the gadget unbinds, so with AOA_CAR_USBIP the shim attaches again, as a person would plug the cable
     for (int tries = 0; tries < 100 && !h; tries++) {
-        if (getenv("AOA_CAR_USBIP")) { if (system("usbip attach -r 127.0.0.1 -d usbip-vudc.0 >/dev/null 2>&1") == 0) usleep(300000); }
+        const char *usbip = getenv("AOA_CAR_USBIP");  /* the usbip tool's path */
+        if (usbip) { char cmd[512]; snprintf(cmd, sizeof cmd, "%s attach -r 127.0.0.1 -d usbip-vudc.0 >/dev/null 2>&1", usbip); if (system(cmd) == 0) usleep(300000); }
         if (!(h = find(0x18d1, 0x2d00))) usleep(100000);
     }
     if (!h) { fprintf(stderr, "car: no accessory 18d1:2d00 after START\n"); return 1; }

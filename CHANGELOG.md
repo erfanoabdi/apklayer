@@ -1,3 +1,8 @@
+## 2026-12-21: gles1 and the hub's dialogs on the MacBook (x86_64, KDE)
+- gles1 / gpu-multi: nothing was drawn because every translator matrix was zero. gfxstream takes the host's GLM when installed (libglm-dev 0.9.9), whose `glm::mat4()` is not the identity; built with `GLM_FORCE_CTOR_INIT`. An existing `gfxstream-build` dir keeps the old flags (fresh build dir needed). PASS on the MacBook.
+- permissions / USB attach offer: not test input. Under KDE's server-side decorations the shell drew its desktop navigation bar over the hub's dialogs, covering the buttons (real clicks too); the dialog now turns it off. `permissions` PASS.
+- Tests: the usbip tools of any installed linux-tools (the Ubuntu wrappers fail on a xanmod kernel); `aoa-gadget` PASS. android-auto-usb gets past the offer, fails at AARE's trust step; hello.encsurface still short (docs/PLAN.md).
+
 ## 2026-12-21: the desktop input method's candidate window sits at the text cursor
 - The host sends the field's insertion marker (CursorAnchorInfo) to the shell, which sends `zwp_text_input_v3.set_cursor_rectangle` (buffer pixels back to surface logical). A TextView is asked with `getCursorAnchorInfo` each turn (its Editor's own notifier needs system_server's input session); a WebView through `requestCursorUpdates`, its report taken in `ImeShadow.updateCursorAnchorInfo`.
 - Tests: `input` (ime-fields), `input-lang`, `webview-input` (UTM); `input-desktop` on the MacBook (KWin 5.27, 150 %, fcitx5 pinyin) asserts the request on the wire (WAYLAND_DEBUG), and a screenshot showed the candidates right under "ni hao".

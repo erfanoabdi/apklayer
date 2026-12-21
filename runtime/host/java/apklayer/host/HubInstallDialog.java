@@ -27,7 +27,7 @@ import java.util.List;
  */
 final class HubInstallDialog {
     static final String CLIENT = "apklayer.installer";
-    private static final int HELLO = 1, WINDOW_CREATE = 2, FRAME = 3, WINDOW_DESTROY = 4, TEXT_INPUT = 6, INPUT = 101, CLOSE = 103, KEY = 105, CONFIGURE = 107, IME = 110, TOUCH = 111;
+    private static final int HELLO = 1, WINDOW_CREATE = 2, FRAME = 3, WINDOW_DESTROY = 4, TEXT_INPUT = 6, INPUT = 101, CLOSE = 103, KEY = 105, CONFIGURE = 107, IME = 110, TOUCH = 111, WINDOW_MODE = 15;
     private static final int W = 440, H = 200, FIELD = 56, KEYCODE_BACK = 4, KEYCODE_ESCAPE = 111, KEYCODE_ENTER = 66, KEYCODE_DEL = 67, KEYCODE_NUMPAD_ENTER = 160;
     private static final int HEADING = 0xFF1C1B1F, BODY = 0xFF49454F, ACCENT = 0xFF6750A4;
     private static int windows;
@@ -87,6 +87,8 @@ final class HubInstallDialog {
             OPEN.put(Thread.currentThread(), channel);
             byte[] name = CLIENT.getBytes(StandardCharsets.UTF_8);
             send(channel, HELLO, buf(4 + name.length).putInt((int) ProcessHandle.current().pid()).put(name));
+            // no navigation bar: a desktop window under the compositor's title bar (KDE) would get one, drawn over the dialog's buttons
+            send(channel, WINDOW_MODE, buf(12).putInt(1).putInt(0).putInt(2));  // {window, auto, navbar off}
             Layout shown = show(channel, file, shm, heading, desktop(q, secret), null);
             if (secret != null) send(channel, TEXT_INPUT, buf(8).putInt(1).putInt(1));  // the input method (an on-screen keyboard on a phone) types into the field
             int answer = -1;
