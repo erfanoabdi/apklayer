@@ -26,6 +26,8 @@ final class HostTextBridge {
         if (editor != imeField) {
             imeField = editor;
             surrounding = "";
+            cursor = "";
+            monitored = null;
             ic = null;
             EditorInfo info = icInfo;
             info.inputType = info.imeOptions = 0;
@@ -35,6 +37,46 @@ final class HostTextBridge {
                 System.out.println("[apklayer] text input " + (editor != null ? "on, type 0x" + Integer.toHexString(info.inputType) + " options 0x" + Integer.toHexString(info.imeOptions) : "off"));
         }
         followSurrounding();
+        followCursor();
+    }
+
+    private String cursor = "";   // the cursor rectangle as last sent (sendCursor)
+    private android.view.inputmethod.InputConnection monitored;  // the non-TextView field's connection asked for cursor updates
+    private final android.view.inputmethod.CursorAnchorInfo.Builder anchor = new android.view.inputmethod.CursorAnchorInfo.Builder();
+    private final android.graphics.Matrix toScreen = new android.graphics.Matrix();
+
+    /** The text cursor, for the desktop input method's candidate window. A TextView is asked for its CursorAnchorInfo each turn (its Editor's
+     * own notifier needs system_server's input session); a WebView is asked once to report it (ImeShadow.updateCursorAnchorInfo). */
+    private void followCursor() {
+        if (imeField instanceof android.widget.TextView tv) {
+            android.view.inputmethod.CursorAnchorInfo info = ReflectionHelpers.callInstanceMethod(android.widget.TextView.class, tv, "getCursorAnchorInfo",
+                    ReflectionHelpers.ClassParameter.from(int.class, android.view.inputmethod.InputConnection.CURSOR_UPDATE_FILTER_INSERTION_MARKER),
+                    ReflectionHelpers.ClassParameter.from(android.view.inputmethod.CursorAnchorInfo.Builder.class, anchor),
+                    ReflectionHelpers.ClassParameter.from(android.graphics.Matrix.class, toScreen));
+            if (info != null) sendCursor(info);
+        } else if (imeField != null) {
+            android.view.inputmethod.InputConnection ic = connection(imeField);
+            if (ic == null || ic == monitored) return;
+            monitored = ic;
+            Runnable ask = () -> ic.requestCursorUpdates(android.view.inputmethod.InputConnection.CURSOR_UPDATE_IMMEDIATE
+                    | android.view.inputmethod.InputConnection.CURSOR_UPDATE_MONITOR);
+            android.os.Handler handler = ic.getHandler();
+            if (handler == null || handler.getLooper() == android.os.Looper.myLooper()) ask.run();
+            else handler.post(ask);
+        }
+    }
+
+    /** The insertion marker in screen pixels (the coordinates input arrives in) to the shell, when it moved. */
+    private void sendCursor(android.view.inputmethod.CursorAnchorInfo info) {
+        float x = info.getInsertionMarkerHorizontal(), top = info.getInsertionMarkerTop(), bottom = info.getInsertionMarkerBottom();
+        if (Float.isNaN(x) || Float.isNaN(top) || Float.isNaN(bottom)) return;
+        float[] p = {x, top, x, bottom};
+        info.getMatrix().mapPoints(p);
+        String state = Math.round(p[0]) + "," + Math.round(p[1]) + "," + Math.round(p[3]);
+        if (state.equals(cursor) || shell == null) return;
+        cursor = state;
+        shell.sendCursor(Math.round(p[0]), Math.round(p[1]), Math.round(p[3]));
+        if (Boolean.getBoolean("apklayer.debugkeys")) System.out.println("[apklayer] text cursor " + state);
     }
 
     /** The focused field's text around the cursor and its selection, when they change: the phones' keyboards (Maliit) need them for Backspace
@@ -90,6 +132,7 @@ final class HostTextBridge {
     /** InputMethodManager.showSoftInput (TextView's tap in a focused field, or the app's own call): the shell shows a keyboard the user closed again;
      * hideSoftInputFromWindow (ImeShadow): the shell hides it, the field keeps focus. */
     void followShowRequests() {
+        ImeShadow.bridge = this;
         Shadows.shadowOf(RuntimeEnvironment.getApplication().getSystemService(InputMethodManager.class)).setSoftInputVisibilityHandler(visible -> {
             ReflectionHelpers.setStaticField(ShadowInputMethodManager.class, "softInputVisible", false);  // the shadow reports changes only: every call counts
             if (shell == null || imeField == null) return;
@@ -102,6 +145,17 @@ final class HostTextBridge {
      * shortcut: any window token hides it (Android ignores a token of a window that is not the served one); check the token if an app needs it */
     @org.robolectric.annotation.Implements(value = InputMethodManager.class, isInAndroidSdk = false)
     public static final class ImeShadow extends ShadowInputMethodManager {
+        static HostTextBridge bridge;
+
+        /** A WebView's report (Chromium, asked by followCursor), on the thread its InputConnection names. */
+        @org.robolectric.annotation.Implementation
+        protected void updateCursorAnchorInfo(View view, android.view.inputmethod.CursorAnchorInfo info) {
+            HostTextBridge b = bridge;
+            if (b != null && info != null) new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                if (view == b.imeField && !(view instanceof android.widget.TextView)) b.sendCursor(info);
+            });
+        }
+
         /** restartInput: the field's connection is made again, as the IMM does (Chromium: the page moved focus to another field) */
         @org.robolectric.annotation.Implementation
         @Override protected void restartInput(View view) {

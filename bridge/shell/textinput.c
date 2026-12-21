@@ -110,6 +110,25 @@ void text_input_kind(const struct window *w, uint32_t *hint, uint32_t *purpose)
     }
 }
 
+/* The cursor rectangle in the surface's logical coordinates (the title bar is a subsurface above it): window_px backwards. */
+static void cursor_rectangle(const struct window *w)
+{
+    if (w->cur_bottom <= w->cur_top || w->w <= 0 || w->shown_lw <= 0) return;
+    int x = (int)((long)w->cur_x * w->shown_lw / w->w), y = (int)((long)w->cur_top * w->shown_lw / w->w);
+    int h = (int)((long)w->cur_bottom * w->shown_lw / w->w) - y;
+    if (w == ime_window) zwp_text_input_v3_set_cursor_rectangle(text_input, x, y, 1, h);
+    if (debug_input) fprintf(stderr, "[shell] text input cursor rectangle %d,%d 1x%d%s\n", x, y, h, w == ime_window ? "" : " (not forwarded: no input focus)");
+}
+
+void text_input_cursor(struct window *w, int x, int top, int bottom)
+{
+    w->cur_x = x; w->cur_top = top; w->cur_bottom = bottom;
+    cursor_rectangle(w);
+    if (!text_input || w != ime_window) return;
+    zwp_text_input_v3_commit(text_input);
+    ti_serial++;
+}
+
 static void apply_enabled(void)
 {
     if (!text_input) return;
@@ -120,6 +139,7 @@ static void apply_enabled(void)
         text_input_kind(entered_window, &hint, &purpose);
         zwp_text_input_v3_enable(text_input);
         zwp_text_input_v3_set_content_type(text_input, hint, purpose);
+        cursor_rectangle(ime_window);  /* enable reset it */
     } else zwp_text_input_v3_disable(text_input);
     zwp_text_input_v3_commit(text_input);
     ti_serial++;
@@ -165,6 +185,7 @@ void text_input_enable(struct window *w, int enable)
     }
     w->text_input_enabled = enable;
     w->ime_hidden = 0;
+    w->cur_bottom = 0;  /* the last field's cursor; this one's follows */
     if (!text_mgr) { maliit_enable(w, enable); return; }
     if (!seat) return;
     if (!text_input) {

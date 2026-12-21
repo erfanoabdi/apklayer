@@ -4,6 +4,7 @@ shows Chromium's selection toolbar (a FLAG_NOT_FOCUSABLE PopupWindow); keys and 
 One step per scripted tick (the app's clock: ticks queued while the app was busy come at once), each once its precondition holds; a release
 comes a second after its press (a long press)."""
 import os
+import re
 from pathlib import Path
 import selectors
 import signal
@@ -68,7 +69,10 @@ try:
     shell_log = (Path(instance.LOGDIR) / 'shell.log').read_text(errors='replace')
     assert '[shell] text input surrounding cursor 3 anchor 3 of 3 bytes' in shell_log, 'no WebView surrounding text in the shell log:\n' + '\n'.join(
         l for l in shell_log.splitlines() if 'surrounding' in l)
-    print('PASS keys and IME text in a WebView text field during a long press selection toolbar', flush=True)
+    rects = [tuple(map(int, r)) for r in re.findall(r'text input cursor rectangle (\d+),(\d+) 1x(\d+)', shell_log)]
+    assert any(x < 480 and y <= 224 <= y + h for x, y, h in rects), 'no WebView cursor rectangle on the text (centred under the 48 px action bar): %s' % rects
+    print('CURSOR RECTANGLE %s' % rects[-3:], flush=True)
+    print('PASS text cursor, keys and IME text in a WebView text field during a long press selection toolbar', flush=True)
 finally:
     instance.stop()
     if app.poll() is None: os.killpg(app.pid, signal.SIGKILL)

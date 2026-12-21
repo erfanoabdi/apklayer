@@ -192,6 +192,7 @@ struct window {
     int text_input_enabled;
     char *sur_text;              /* the field's text as the host last reported it, with the cursor's byte offset: converts delete_surrounding_text (kept while the window has no input focus) */
     size_t sur_cursor;
+    int cur_x, cur_top, cur_bottom; /* the text cursor in the app's pixels (bottom 0: not reported yet) */
     int ime_hidden;              /* the app asked to hide the keyboard (hideSoftInputFromWindow): text-input-v3 disabled until a show or a new field */
     int input_type, ime_options; /* the focused field's EditorInfo (MSG_TEXT_INPUT): the keyboard's layout and Enter key */
     int ime_px;                 /* app pixels the host's on-screen keyboard covers at the bottom (maliit.c): the app's IME inset (CONFIGURE) */
@@ -336,6 +337,7 @@ void maliit_dispatch(struct pollfd *p);
 void maliit_enable(struct window *w, int enable);  /* maliit.c: the host keyboard without zwp_text_input_v3 (enable 2: show it again, 4: hide it) */
 void maliit_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);  /* the field's text around the cursor */
 void text_input_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);  /* textinput.c: set_surrounding_text */
+void text_input_cursor(struct window *w, int x, int top, int bottom);  /* textinput.c: set_cursor_rectangle */
 void text_input_send(struct window *w, int before, int after, const char *commit, const char *preedit);  /* textinput.c: one MSG_IME */
 void client_flush(struct client *c);  /* client.c: send what waits in the client's queue */
 int send_msg(struct client *c, uint32_t type, const int32_t *v, int n);  /* client.c */

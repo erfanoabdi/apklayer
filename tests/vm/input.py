@@ -131,7 +131,7 @@ try:
         assert engine.stdout.readline().strip() == b'ENGINE ready'
         selector.register(engine.stdout, selectors.EVENT_READ, 'engine')
         pending['engine'] = b''
-    app = subprocess.Popen(['bin/apklayer', 'run', 'hello.input'], env=ENV,
+    app = subprocess.Popen(['bin/apklayer', 'run', 'hello.input'], env=dict(ENV, WAYLAND_DEBUG='client'),
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     children.append(app)
     selector.register(app.stdout, selectors.EVENT_READ, 'app')
@@ -212,6 +212,10 @@ try:
     assert len(checks) == (5 if ime or pinyin else 4), checks
     shell = Path(LOGDIR + '/shell.log').read_text(errors='replace')
     assert '[shell] text input enabled' in shell, 'proxied field did not enable text-input-v3'
+    if ime or pinyin:  # WAYLAND_DEBUG: the request on the wire, inside the upper field (content y 96)
+        rects = [tuple(map(int, r)) for r in re.findall(r'zwp_text_input_v3[#@]\d+\.set_cursor_rectangle\((-?\d+), (-?\d+), (\d+), (\d+)\)', shell)]
+        assert any(y <= 96 <= y + h and 0 <= x < 480 for x, y, w, h in rects), 'no cursor rectangle at the text field: %s' % rects
+        print('CURSOR RECTANGLE %s' % (rects[-4:],), flush=True)
     print('PASS real typing, host/app clipboard, 20KB transfer' + (' and IBus preedit/commit' if ime else ' and fcitx5 pinyin' if pinyin else ' (IME skipped)') + ' through proxy', flush=True)
 finally:
     if pinyin:
