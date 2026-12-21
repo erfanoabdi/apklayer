@@ -4,6 +4,9 @@
 - The navigation rail is 96 dp wide (the pages' width was computed with 96 but the layout gave the rail a share of the spare room: chips and segmented rows ran past the right edge at 800x600). Settings' Data cards sit under their Data/Options row. 320 dp: the three filter chips fit, Upscale choices keep their names.
 - tests: manager/tests/ui.sh clicks Window before On (the navbar row is under the Window tab); it passes fully. Group padnav not run: the VM's prebuilts are behind the lock file.
 - Checked every page and app section at 320x568 ... 3840x2160 (Xvfb, software renderer, UTM, contact sheets).
+## 2026-12-21: X11 1.2 MB clipboard PNG: not a 12to11 or shell bug
+- MacBook. Private rootful Xwayland + 12to11: 200 KB, 1.2 MB and 3 MB PNGs from xclip reach hello.clip with the right sha1. KDE session: fails, and fails the same with no 12to11 (`xclip -o -t TARGETS` hangs on the owner; docs/X11.md). No patch.
+- x11.py asserts the large PNG again (INFO only with APKLAYER_X11_DESKTOP=1); the group itself was not run (no Xvfb/openbox on that host).
 
 ## 2026-12-21: manager, no scrolls (round 4): ScrollView back as a safety net
 - ScrollView restored on the app detail, Settings, Properties and Hardware pages (scrollbar only when a page is taller than the window: huge fonts, long translations); paging keeps it from triggering at the 9 test sizes. Hardware columns are 16 dp narrower so the scrollbar's room does not cut the cards' right border.
