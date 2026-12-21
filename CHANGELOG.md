@@ -3,6 +3,10 @@
 - `apklayer car usb on|off` in a terminal asks for the sudo password (`sudo -v`); not run on the phone. No sudo-less route (owner: sudo is fine).
 - Wireless on hardware: see docs/ANDROID-AUTO.md "Wireless on a real phone". `aaw_wpp.py` split out of `aaw_car.py` (group `android-auto-wireless` not rerun).
 
+## 2026-12-22: sandbox: a11y group for the sandboxed app
+- The reported `atspi` Socket.Embed failure with APKLAYER_SANDBOX=1 did not reproduce (Parallels, own tree): 5 passes, one of them after group sandbox. No code change; the cause of the earlier failure is unknown.
+- New optional group `a11y-sandbox` (needs tools/host-setup/sandbox.sh once).
+
 ## 2026-12-21: manager, last polish: bottom border, zoom on big windows, rail width
 - The 8 px lost at the bottom of every page: Material's ScrollView always reserves room for a horizontal bar (flickable.height = height - 8); the safety-net ScrollViews have no horizontal bar now, so a card placed by its measured height is no longer cut (Hardware, 1280x800).
 - Zoom: a window bigger than 1920x1080 dp scales (Backend.window-size -> main.cpp: scale factor = desktop scale x min(w/1920, h/1080), 1..3; base = the scale the system set, so a 200 % desktop is not scaled twice). 2560x1440 -> 1.33, 3840x2160 -> 2. Done in a 1 ms timer: inside the first property change the first frame's texts kept the old size. `APKLAYER_ZOOM_DEBUG=1` prints it.
