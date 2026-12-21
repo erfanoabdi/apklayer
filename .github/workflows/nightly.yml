@@ -1,5 +1,5 @@
 # Nightly builds (docs/RELEASES.md "Nightly builds"): main's packages as one GitHub pre-release, tag `nightly`, replaced each time.
-# Hand-triggered only (workflow_dispatch): run it from the Actions tab or `gh workflow run nightly.yml`; the nightly cron was dropped (owner, 2026-12-16).
+# Pull requests to main build the packages only (no publish). Publishing is hand-triggered only (workflow_dispatch): run it from the Actions tab or `gh workflow run nightly.yml`; the nightly cron was dropped (owner, 2026-12-16).
 # The debs, the Arch package, the Fedora RPMs (deb.yml, arch.yml, fedora.yml, as release.yml) and, for a runtime version not released yet, its
 # bundles (tools/release/nightly-prebuilts.py: a released version's content changed fails the nightly);
 # not Flatpak, Sailfish or the click. Version <last release>+git<date>.<commit> (after that release, before the next). Not in releases.json: the
@@ -8,6 +8,8 @@
 name: nightly
 
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       force:
@@ -18,7 +20,7 @@ on:
 permissions:
   contents: read
 
-concurrency: {group: nightly, cancel-in-progress: false}
+concurrency: {group: 'nightly-${{ github.ref }}', cancel-in-progress: false}
 
 jobs:
   prep:
@@ -95,7 +97,7 @@ jobs:
   publish:
     needs: [prep, deb, arch, fedora, bundle]
     # the debs (and the bundles, when the runtime is new) make a nightly; the Arch package and the Fedora RPMs join it when their jobs succeeded
-    if: ${{ !cancelled() && needs.prep.outputs.build == 'true' && needs.deb.result == 'success' && (needs.bundle.result == 'success' || needs.bundle.result == 'skipped') }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.prep.outputs.build == 'true' && needs.deb.result == 'success' && (needs.bundle.result == 'success' || needs.bundle.result == 'skipped') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
