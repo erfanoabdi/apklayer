@@ -22,7 +22,7 @@ missing = [t for t in ([] if EXT else ['Xvfb', 'openbox']) + ['12to11', 'xdotool
 if missing or subprocess.run([sys.executable, '-c', 'import gi'], capture_output=True).returncode:
     sys.exit('SKIP needs ' + ' '.join(missing or ['python3-gi']))
 DISP = EXT or ':%d' % (60 + os.getpid() % 30)
-XENV = dict(os.environ, DISPLAY=DISP, GDK_BACKEND='x11', GTK_MODULES='', NO_AT_BRIDGE='1')
+XENV = dict(os.environ, DISPLAY=DISP, GDK_BACKEND='x11', GDK_SCALE='1', GTK_MODULES='', NO_AT_BRIDGE='1')
 instance.ENV.pop('WAYLAND_DISPLAY', None)
 instance.ENV.update(DISPLAY=DISP, APKLAYER_BACKEND='auto', APKLAYER_NESTED='12to11', RENDERER='picture')  # no DRI3 on Xvfb: wl_shm (docs/X11.md)
 ENV = dict(instance.ENV, APKLAYER_RUNTIME_DEBUG='1', APKLAYER_DEBUG_INPUT='1', APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600',
@@ -66,13 +66,15 @@ def log():
     return SHELL_LOG.read_text(errors='replace') if SHELL_LOG.exists() else ''
 
 
-def drag(box, tx, ty, expect):
-    """From the source's box (0 text, 1 file, 2 png) to (tx, ty) of the app's window; then a line of the app containing `expect`."""
+def drag(box, down, expect):
+    """From the source's box (0 text, 1 file, 2 png) into the app's window, `down` its height; then a line of the app containing `expect`."""
     enters, mark = log().count('dnd enter'), len(seen)
-    cx, cy = geometry(win)[:2]
-    x('xdotool', 'mousemove', '1000', str(150 + 100 * box), 'mousedown', '1')
+    ax, ay, aw, ah = geometry(win)
+    sx, sy, sw, sh = geometry(source)
+    fx, fy, tx, ty = sx + sw // 2, sy + sh * (2 * box + 1) // 6, ax + aw // 2, ay + int(ah * down)
+    x('xdotool', 'mousemove', str(fx), str(fy), 'mousedown', '1')
     for i in range(1, 9):  # XDND needs motion: the source starts the drag past a threshold
-        x('xdotool', 'mousemove', str(1000 + (cx + tx - 1000) * i // 8), str(150 + 100 * box + (cy + ty - 150 - 100 * box) * i // 8))
+        x('xdotool', 'mousemove', str(fx + (tx - fx) * i // 8), str(fy + (ty - fy) * i // 8))
         time.sleep(0.05)
     try:
         def over():
@@ -103,16 +105,22 @@ try:
     image = tmp / 'image.png'
     image.write_bytes(png())
     procs.append(subprocess.Popen([sys.executable, 'tests/vm/dnd-source.py', str(data), str(image)], env=XENV))
-    until('the drag source window', lambda: x('xdotool', 'search', '--onlyvisible', '--pid', str(procs[-1].pid)).split())
+    def source_window():
+        return x('xdotool', 'search', '--onlyvisible', '--pid', str(procs[-1].pid)).split()
+    until('the drag source window', source_window)
+    source = source_window()[0]
+    ax, ay, aw, ah = geometry(win)
+    x('xdotool', 'windowmove', '--sync', source, str(ax + aw + 100), str(ay + 100))  # beside the app, whatever the desktop's scale
+    x('xdotool', 'windowraise', source)
     time.sleep(1)
-    drag(0, 240, 150, 'item 0 text=dragged text')
+    drag(0, 0.25, 'item 0 text=dragged text')
     print('PASS desktop text -> OnDragListener', flush=True)
-    drag(1, 240, 150, 'len=70000 sha=' + hashlib.sha1(data.read_bytes()).hexdigest())
+    drag(1, 0.25, 'len=70000 sha=' + hashlib.sha1(data.read_bytes()).hexdigest())
     print('PASS desktop file -> content Uri with the same bytes', flush=True)
     b = image.read_bytes()
-    drag(2, 240, 150, 'type=image/png len=%d sha=%s' % (len(b), hashlib.sha1(b).hexdigest()))
+    drag(2, 0.25, 'type=image/png len=%d sha=%s' % (len(b), hashlib.sha1(b).hexdigest()))
     print('PASS desktop PNG -> content Uri with the same bytes', flush=True)
-    drag(0, 240, 450, '[hello-drop] edit=dragged text')
+    drag(0, 0.75, '[hello-drop] edit=dragged text')
     print('PASS desktop text -> EditText (no listener)', flush=True)
 finally:
     instance.stop()

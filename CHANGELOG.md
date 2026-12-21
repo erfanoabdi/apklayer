@@ -1,3 +1,7 @@
+## 2026-12-21: drag and drop from the desktop into app windows
+- `wl_data_device` enter/drop (bridge/shell/clipboard.c) reuse the clipboard's reader (text, HTML, image, uri-list; files copied in); the shell answers COPY only and sends MSG_DROP 131; the host (HostDrop.java, HostClipboard.read shared with the selection) dispatches DRAG_STARTED, LOCATION, DROP, ENDED at the drop point. A drop is read apart from the selection: selection changes and focus pushes wait for it.
+- Test: group `dnd` (tests/vm/dnd.py, hello-drop): GTK3 X11 source, xdotool, 12to11's XDND. MacBook KDE X11 (private tree, flock, session unlocked, no sound): text, file (70000 bytes, same sha1), PNG on an OnDragListener, text into an EditText: all PASS. Clipboard X text and image -> app still pass there (12to11). Not run: clipboard-rich (needs wl-copy), Parallels (no 12to11 or build there), weston's x11 backend (no XDND). The MacBook prebuilts copy was behind the lock for libapklayer_egl and vulkan.apklayer (the prebuilts branch has no newer ones); unrelated to this change.
+
 ## 2026-12-21: haydn camera capture and device codecs
 - Build log (server `aer_erfan_ubuntu`, `gsi_arm64 userdebug`, `flock -n ~/los24-build.lock m libapklayer_cameraserver`, incremental, nothing removed): HidlCamera3Device.cpp patch (patches/aosp/frameworks/av 0009), log `~/los24-build-uthaydn4.log`.
 - Build log (same, `m libapklayer_cameraserver libcodec2_client`, log `~/los24-build-uthaydn5.log`, completed): the server's frameworks/av had only 0008; 0001-0007 applied first, so both libs carry them.

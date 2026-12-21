@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tests/vm/dnd.py's drag source on X11 (XDND, which 12to11 turns into Wayland drag and drop): one undecorated window at (900, 100), three 200x100
+"""tests/vm/dnd.py's drag source on X11 (XDND, which 12to11 turns into Wayland drag and drop): one undecorated window (dnd.py places it), three 200x100
 boxes to drag from: text, a file (text/uri-list), a PNG (image/png). Arguments: the file, the PNG. No sound: event sounds off."""
 import sys
 from pathlib import Path
@@ -34,7 +34,6 @@ for kind in ('text', 'file', 'png'):
     else: box.drag_source_set_target_list(Gtk.TargetList.new([Gtk.TargetEntry.new('image/png', 0, 0)]))
     box.connect('drag-data-get', data, kind)
     boxes.add(box)
-window.move(900, 100)
 window.show_all()
 GLib.timeout_add_seconds(150, Gtk.main_quit)  # never left behind
 Gtk.main()
