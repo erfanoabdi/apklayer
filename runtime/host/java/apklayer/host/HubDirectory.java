@@ -58,6 +58,7 @@ final class HubDirectory extends Binder {
     private final HubGnss gnss = new HubGnss(this);
     private final HubCallAudio callAudio;
     final HubUsb usb;
+    final HubUsbAccessory accessory;
     final HubVolumes volumes = new HubVolumes(this);
     private final HubPermissionPrompt permissionPrompt;
     private final Map<String, Process> appProcesses = new HashMap<>();
@@ -84,6 +85,7 @@ final class HubDirectory extends Binder {
         vpn = new HubVpn(this, packages);
         installer = new HubInstaller(this, packages, pendingIntents, Path.of(System.getProperty("apklayer.storage")).getParent());
         usb = new HubUsb(this, packages, apps);
+        accessory = new HubUsbAccessory(this, packages, apps);
         permissionPrompt = new HubPermissionPrompt(packages);
         callAudio = new HubCallAudio(packages, this);
         scheduler.restoreJobs();
@@ -692,6 +694,16 @@ final class HubDirectory extends Binder {
             case HubProtocol.USB_PERMISSION -> {
                 Peer caller = caller(); String device = request.readString(); boolean ask = request.readBoolean(); request.enforceNoDataAvail();
                 reply.writeNoException(); reply.writeBoolean(usb.permission(caller.name(), device, ask)); return true;
+            }
+            case HubProtocol.USB_ACCESSORY -> {
+                Peer caller = caller(); String op = request.readString(); boolean ask = request.readBoolean(); request.enforceNoDataAvail();
+                reply.writeNoException();
+                switch (op) {
+                    case "get" -> { String[] strings = accessory.get(); reply.writeInt(strings == null ? 0 : 1); if (strings != null) reply.writeStringArray(strings); }
+                    case "permission" -> reply.writeBoolean(accessory.permission(caller.name(), ask));
+                    default -> reply.writeTypedObject(accessory.open(caller.name()), android.os.Parcelable.PARCELABLE_WRITE_RETURN_VALUE);
+                }
+                return true;
             }
             case HubProtocol.USB_OPEN -> {
                 Peer caller = caller(); String device = request.readString(); request.enforceNoDataAvail();

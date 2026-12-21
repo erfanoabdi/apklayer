@@ -1,21 +1,53 @@
 #include "manage.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <csignal>
+#include <cstdlib>
 #include <ctime>
+#include <unistd.h>
 
 namespace apklayer {
 
 // `apklayer car on|off|status | driving on|off | density <100..200> | night on|off|auto | launcher [category]` (docs/CAR.md): car mode is the
 // instance's settings (car, driving, car-density, night), which the hub applies (HubHostSettings), so everything here is a settings call or a listing.
+// `car usb on [--udc NAME] [--take] | off | status`: the wired Android Auto transport (docs/ANDROID-AUTO.md "Wired"): bridge/aoa/apklayer-aoa as root (sudo -n; a
+// phone's own session runs the CLI as root already), its socket the instance's hub connects to (HubUsbAccessory).
+static int carUsb(const Layout& l, const Instance& inst, const std::vector<std::string>& args) {
+    std::string sock = join(l.runtimeHome, "apklayer-aoa-" + inst.id + ".sock"), pidfile = sock + ".pid", log = join(inst.root, "aoa.log");
+    const std::string usage = "car usb on [--udc NAME] [--take] | off | status";
+    auto pid = [&]() -> int { int p = atoi(readFile(pidfile).value_or("0").c_str()); return p > 0 && (kill(p, 0) == 0 || errno == EPERM) ? p : 0; };
+    std::string sudo = geteuid() == 0 ? "" : "sudo -n ";
+    if (args.empty()) die(usage);
+    if (args[0] == "status") { printf("car-usb\t%s\n", pid() ? "on" : "off"); return 0; }
+    if (args[0] == "off" && args.size() == 1) {
+        if (!pid()) return 0;
+        return system((sudo + "kill " + std::to_string(pid()) + " && rm -f " + pidfile).c_str()) == 0 ? 0 : 1;  // the daemon binds the port's other gadget back at exit
+    }
+    if (args[0] != "on") die(usage);
+    if (pid()) { printf("car usb is on\n"); return 0; }
+    std::string extra;
+    for (size_t i = 1; i < args.size(); i++) {
+        if (args[i] == "--take") extra += " --take";
+        else if (args[i] == "--udc" && i + 1 < args.size()) extra += " --udc " + args[++i];
+        else die(usage);
+    }
+    std::string daemon = join(l.native, "bin/apklayer-aoa");
+    // root's shell writes its own pid, then becomes the daemon (exec); setsid keeps it past this command
+    std::string cmd = sudo + "setsid sh -c 'echo $$ > " + pidfile + "; exec " + daemon + " --socket " + sock + " --owner " + std::to_string(getuid()) + extra + "' >" + log + " 2>&1 </dev/null &";
+    return system(cmd.c_str()) == 0 ? 0 : 1;
+}
+
 int carCommand(const Layout& l, const Instance& inst, const std::vector<std::string>& args) {
     auto set = [&](const std::string& key, const std::string& value) { return settingsCommand(l, inst, {"set", key, value}); };
-    const std::string usage = "car on|off|status | driving on|off | density <100..200> | night on|off|auto | launcher [car|maps|music|messaging]";
+    const std::string usage = "car on|off|status | usb on|off|status | driving on|off | density <100..200> | night on|off|auto | launcher [car|maps|music|messaging]";
     if (args.empty()) die(usage);
     const std::string& what = args[0];
     auto onOff = [&](size_t i) -> std::string {
         if (args.size() != i + 1 || (args[i] != "on" && args[i] != "off")) die(usage);
         return args[i] == "on" ? "yes" : "no";
     };
+    if (what == "usb") return carUsb(l, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (what == "on" || what == "off") { if (args.size() != 1) die(usage); return set("car", what == "on" ? "yes" : "no"); }
     if (what == "driving") return set("driving", onOff(1));
     if (what == "density" && args.size() == 2) return set("car-density", args[1]);
