@@ -12,7 +12,7 @@ import { HardwarePage } from "hardware.slint";
 import { SettingsPage } from "settings.slint";
 import { FirstRunPage, UpdateBanner } from "setup.slint";
 import { PageDialog } from "dialog.slint";
-import { BottomBar } from "widgets.slint";
+import { BottomBar, Metrics } from "widgets.slint";
 
 export { Backend }
 
@@ -34,7 +34,7 @@ export component AppWindow inherits MaterialWindow {
     property <bool> wide;
     property <bool> expanded;
     // the rail needs ~480 dp of height (a turned phone keeps the bottom bar)
-    function classify() { root.wide = root.width >= 600px && root.height >= 480px; root.expanded = root.wide && root.width >= 840px; }
+    function classify() { Metrics.content-width = root.width - (root.width >= 600px && root.height >= 480px ? 96px : 0px); root.wide = root.width >= 600px && root.height >= 480px; root.expanded = root.wide && root.width >= 840px; }
     changed width => { root.classify(); }
     changed height => { root.classify(); }
     init => { root.classify(); }

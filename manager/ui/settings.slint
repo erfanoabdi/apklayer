@@ -2,11 +2,12 @@
 // global on the Settings page, one app's in its detail. A choice is a row of buttons, a text a field (Enter saves, empty goes back to the default).
 import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, FilledButton, TonalButton, TextButton, TextField, FilledCard } from "@material";
 import { Backend, ConfigEntry } from "backend.slint";
-import { Tag } from "widgets.slint";
+import { Tag, ChoiceRow } from "widgets.slint";
 
 export component ConfigRows inherits VerticalLayout {  // itself the layout: a wrapping element left its parent card too short for the last row
     in property <[ConfigEntry]> entries;
     in property <string> app;      // "": the global settings
+    in property <length> reserve: 64px;  // the page and card paddings around the rows
 
     for e in root.entries : VerticalLayout {
         // not Row: its one-line, elided help made the row as wide as the longest help and clipped the page. The help is a direct child of this
@@ -31,13 +32,7 @@ export component ConfigRows inherits VerticalLayout {  // itself the layout: a w
             padding-bottom: MaterialStyleMetrics.padding_8;
             spacing: MaterialStyleMetrics.spacing_8;
             alignment: start;
-            if e.kind == "choice" : HorizontalLayout {
-                spacing: MaterialStyleMetrics.spacing_8;
-                for c in e.choices : HorizontalLayout {
-                    if e.value == c : FilledButton { text: c; }
-                    if e.value != c : TonalButton { text: c; enabled: !Backend.busy; clicked => { Backend.set-config(root.app, e.key, c); } }
-                }
-            }
+            if e.kind == "choice" : ChoiceRow { horizontal-stretch: 1; labels: e.choices; current: e.value; enabled: !Backend.busy; reserve: root.reserve + 32px; cap: root.app == "" ? 840px : 100000px; chosen(c) => { Backend.set-config(root.app, e.key, c); } }
             if e.kind == "text" : TextField {
                 horizontal-stretch: 1;
                 min-width: 240px;
@@ -53,6 +48,7 @@ export component ConfigRows inherits VerticalLayout {  // itself the layout: a w
 
 export component SettingsPage {
     ScrollView {
+        viewport-width: self.width;
         HorizontalLayout {
             alignment: center;
             VerticalLayout {
