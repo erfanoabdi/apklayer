@@ -1,7 +1,7 @@
 // Device: what the selected instance runs on and sees (`apklayer status`): its services, GPU, audio, battery, location.
 import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, OutlinedCard } from "@material";
 import { Backend, AppIcons } from "backend.slint";
-import { Row } from "widgets.slint";
+import { Row, PagerBar } from "widgets.slint";
 
 export component DevicePage {
     function icon(key: string) -> image {
@@ -30,29 +30,27 @@ export component DevicePage {
         key  // a row this page does not know yet: its own name
     }
 
-    ScrollView {
-        viewport-width: self.width;
-        HorizontalLayout {
-            alignment: center;
+    // padding 32, pager 48, the FAB's room 80; rows are 72 (the card's own padding 16)
+    property <int> per-page: max(1, Math.floor((root.height - 32px - 16px - 48px - 80px) / 72px));
+    VerticalLayout {
+        max-width: 840px;
+        padding: MaterialStyleMetrics.padding_16;
+        spacing: MaterialStyleMetrics.spacing_8;
+        alignment: start;
+        OutlinedCard {
             VerticalLayout {
-                max-width: 840px;
-                preferred-width: 840px;  // the card fills the width up to the cap as on the other pages (its one-line rows alone are narrow)
-                padding: MaterialStyleMetrics.padding_16;
-                spacing: MaterialStyleMetrics.spacing_8;
-                alignment: start;
-                OutlinedCard {
-                    VerticalLayout {
-                        padding-top: MaterialStyleMetrics.padding_8;
-                        padding-bottom: MaterialStyleMetrics.padding_8;
-                        for s in Backend.status : Row {
-                            text: root.title(s.key);
-                            supporting-text: s.value != "" ? s.value : "none";
-                            icon: root.icon(s.key);
-                            clickable: false;
-                        }
+                padding-top: MaterialStyleMetrics.padding_8;
+                padding-bottom: MaterialStyleMetrics.padding_8;
+                for s[i] in Backend.status : VerticalLayout {
+                    if i >= pager.first && i < pager.first + root.per-page : Row {
+                        text: root.title(s.key);
+                        supporting-text: s.value != "" ? s.value : "none";
+                        icon: root.icon(s.key);
+                        clickable: false;
                     }
                 }
             }
         }
+        pager := PagerBar { count: Backend.status.length; per-page: root.per-page; }
     }
 }

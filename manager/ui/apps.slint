@@ -1,8 +1,8 @@
 // Apps: the M3 list-detail layout. Side by side when the window is expanded (>= 840 dp), else the list, and the detail over it with a back button.
 import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, FilledButton, TonalButton, OutlineButton,
-         IconButton, OutlinedCard, HorizontalDivider, VerticalDivider, Switch, FilterChip } from "@material";
+         IconButton, TextField, OutlinedCard, HorizontalDivider, VerticalDivider, Switch, FilterChip } from "@material";
 import { Backend, AppIcons, AppEntry } from "backend.slint";
-import { Row, Tag, Heading, DragSlider, ChoiceRow } from "widgets.slint";
+import { Row, Tag, Heading, DragSlider, ChoiceRow, PagerBar } from "widgets.slint";
 import { AddonsSection } from "addons.slint";
 import { ConfigRows } from "settings.slint";
 
@@ -66,7 +66,7 @@ component AppDetail {
             chosen(v) => { root.section = v; }
         }
         ScrollView {
-            viewport-width: self.width;
+            viewport-width: self.visible_width;
             init => { self.content_y = -Backend.scroll-y; }
             VerticalLayout {
                 padding-bottom: 96px;
@@ -246,38 +246,46 @@ export component AppsPage {
     callback confirm(kind: string, target: string);
     property <bool> show-detail: Backend.has-current-app && (root.two-pane || root.detail-open || Backend.pad-level == 1);
     property <bool> show-list: root.two-pane || !root.show-detail;
-    property <bool> show-installed: true;   // the list's filters: user-installed apps, system apps
-    property <bool> show-system: true;
 
     HorizontalLayout {
-        if root.show-list : Rectangle {
+        if root.show-list : listpane := Rectangle {
             width: root.two-pane ? 360px : root.width;
-            if Backend.apps.length == 0 : VerticalLayout {
-                alignment: center;
-                padding: MaterialStyleMetrics.padding_24;
-                MaterialText { text: Backend.load-error != "" ? "Could not list the apps" : "No apps installed"; style: MaterialTypography.title_medium;
-                               color: MaterialPalette.on_surface; horizontal-alignment: center; }
-                MaterialText { text: Backend.load-error != "" ? Backend.load-error : "Install an .apk file with the button below."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant;
-                               horizontal-alignment: center; wrap: word-wrap; }
-            }
-            list := ScrollView {
-                viewport-width: self.width;
-                property <int> pad-row: Backend.pad-row;
-                // the controller's row stays in view: 72 px rows under the filter chips
-                changed pad-row => { self.content_y = -max(0px, 56px + 72px * self.pad-row - self.height / 2); }
-                VerticalLayout {
+            // search 64, chips 48, pager 48, the FAB's room 80; rows are 72
+            property <bool> compact: root.height < 420px;  // a turned phone: no search field, no room kept for the FAB
+            property <int> per-page: max(1, Math.floor((root.height - (self.compact ? 0px : 64px) - 48px - 48px - (self.compact ? 0px : 80px)) / 72px));
+            property <bool> show-addons: false;
+            property <bool> filter-a: Backend.show-installed;
+            property <bool> filter-b: Backend.show-system;
+            changed filter-a => { pager.page = 0; Backend.apps-filter-changed(); }
+            changed filter-b => { pager.page = 0; Backend.apps-filter-changed(); }
+            VerticalLayout {
+                padding: MaterialStyleMetrics.padding_8;
+                alignment: start;
+                HorizontalLayout {
                     padding: MaterialStyleMetrics.padding_8;
-                    padding-bottom: 96px;  // room for the FAB
+                    spacing: MaterialStyleMetrics.spacing_8;
                     alignment: start;
-                    HorizontalLayout {
-                        padding: MaterialStyleMetrics.padding_8;
-                        spacing: MaterialStyleMetrics.spacing_8;
-                        alignment: start;
-                        FilterChip { text: "Installed"; checked <=> root.show-installed; }
-                        FilterChip { text: "System"; checked <=> root.show-system; }
-                    }
+                    FilterChip { text: "Installed"; checked <=> Backend.show-installed; }
+                    FilterChip { text: "System"; checked <=> Backend.show-system; }
+                    FilterChip { text: "Add-ons"; checked <=> listpane.show-addons; }
+                }
+                if !listpane.show-addons && !listpane.compact : TextField {
+                    max-height: 64px;
+                    label: "Search apps";
+                    accessible-label: "Search apps";
+                    text <=> Backend.app-query;
+                    edited => { pager.page = 0; Backend.apps-filter-changed(); }
+                }
+                if !listpane.show-addons && Backend.apps.length == 0 : VerticalLayout {
+                    padding: MaterialStyleMetrics.padding_24;
+                    MaterialText { text: Backend.load-error != "" ? "Could not list the apps" : Backend.app-query != "" ? "No app matches" : "No apps installed"; style: MaterialTypography.title_medium;
+                                   color: MaterialPalette.on_surface; horizontal-alignment: center; }
+                    MaterialText { text: Backend.load-error != "" ? Backend.load-error : Backend.app-query != "" ? "" : "Install an .apk file with the button below."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant;
+                                   horizontal-alignment: center; wrap: word-wrap; }
+                }
+                if !listpane.show-addons : VerticalLayout {
                     for app[index] in Backend.apps : VerticalLayout {
-                        if app.system ? root.show-system : root.show-installed : Row {
+                        if index >= pager.first && index < pager.first + listpane.per-page : Row {
                             text: app.label;
                             supporting-text: app.package + (app.version == "" ? "" : " · " + app.version);
                             picture: app.icon;
@@ -288,7 +296,18 @@ export component AppsPage {
                             if app.running : Tag { text: "Running"; strong: true; }
                         }
                     }
+                }
+                if listpane.show-addons : ScrollView {
+                    viewport-width: self.visible_width;
+                    height: root.height - 64px;
                     AddonsSection { confirm(k, t) => { root.confirm(k, t); } }
+                }
+                pager := PagerBar {
+                    count: Backend.apps.length;
+                    per-page: listpane.per-page;
+                    visible: !listpane.show-addons && self.needed;
+                    property <int> pad-row: Backend.pad-row;
+                    changed pad-row => { if self.pad-row >= 0 { self.page = Math.floor(self.pad-row / max(1, self.per-page)); } }
                 }
             }
         }
