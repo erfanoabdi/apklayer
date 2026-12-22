@@ -1,3 +1,7 @@
+## 2026-12-22: PR #17 merged: the Bluetooth helper is the hub's only
+- A sandboxed app could run `portal helper bluez.py` and skip the Bluetooth permission check; apklayerd now refuses it, and drops stale `APKLAYER_PEER_*` variables. Fixed on merge: the PR used C++20 `erase_if` (did not compile), and an apklayerd's own stale variables were not dropped.
+- MacBook (private X server): sandbox-shield (plain, `STORE=1`, `CHAIN=1`), `sandbox.sh` and `bluetooth.sh` pass.
+
 ## 2026-12-22: an app opened during the first launch's cache training did not start
 - After an install or update the idle spare records a startup cache and exits; a launch in that exit got the dying JVM: splash, then nothing, exit 0. The JVM now writes a marker before it exits and the holder lets the launch start cold.
 - MacBook (x86_64, private X server): forced race fails before, passes after, cache still made; `x11` 18/18 (it had hit this as "hello-clip ready" timeouts), `dnd` 4/4, `spare-race` PASS.

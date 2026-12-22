@@ -4,6 +4,7 @@
 #include "apps.h"
 #include "sandbox.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstring>
@@ -137,6 +138,8 @@ int startRequest(const Layout& l, int conn, const std::string& exe, const sigset
     if (f.size() < argc + 3 + envc) { for (int fd : fds) close(fd); return 0; }
     std::vector<std::string> env(f.begin() + argc + 2, f.begin() + argc + 2 + envc);
     std::string cwd = f[argc + 2 + envc];
+    // apklayerd sets APKLAYER_PEER_* only for an app's request, below. A hub that an app's request started still carries them, and so does an apklayerd it started.
+    auto dropPeer = [&env] { env.erase(std::remove_if(env.begin(), env.end(), [](const std::string& e) { return e.rfind("APKLAYER_PEER_", 0) == 0; }), env.end()); };
     if (peer.uid != getuid()) {  // an app in a sandbox: its instance from its namespace, its command checked, nothing of its environment
         std::string id = instanceOf(l, peer.pid);
         if (args.size() >= 2 && args[0] == "--instance") args.erase(args.begin(), args.begin() + 2);
@@ -148,10 +151,13 @@ int startRequest(const Layout& l, int conn, const std::string& exe, const sigset
         args.insert(args.begin(), {"--instance", id});
         env.clear();
         for (char** e = environ; *e; e++) env.push_back(*e);
+        dropPeer();
         env.push_back("APKLAYER_SANDBOX=1");
         env.push_back("APKLAYER_PEER_PID=" + std::to_string(peer.pid));
         env.push_back("APKLAYER_PEER_UID=" + std::to_string(peer.uid));
         cwd = "/";
+    } else {
+        dropPeer();
     }
     pid_t child = fork();
     if (child == 0) {
