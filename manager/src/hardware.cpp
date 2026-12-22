@@ -188,6 +188,7 @@ Hardware::Hardware(slint::ComponentHandle<AppWindow> ui, const Cli& cli, std::st
         int slot = 0;
         float y = 0;
         for (size_t i = 0; heights && i < heights->row_count(); i++) {
+            heights->track_row_data_changes(i);  // or the places stay those of the unmeasured cards (all on top of each other)
             float h = *heights->row_data(i);
             if (y > 0 && y + h > room) { slot++; y = 0; }
             out->push_back(HwPlace{slot / std::max(1, cols), slot % std::max(1, cols), y, y + h, 0});
