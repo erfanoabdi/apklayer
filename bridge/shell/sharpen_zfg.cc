@@ -270,14 +270,17 @@ static int device_make(zfg *z, VkPhysicalDevice pd, const zfg_buf *probe)
     // 15.61 -> 15.46 on the RTX, 15.58 -> 15.47 on mp100's Vega 8; GPU a picture +0.01 ms on the RTX (2236x936), +0.16 ms on the Vega 8 (1280x720: 1.52 -> 1.67)
     ci.flow_max_width = 640;
     ci.flow_iterations = 6;
+    // An integrated GPU solves one level less of a 1280 px wide picture (320 px) and sets the patches of the coarser levels 6 px apart (not 4), which wins
+    // back part of the quality: Adreno 732 3.73 -> 2.83 ms GPU a picture; the game footage 15.33 -> 15.44, 24.05 -> 24.21, 30.18 -> 30.40 (30, 15, 10 fps)
+    if (!z->discrete) { ci.flow_max_width = 480; ci.flow_coarse_stride = 6; }
     // Where ZeroFG's two warped samples disagree, the neighbours' midpoint motions compete (the light form: 4 at 12 px and zero; at 15 fps 24.05 -> 23.68,
     // sharper): +0.07-0.11 ms a 1280x720 picture on the RTX 5060 Ti (0.19 -> 0.27-0.31, more with more motion; the full form (2) +0.13-0.17 for about the
     // same). On a dedicated GPU only until measured on an integrated one: at the same share mp100's Vega 8 would go from ~1.7 to ~2.5 ms of its 3.3
     ci.final_candidates = z->discrete ? 1 : 0;
     if (const char *fe = getenv("APKLAYER_FRAMEGEN_ZFG_CAND")) ci.final_candidates = (uint32_t)atoi(fe);  // 0 off (upstream's), 1 light, 2 full: a test knob
-    if (const char *fe = getenv("APKLAYER_FRAMEGEN_ZFG_FLOW")) {  // "width,steps" (0: upstream's), e.g. 640,6 or 0,0: a test knob
-        unsigned fw = 0, fi = 0;
-        if (sscanf(fe, "%u,%u", &fw, &fi) >= 1) { ci.flow_max_width = fw; ci.flow_iterations = fi; }
+    if (const char *fe = getenv("APKLAYER_FRAMEGEN_ZFG_FLOW")) {  // "width,steps[,coarse patch step]" (0: upstream's), e.g. 640,6 or 480,6,6: a test knob
+        unsigned fw = 0, fi = 0, fs = 0;
+        if (sscanf(fe, "%u,%u,%u", &fw, &fi, &fs) >= 1) { ci.flow_max_width = fw; ci.flow_iterations = fi; ci.flow_coarse_stride = fs; }
     }
     zerofg::Status st;
     z->zi = zerofg::Interpolator::Create(ci, &st);

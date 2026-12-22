@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
-// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations and final_candidates, the densification's weight exponent (docs/PATCHES.md).
+// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations, flow_coarse_stride and final_candidates, the densification's weight exponent (docs/PATCHES.md).
 // ReallyZero (Mode::kReallyZero), the dense flow: RC5 seed 2 from the ZeroFG laboratory, the Eco form of its `df` profile
 // (testbed/src/core/df_runner.cc on the algorithm repository), written from the published algorithms (DIS, Kroeger et al. 2016; the Super SloMo
 // midpoint flow) and the laboratory's own cleanup:
@@ -119,7 +119,7 @@ struct Level {
 class DfContext final : public AlgorithmContext, public DenseFlowSource {
  public:
   explicit DfContext(const CreateInfo& create_info, uint32_t finest = kFinest, bool starts = false, bool product = false, bool retain_pyramid = false)
-      : vulkan_(create_info.vulkan), capabilities_(create_info.capabilities), backend_(create_info.backend), flow_max_width_(create_info.flow_max_width ? create_info.flow_max_width : kFlowMaxWidth), flow_iterations_(create_info.flow_iterations ? int32_t(create_info.flow_iterations) : kProductIterations), final_candidates_(create_info.final_candidates), finest_(finest), starts_(starts), product_(product), retain_pyramid_(retain_pyramid), frame_contexts_(std::max(1u, create_info.frame_context_count)) {}
+      : vulkan_(create_info.vulkan), capabilities_(create_info.capabilities), backend_(create_info.backend), flow_max_width_(create_info.flow_max_width ? create_info.flow_max_width : kFlowMaxWidth), flow_iterations_(create_info.flow_iterations ? int32_t(create_info.flow_iterations) : kProductIterations), flow_coarse_stride_(create_info.flow_coarse_stride ? int32_t(std::min(create_info.flow_coarse_stride, uint32_t(kPatch))) : kStride), final_candidates_(create_info.final_candidates), finest_(finest), starts_(starts), product_(product), retain_pyramid_(retain_pyramid), frame_contexts_(std::max(1u, create_info.frame_context_count)) {}
 
   // ---- the RC6 proposal source (DenseFlowSource) ----
   Status Resize(uint32_t width, uint32_t height, VkFormat input_format) override {
@@ -388,6 +388,8 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   }
 
   // ---- geometry ----------------------------------------------------------------------------------------------------------------------------
+  // apklayer patch: the patch step, ReallyZero's coarser levels apart (CreateInfo::flow_coarse_stride).
+  int32_t LevelStride(size_t l) const { return product_ && l > finest_ ? flow_coarse_stride_ : kStride; }
   // The pyramid halves until the shorter side is at most 2 P + 8 (the laboratory's rule); level 0 (the full-resolution luma) is never built:
   // level 1 comes from the Reals. The flow buffers hold the solved levels (finest_ and coarser), both directions next to each other.
   void PlanLevels() {
@@ -415,8 +417,9 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       l.pyr_a = pyr;
       l.pyr_b = pyr + int32_t(l.w * l.h);
       pyr += int32_t(2 * l.w * l.h);
-      l.nx = l.w >= uint32_t(kPatch) ? (l.w - kPatch + kStride - 1) / kStride + 1 : 1;
-      l.ny = l.h >= uint32_t(kPatch) ? (l.h - kPatch + kStride - 1) / kStride + 1 : 1;
+      const uint32_t S = uint32_t(LevelStride(i));  // apklayer patch (was kStride on every level)
+      l.nx = l.w >= uint32_t(kPatch) ? (l.w - kPatch + S - 1) / S + 1 : 1;
+      l.ny = l.h >= uint32_t(kPatch) ? (l.h - kPatch + S - 1) / S + 1 : 1;
       if (i >= finest_) {
         l.flow0 = flow;
         l.flow1 = flow + int32_t(l.w * l.h);
@@ -834,7 +837,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       Push patch;
       patch.a[0] = int32_t(L.w); patch.a[1] = int32_t(L.h);
       patch.b[0] = int32_t(L.nx); patch.b[1] = int32_t(L.ny); patch.b[2] = L.flow0; patch.b[3] = kPatch;
-      patch.c[0] = kStride; patch.c[1] = product_ ? flow_iterations_ : kIterations;  /* apklayer patch: flow_iterations_ */ patch.c[2] = 1;
+      patch.c[0] = LevelStride(size_t(l)); patch.c[1] = product_ ? flow_iterations_ : kIterations;  /* apklayer patch: flow_iterations_ */ patch.c[2] = 1;
       if (starts_ && l <= int(finest_) + kStartLevels) {
         patch.p[0] = 1.0f;
         patch.p[1] = have_last_ ? 1.0f : 0.0f;
@@ -856,7 +859,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       Push dense;
       dense.a[0] = int32_t(L.w); dense.a[1] = int32_t(L.h);
       dense.b[0] = int32_t(L.nx); dense.b[1] = int32_t(L.ny); dense.b[2] = L.flow0; dense.b[3] = kPatch;
-      dense.c[0] = kStride; dense.c[1] = l == int(finest_) ? 1 : 0; dense.c[2] = 1;
+      dense.c[0] = LevelStride(size_t(l)); dense.c[1] = l == int(finest_) ? 1 : 0; dense.c[2] = 1;
       Dispatch(cmd, Stage::kDense, PyramidSet(uint32_t(l)), &dense, sizeof(dense), Groups(L.w, 8), Groups(L.h, 8));
       Dispatch(cmd, Stage::kDense1, PyramidSet(uint32_t(l)), &dense, sizeof(dense), Groups(L.w, 8), Groups(L.h, 8));
       ComputeBarrier(cmd);
@@ -1011,6 +1014,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   Backend backend_;
   uint32_t flow_max_width_ = kFlowMaxWidth;  // apklayer patch (CreateInfo::flow_max_width)
   int32_t flow_iterations_ = kProductIterations;  // apklayer patch (CreateInfo::flow_iterations)
+  int32_t flow_coarse_stride_ = kStride;  // apklayer patch (CreateInfo::flow_coarse_stride)
   uint32_t final_candidates_ = 0;  // apklayer patch (CreateInfo::final_candidates)
   uint32_t finest_ = kFinest;  // the finest solved level (RC6 proposals: 2)
   bool starts_ = false;        // the search's other starts and the agreement test: RC5 and RC7

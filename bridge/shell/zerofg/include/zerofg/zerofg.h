@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
-// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations and final_candidates (docs/PATCHES.md).
+// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations, flow_coarse_stride and final_candidates (docs/PATCHES.md).
 #pragma once
 
 #include <cstdint>
@@ -132,6 +132,9 @@ struct CreateInfo {
   // apklayer patch: ReallyZero's Gauss-Newton steps per patch (0: 4). apklayer
   // sets 6 (15.53 -> 15.46 on the same footage).
   uint32_t flow_iterations = 0;
+  // apklayer patch: the step between ReallyZero's 8 x 8 patches above the
+  // finest solved level (0: 4, as on the finest; at most 8).
+  uint32_t flow_coarse_stride = 0;
   // apklayer patch: ReallyZero's final pass, where its two warped samples
   // disagree, lets the midpoint motions of neighbours compete (upstream's
   // df_final.comp bit 7, off in its product): 0 off, 1 the light form (4
