@@ -254,14 +254,14 @@ try:
         print('PASS clipboard X PNG -> app (%d bytes)' % len(data), flush=True)
         subprocess.run(['convert', '-size', '1100x1100', 'xc:gray', '+noise', 'random', '-depth', '8', str(png)], check=True)  # a few MB: more than one request's worth
         data = png.read_bytes()
-        xclip('-i', '-t', 'image/png', data=data)
-        try:
-            until('a large X PNG reaching the app', lambda: any('image=%d sha=%s' % (len(data), hashlib.sha1(data).hexdigest()) in l for l in seen_clip), 30)
-            print('PASS clipboard X large PNG -> app (%d bytes)' % len(data), flush=True)
-        except AssertionError:  # KDE's session: xclip 0.13 stays stuck on another requestor's INCR, no client can read it (docs/X11.md)
-            if not DESKTOP: raise
-            print('INFO clipboard X large PNG (%d bytes, INCR) -> app: not delivered (xclip on a real desktop)' % len(data), flush=True)
-            subprocess.run(['pkill', '-n', '-x', 'xclip'])
+        if DESKTOP:  # a Qt owner, as a KDE app is one: on KDE's session xclip 0.13 stays stuck on another requestor's INCR (docs/X11.md)
+            own = ('import sys; from PyQt5.QtCore import QMimeData; from PyQt5.QtGui import QGuiApplication; a = QGuiApplication([]); m = QMimeData(); '
+                   'm.setData("image/png", open(sys.argv[1], "rb").read()); a.clipboard().setMimeData(m); a.exec_()')
+            procs.append(subprocess.Popen(['/usr/bin/python3', '-c', own, str(png)], env=XENV))  # needs python3-pyqt5
+        else:
+            xclip('-i', '-t', 'image/png', data=data)
+        until('a large X PNG reaching the app', lambda: any('image=%d sha=%s' % (len(data), hashlib.sha1(data).hexdigest()) in l for l in seen_clip), 30)
+        print('PASS clipboard X large PNG -> app (%d bytes, %s)' % (len(data), 'Qt source' if DESKTOP else 'xclip'), flush=True)
         shutil.rmtree(png.parent)
 
         def app_copy(kind):  # a text clip arms the app, one key press makes it copy (the app's own onKeyDown)

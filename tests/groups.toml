@@ -457,8 +457,8 @@ run = ["python3 -u tests/vm/render-scale.py"]
 run = ["python3 -u tests/vm/sharpen.py"]
 
 
-[evalfilter]  # the render filter yardstick (docs/FILTER-EVAL.md): the synthetic corpus at 60/75%; fails when FSR 1 alone (AA off) is not above bilinear on smooth and 3D tiles; the default pipeline (CMAA2) is printed beside it, not gated: it trades 3D PSNR below 75% for fewer stair steps
-run = ["python3 -u tests/vm/evalfilter.py --check --filter fsr1-noaa:APKLAYER_SHARPEN_AA=off --filter fsr1"]
+[evalfilter]  # the render filter yardstick (docs/FILTER-EVAL.md): the synthetic corpus at 60/75%; fails when the default pipeline (CMAA2) or FSR 1 alone (AA off) is not above bilinear on smooth and 3D tiles; without ES 3.1 compute (SMAA fallback) the default's floor is lower (evalfilter.py SMAA_FLOOR)
+run = ["python3 -u tests/vm/evalfilter.py --check --filter fsr1 --filter fsr1-noaa:APKLAYER_SHARPEN_AA=off"]
 
 [decoration]
 # server-side title bars under sway (headless, its own socket) when sway is on the VM, else under the desktop's own compositor if it has xdg-decoration (KDE)

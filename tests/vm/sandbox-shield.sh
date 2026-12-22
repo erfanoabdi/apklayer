@@ -7,6 +7,8 @@ rm -rf "$t"; mkdir -p "$t/bin" "$t/.local/share" "$t/.local/state"
 printf '#!/bin/sh\nshift 2; { echo "lp: $1"; cat "$1"; echo; } >> %s/lp.log\n' "$t" > "$t/bin/lp"; chmod +x "$t/bin/lp"
 repo=$PWD apk=$PWD/.tests/apks/hello-sandbox.apk
 bin/apklayer stop >/dev/null 2>&1; sh tests/vm/kill-instance.sh "$inst" "[a]pklayer daemon --on-demand"  # its environment has other data dirs
+# a runtime dir the app's uid can reach, as /run/user is: tests/run's lies in the user's home, closed to it (0750) once HOME is the throwaway one
+rt=$(mktemp -d /tmp/apklayer-shield-$inst.XXXXXX); export XDG_RUNTIME_DIR=$rt
 export XDG_DATA_HOME=$t/.local/share XDG_STATE_HOME=$t/.local/state XDG_CACHE_HOME=$t/.cache APKLAYER_SANDBOX=1 PATH=$t/bin:$PATH DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 bin/apklayer install "$apk" 2>&1 | grep -aq installed || { echo "install hello-sandbox failed"; exit 1; }
 mkdir -p "$t/.local/share/apklayer/$inst/app-data/hello.other"; echo secret > "$t/.local/share/apklayer/$inst/app-data/hello.other/secret.txt"
@@ -38,6 +40,6 @@ HOME=$h XDG_CONFIG_HOME=$h/xdg sx python3 - "$h" "$inst" startup < "$repo/tests/
 kill $daemon 2>/dev/null; rm -rf "$h"
 out=0; grep -aq '^\[shield\] PASS normal' "$t/broker.log" && grep -aq '^\[shield\] PASS write an ordinary' "$t/startup.log" && ! grep -aq '^\[shield\] FAIL' "$t/broker.log" "$t/startup.log" "$t/a11y.log" && grep -qs from-stdin "$t/lp.log" && ! grep -qs private-pdf "$t/lp.log" || out=1
 bin/apklayer stop >/dev/null 2>&1; sh tests/vm/kill-instance.sh "$inst" "[a]pklayer daemon --on-demand"
-rm -rf "$t"
+rm -rf "$t" "$rt"
 [ $out = 0 ] && echo "sandbox-shield: PASS" || echo "sandbox-shield: FAIL"
 exit $out
