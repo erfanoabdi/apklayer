@@ -433,6 +433,7 @@ struct sharpen *sharpen_win_sharpen(struct window *w);              /* the GLES 
 int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh);  /* an imported app buffer's size: 0, or -1 */
 float sharpen_win_sharpness(const struct window *w);                 /* the render filter's sharpness for the window's render-sharpness (sharpen_render's) */
 void sharpen_win_slot_unbind(struct window *w, int slot);            /* a fresh output slot kept unshown: its next attach makes a new wl_buffer */
+void sharpen_win_trim(struct window *w);                             /* drops the wl_buffers of output slots whose memory was given back */
 void sharpen_win_ep_add(int fd);  /* add/remove a fence fd to sharpen_win's shared epoll (sharpen_win_fd) so the main loop wakes on it */
 void sharpen_win_ep_del(int fd);
 /* the frame-generation scheduler (framegen.c) */
@@ -443,7 +444,8 @@ int fgwin_upscales(const struct window *w);   /* the render filter runs after fr
 int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh);  /* the render filter's picture in output slot `slot`: 1 = framegen keeps it (and shows it) */
 void fgwin_forget(struct window *w, int buf); /* an app buffer was dropped: clear retention, abort a cycle that used it */
 void fgwin_poll(struct window *w);            /* main loop: commit the tween in flight when its fence signals */
-int fgwin_busy(struct window *w);             /* a tween fence is in flight or a cycle is active (the hung-GPU and wedge watchdogs keep the loop alive) */
+int fgwin_timeout(struct window *w);          /* ms the main loop may sleep: to the next picture's refresh, 1000 (the hung-GPU and wedge watchdogs), -1 idle */
+int fgwin_idle_ms(const struct window *w);    /* ms until an idle window's frame generation gives its GPU memory back (0: now), -1 nothing to wait for */
 void fgwin_destroy(struct window *w);
 int dshm_import(struct window *w, const int32_t *m, int fd);  /* dmabuf_shm.c */
 void dshm_show(struct window *w, int buf, const int32_t *damage);

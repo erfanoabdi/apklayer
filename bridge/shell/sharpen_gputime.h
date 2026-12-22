@@ -16,6 +16,7 @@ struct gtimer {
 void gt_begin(struct gtimer *g);
 /* With the same context current: stop timing. */
 void gt_end(struct gtimer *g);
+int gt_stop(struct gtimer *g);  /* gt_end without its flush, for a caller that flushes next: 1 a query was ended */
 /* The newest finished measurement in us, then forgets it; -1: none (not finished yet, or no extension). */
 double gt_take(struct gtimer *g);
 

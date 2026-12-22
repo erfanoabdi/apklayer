@@ -19,6 +19,9 @@ class AlgorithmContext {
                              const Image& current, float phase,
                              const Image& output) = 0;
 
+  // apklayer patch: the working memory goes back (nothing of it may be in flight); Resize makes it again.
+  virtual void Release() {}
+
   // The screen as the host knows it (the HUD planes: the HUD layer's code image, src/hud/hud_layer.h), for the records that follow until
   // it is cleared (nullptr). An engine without a screen of its own ignores it; Zero adds it to its own guess
   // (shaders/rc7/rc7_hudgs.comp).

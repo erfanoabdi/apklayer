@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
-// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations and final_candidates (docs/PATCHES.md).
+// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations, flow_coarse_stride, final_candidates, halo_fill and final_light (docs/PATCHES.md).
 #pragma once
 
 #include <cstdint>
@@ -132,12 +132,20 @@ struct CreateInfo {
   // apklayer patch: ReallyZero's Gauss-Newton steps per patch (0: 4). apklayer
   // sets 6 (15.53 -> 15.46 on the same footage).
   uint32_t flow_iterations = 0;
+  // apklayer patch: the step between ReallyZero's 8 x 8 patches above the
+  // finest solved level (0: 4, as on the finest; at most 8).
+  uint32_t flow_coarse_stride = 0;
   // apklayer patch: ReallyZero's final pass, where its two warped samples
   // disagree, lets the midpoint motions of neighbours compete (upstream's
   // df_final.comp bit 7, off in its product): 0 off, 1 the light form (4
   // neighbours 12 px away and zero), 2 the full one (8 and 16 px, and zero).
   // apklayer sets 1 (Xiph game footage at 15 fps 24.05 -> 23.68).
   uint32_t final_candidates = 0;
+  // apklayer patch: ReallyZero's occlusion halo disguise (df_halo and its fill in the cleanup; upstream 1.2.1: always on). Off: the box blur there.
+  bool halo_fill = true;
+  // apklayer patch: ReallyZero's light final pass: the flow read bilinearly instead of guided by colour, the sharp colour in four taps instead of nine
+  // and a range clamp. Softer and a little cheaper.
+  bool final_light = false;
 };
 
 // CreateInfo::zero_options (slimming, 2026-11-18; lab docs/ZERO_SLIM_2026-11.md).
@@ -172,6 +180,10 @@ class Interpolator {
                 uint32_t height,
                 VkFormat input_format,
                 VkFormat output_format);
+
+  // apklayer patch: frees the working resources (every submission done) until
+  // the next Resize; Interpolate fails meanwhile.
+  void Release();
 
   // Records commands that generate a temporal frame between previous and
   // current.

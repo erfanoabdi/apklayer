@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
-// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations and final_candidates, the densification's weight exponent (docs/PATCHES.md).
+// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations, flow_coarse_stride, final_candidates, halo_fill and final_light, the densification's weight exponent, a record's descriptors and discards batched, no memory for what the texture form never touches, Release (docs/PATCHES.md).
 // ReallyZero (Mode::kReallyZero), the dense flow: RC5 seed 2 from the ZeroFG laboratory, the Eco form of its `df` profile
 // (testbed/src/core/df_runner.cc on the algorithm repository), written from the published algorithms (DIS, Kroeger et al. 2016; the Super SloMo
 // midpoint flow) and the laboratory's own cleanup:
@@ -119,7 +119,7 @@ struct Level {
 class DfContext final : public AlgorithmContext, public DenseFlowSource {
  public:
   explicit DfContext(const CreateInfo& create_info, uint32_t finest = kFinest, bool starts = false, bool product = false, bool retain_pyramid = false)
-      : vulkan_(create_info.vulkan), capabilities_(create_info.capabilities), backend_(create_info.backend), flow_max_width_(create_info.flow_max_width ? create_info.flow_max_width : kFlowMaxWidth), flow_iterations_(create_info.flow_iterations ? int32_t(create_info.flow_iterations) : kProductIterations), final_candidates_(create_info.final_candidates), finest_(finest), starts_(starts), product_(product), retain_pyramid_(retain_pyramid), frame_contexts_(std::max(1u, create_info.frame_context_count)) {}
+      : vulkan_(create_info.vulkan), capabilities_(create_info.capabilities), backend_(create_info.backend), flow_max_width_(create_info.flow_max_width ? create_info.flow_max_width : kFlowMaxWidth), flow_iterations_(create_info.flow_iterations ? int32_t(create_info.flow_iterations) : kProductIterations), flow_coarse_stride_(create_info.flow_coarse_stride ? int32_t(std::min(create_info.flow_coarse_stride, uint32_t(kPatch))) : kStride), final_candidates_(create_info.final_candidates), halo_fill_(create_info.halo_fill), final_light_(create_info.final_light), finest_(finest), starts_(starts), product_(product), retain_pyramid_(retain_pyramid), frame_contexts_(std::max(1u, create_info.frame_context_count)) {}
 
   // ---- the RC6 proposal source (DenseFlowSource) ----
   Status Resize(uint32_t width, uint32_t height, VkFormat input_format) override {
@@ -227,6 +227,8 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     return Status::kSuccess;
   }
 
+  void Release() override { DestroyWorking(); }  // apklayer patch: until the next Resize (its passes cost 1-3 ms of that, not worth keeping)
+
   Status Interpolate(VkCommandBuffer command_buffer, const Image& previous, const Image& current, float phase,
                      const Image& output) override {
     return InterpolateAt(command_buffer, previous, current, phase, output, pair_repeat_);
@@ -282,6 +284,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     if (output_or_null && !write_direct && (output_or_null->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0) {
       return Status::kInvalidArgument;
     }
+    if (output_or_null && !write_direct) {
+      const Status status = EnsureFallbackOutput();  // apklayer patch
+      if (status != Status::kSuccess) return status;
+    }
 
     phase_ = phase;
     if (output_or_null && Phased() && !EnsurePhasePipeline()) return Status::kVulkanError;
@@ -307,13 +313,13 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     const VkImageView view_b = crop ? tight_[1].view() : current.view;
     const VkImageLayout layout_a = crop ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : previous.layout;
     const VkImageLayout layout_b = crop ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : current.layout;
-    for (Stage stage : {Stage::kDown, Stage::kDownB}) {
-      if (stage == Stage::kDownB && !retain_pyramid_) continue;
-      for (uint32_t level = 0; level < uint32_t(levels_.size()); ++level) {
-        const uint32_t set = Copy(stage, PyramidSet(level));
-        BindSampled(stage, set, 13, view_a, layout_a);
-        BindSampled(stage, set, 14, view_b, layout_b);
-      }
+    batching_ = true;  // apklayer patch: one update for the record's descriptors
+    // apklayer patch: only level 1 of the pass this record runs reads the Reals (upstream wrote every level's set of both passes, one call a binding)
+    if (!repeat && levels_.size() > 1) {
+      const Stage stage = pyramid_reuse_ ? Stage::kDownB : Stage::kDown;
+      const uint32_t set = Copy(stage, PyramidSet(1));
+      BindSampled(stage, set, 13, view_a, layout_a);
+      BindSampled(stage, set, 14, view_b, layout_b);
     }
     BindSampled(Stage::kFinal, Copy(Stage::kFinal, 0), 13, picture_a ? picture_a->view : view_a, picture_a ? picture_a->layout : layout_a);
     BindSampled(Stage::kFinal, Copy(Stage::kFinal, 0), 14, picture_b ? picture_b->view : view_b, picture_b ? picture_b->layout : layout_b);
@@ -332,6 +338,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       BindSampled(Stage::kCrop, Copy(Stage::kCrop, 1), 0, current.view, current.layout);
       BindStorageImage(Stage::kCrop, Copy(Stage::kCrop, 1), 1, tight_[1].view());
     }
+    FlushDescriptors();
 
     // What the earlier submissions of this queue wrote is visible to this record, and this record's writes do not overtake their reads.
     MemoryBarrier(command_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
@@ -354,9 +361,12 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
  private:
   uint32_t PictureW() const { return picture_w_ ? picture_w_ : width_; }
   uint32_t PictureH() const { return picture_h_ ? picture_h_ : height_; }
+  VkDeviceSize CleanCells() const { return VkDeviceSize(Groups(PictureW(), 8)) * Groups(PictureH(), 8); }  // apklayer patch: the cleanup buffer's doubt counts (df_common.glsl)
   // RC6/RC7 consume flow_buffer() as FP32, so their source contexts must
   // neither omit that store nor skip a cleanup summary its shader expects.
-  int ProductOpts() const { return product_ ? kProductOpts : 0; }
+  // apklayer patch: with final_light_ (integrated GPUs) the final pass takes its light form: the flow read bilinearly instead of
+  // guided by colour (256) and the sharp colour in four taps (1024, real_sharp4 in df_final.comp). Without halo_fill_ no halo disguise (512).
+  int ProductOpts() const { return !product_ ? 0 : (final_light_ ? (kProductOpts & ~256) | 1024 : kProductOpts) & ~(halo_fill_ ? 0 : 512); }
   // The final pass's form: the texture form, the sharp colour, the compact words, the output written here and the cleanup only around doubts.
   int FinalOpts() const { return 1 | 2 | 1024 | 2048 | (starts_ ? 64 : 0) | (product_ ? 4096 | 8192 : 0)
                                  | (final_candidates_ ? 128 : 0) | (final_candidates_ == 1 ? 256 : 0); }  // apklayer patch: final_candidates_
@@ -388,6 +398,8 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   }
 
   // ---- geometry ----------------------------------------------------------------------------------------------------------------------------
+  // apklayer patch: the patch step, ReallyZero's coarser levels apart (CreateInfo::flow_coarse_stride).
+  int32_t LevelStride(size_t l) const { return product_ && l > finest_ ? flow_coarse_stride_ : kStride; }
   // The pyramid halves until the shorter side is at most 2 P + 8 (the laboratory's rule); level 0 (the full-resolution luma) is never built:
   // level 1 comes from the Reals. The flow buffers hold the solved levels (finest_ and coarser), both directions next to each other.
   void PlanLevels() {
@@ -415,8 +427,9 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       l.pyr_a = pyr;
       l.pyr_b = pyr + int32_t(l.w * l.h);
       pyr += int32_t(2 * l.w * l.h);
-      l.nx = l.w >= uint32_t(kPatch) ? (l.w - kPatch + kStride - 1) / kStride + 1 : 1;
-      l.ny = l.h >= uint32_t(kPatch) ? (l.h - kPatch + kStride - 1) / kStride + 1 : 1;
+      const uint32_t S = uint32_t(LevelStride(i));  // apklayer patch (was kStride on every level)
+      l.nx = l.w >= uint32_t(kPatch) ? (l.w - kPatch + S - 1) / S + 1 : 1;
+      l.ny = l.h >= uint32_t(kPatch) ? (l.h - kPatch + S - 1) / S + 1 : 1;
       if (i >= finest_) {
         l.flow0 = flow;
         l.flow1 = flow + int32_t(l.w * l.h);
@@ -445,14 +458,12 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       const Status status = image.Create(vulkan_, dispatch_, finest.w, finest.h, VK_FORMAT_R16G16B16A16_SFLOAT, work);
       if (status != Status::kSuccess) return status;
     }
-    Status status = fallback_output_.Create(vulkan_, dispatch_, width_, height_, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
-                                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    if (status != Status::kSuccess) return status;
+    Status status = Status::kSuccess;
 
     const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     const VkDeviceSize pixels = VkDeviceSize(PictureW()) * PictureH();
     const std::array<std::pair<OwnedBuffer*, VkDeviceSize>, 5> buffers = {{
-        {&pyramid_, VkDeviceSize(std::max(1u, pyramid_floats_)) * 4},
+        {&pyramid_, 256},  // apklayer patch: only bound (upstream: pyramid_floats_ * 4); the pyramid is textures, no pass is built with df_down's buffer form
         {&flow_, VkDeviceSize(std::max(1u, flow_vectors_)) * 8},
         {&patch_flow_, VkDeviceSize(max_patches_) * 16},
         {&middle_, pixels * 4},
@@ -462,7 +473,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       status = buffer->Create(vulkan_, dispatch_, size, storage);
       if (status != Status::kSuccess) return status;
     }
-    status = clean_.Create(vulkan_, dispatch_, 64 + VkDeviceSize(Groups(PictureW(), 16)) * Groups(PictureH(), 16) * 2 * 4, storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+    status = clean_.Create(vulkan_, dispatch_, 64 + (CleanCells() + VkDeviceSize(Groups(PictureW(), 16)) * Groups(PictureH(), 16)) * 4, storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
     if (status != Status::kSuccess) return status;
     // 1.2.1: the halo disguise's decision per 4 x 4 block (v, applies), from df_halo to the cleanup.
     status = halo_.Create(vulkan_, dispatch_, (ProductOpts() & 512) != 0 ? VkDeviceSize(Groups(PictureW(), 4)) * Groups(PictureH(), 4) * 3 * 4 : 4, storage);
@@ -483,6 +494,13 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       return Status::kVulkanError;
     }
     return Status::kSuccess;
+  }
+
+  // apklayer patch: made for the first output that cannot be written directly (upstream: always; the shell's never needs it).
+  Status EnsureFallbackOutput() {
+    if (fallback_output_.image() != VK_NULL_HANDLE) return Status::kSuccess;
+    return fallback_output_.Create(vulkan_, dispatch_, width_, height_, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
   }
 
   Status EnsureCropImages() {
@@ -624,6 +642,9 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     P(Stage::kDown).stride = sets;
     if (retain_pyramid_) P(Stage::kDownB).stride = sets;
     P(Stage::kFinal).stride = P(Stage::kClean).stride = P(Stage::kHalo).stride = 1;
+    // apklayer patch: ReallyZero's phase form with the rest (the shell builds the engine on a thread and draws at any phase): at the first record it
+    // compiled on the shell's main thread (20 ms on an Adreno 732 without a shader cache)
+    if (ok && product_ && !EnsurePhasePipeline()) return Status::kVulkanError;
     return ok ? Status::kSuccess : Status::kVulkanError;
   }
 
@@ -643,25 +664,31 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   }
 
   void BindSampled(Stage stage, uint32_t set, uint32_t binding, VkImageView view, VkImageLayout layout) {
-    VkDescriptorImageInfo info{sampler_, view, layout};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = P(stage).sets[set];
-    write.dstBinding = binding;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    write.pImageInfo = &info;
-    dispatch_.update_descriptor_sets(vulkan_.device, 1, &write, 0, nullptr);
+    WriteImage(P(stage).sets[set], binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {sampler_, view, layout});
   }
 
   void BindStorageImage(Stage stage, uint32_t set, uint32_t binding, VkImageView view) {
-    VkDescriptorImageInfo info{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = P(stage).sets[set];
+    WriteImage(P(stage).sets[set], binding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL});
+  }
+
+  // apklayer patch: written now, or (batching_) with the record's other image descriptors by FlushDescriptors
+  void WriteImage(VkDescriptorSet set, uint32_t binding, VkDescriptorType type, const VkDescriptorImageInfo& info) {
+    if (writes_ == kMaxWrites) FlushDescriptors(true);
+    write_info_[writes_] = info;
+    VkWriteDescriptorSet& write = write_[writes_];
+    write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set;
     write.dstBinding = binding;
     write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    write.pImageInfo = &info;
-    dispatch_.update_descriptor_sets(vulkan_.device, 1, &write, 0, nullptr);
+    write.descriptorType = type;
+    write.pImageInfo = &write_info_[writes_++];
+    if (!batching_) FlushDescriptors();
+  }
+
+  void FlushDescriptors(bool more = false) {
+    if (writes_) dispatch_.update_descriptor_sets(vulkan_.device, writes_, write_, 0, nullptr);
+    writes_ = 0;
+    batching_ = more;
   }
 
   // Everything but the Reals and the output, for every set of every df pass: set l binds level l's textures (the pyramid pass, its finer
@@ -705,8 +732,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     // RZ+ HUD hold: each pixel's run of pairs (shaders/df/df_final.comp, acc[]); the dummy elsewhere.
     if (product_)
       for (uint32_t set = 0; set < uint32_t(P(Stage::kFinal).sets.size()); ++set) BindBuffer(Stage::kFinal, set, 5, hud_runs_);
-    for (Stage stage : {Stage::kFinal, Stage::kClean})
-      for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set) BindStorageImage(stage, set, 20, fallback_output_.view());
+    // Binding 20, the output, is written by each record before its dispatches (apklayer patch: no placeholder, the internal image is made on demand).
   }
 
   // ---- recording ---------------------------------------------------------------------------------------------------------------------------
@@ -785,17 +811,31 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     const VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     // Normally every internal image is rewritten. On a cache hit, A is the exact
     // former B and stays GENERAL; only the other pyramid bank is discarded.
-    std::vector<VkImage> internal;
+    // apklayer patch: one barrier command for all of them (upstream: one each)
+    std::array<VkImageMemoryBarrier2, 2 * kMaxLevels + 2> internal;
+    uint32_t count = 0;
+    const auto discard = [&](VkImage image) {
+      VkImageMemoryBarrier2& barrier = internal[count++];
+      barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+      barrier.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+      barrier.dstStageMask = kCompute;
+      barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+      barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+      barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.image = image;
+      barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    };
     for (size_t l = 0; l < levels_.size(); ++l) {
-      if (!pyramid_reuse_ || pyramid_a_ != 0) internal.push_back(pyr_a_[l].image());
-      if (!pyramid_reuse_ || pyramid_a_ != 1) internal.push_back(pyr_b_[l].image());
+      if (!pyramid_reuse_ || pyramid_a_ != 0) discard(pyr_a_[l].image());
+      if (!pyramid_reuse_ || pyramid_a_ != 1) discard(pyr_b_[l].image());
     }
-    internal.push_back(flow_image_[0].image());
-    internal.push_back(flow_image_[1].image());
-    for (VkImage image : internal) {
-      ImageBarrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, kCompute,
-                   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    }
+    discard(flow_image_[0].image());
+    discard(flow_image_[1].image());
+    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependency.imageMemoryBarrierCount = count;
+    dependency.pImageMemoryBarriers = internal.data();
+    dispatch_.cmd_pipeline_barrier_2(cmd, &dependency);
 
     // The pyramid: level 1 from the Reals (mode 2), each coarser level from the one above (mode 1, four bilinear fetches).
     for (size_t l = 1; l < levels_.size(); ++l) {
@@ -811,9 +851,11 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     // Coarse to fine: the starting flow, the patch search and the densification, both directions at once.
     const int top = int(levels_.size()) - 1;
     // RZ+: the camera's shift on the coarsest level (shaders/df/df_cam.comp), one group per candidate shift, into c_pad[0] of the cleanup
-    // buffer, which the picture part zeroes only after the search has read it.
+    // buffer, which nothing after the search reads.
     if (product_) {
-      dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 64, 0);
+      // apklayer patch: with the cells' counts, once for the search and the picture part (upstream filled the buffer again there with no barrier after
+      // the search's reads: a write-after-write hazard)
+      dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 64 + CleanCells() * 4, 0);
       MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kCompute, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
       Push cam;
       cam.a[0] = int32_t(levels_[size_t(top)].w); cam.a[1] = int32_t(levels_[size_t(top)].h);
@@ -829,12 +871,15 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
         up.b[0] = int32_t(C.w); up.b[1] = int32_t(C.h); up.b[2] = C.flow0; up.b[3] = C.flow1;
       }
       up.c[0] = l == top ? 1 : 0;
-      Dispatch(cmd, Stage::kUp, 0, &up, sizeof(up), Groups(L.w, 8), Groups(L.h, 8));
-      ComputeBarrier(cmd);
+      if (!use_quad_) {  // apklayer patch: df_patch_q reads the coarser level itself
+        Dispatch(cmd, Stage::kUp, 0, &up, sizeof(up), Groups(L.w, 8), Groups(L.h, 8));
+        ComputeBarrier(cmd);
+      }
       Push patch;
       patch.a[0] = int32_t(L.w); patch.a[1] = int32_t(L.h);
+      patch.a[2] = up.b[2]; patch.a[3] = l < top ? 1 : 0;  // apklayer patch: the coarser level's flow (df_patch_q)
       patch.b[0] = int32_t(L.nx); patch.b[1] = int32_t(L.ny); patch.b[2] = L.flow0; patch.b[3] = kPatch;
-      patch.c[0] = kStride; patch.c[1] = product_ ? flow_iterations_ : kIterations;  /* apklayer patch: flow_iterations_ */ patch.c[2] = 1;
+      patch.c[0] = LevelStride(size_t(l)); patch.c[1] = product_ ? flow_iterations_ : kIterations;  /* apklayer patch: flow_iterations_ */ patch.c[2] = 1;
       if (starts_ && l <= int(finest_) + kStartLevels) {
         patch.p[0] = 1.0f;
         patch.p[1] = have_last_ ? 1.0f : 0.0f;
@@ -856,7 +901,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       Push dense;
       dense.a[0] = int32_t(L.w); dense.a[1] = int32_t(L.h);
       dense.b[0] = int32_t(L.nx); dense.b[1] = int32_t(L.ny); dense.b[2] = L.flow0; dense.b[3] = kPatch;
-      dense.c[0] = kStride; dense.c[1] = l == int(finest_) ? 1 : 0; dense.c[2] = 1;
+      dense.c[0] = LevelStride(size_t(l)); dense.c[1] = l == int(finest_) ? 1 : 0; dense.c[2] = 1;
       Dispatch(cmd, Stage::kDense, PyramidSet(uint32_t(l)), &dense, sizeof(dense), Groups(L.w, 8), Groups(L.h, 8));
       Dispatch(cmd, Stage::kDense1, PyramidSet(uint32_t(l)), &dense, sizeof(dense), Groups(L.w, 8), Groups(L.h, 8));
       ComputeBarrier(cmd);
@@ -882,14 +927,20 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     // the tile list nor the cleanup: the doubt marks the final pass still sets go nowhere.
     const bool cleanup = product_ || kBaseClean;
     if (cleanup) {
-      dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 64 + VkDeviceSize(Groups(PictureW(), 16)) * Groups(PictureH(), 16) * 4, 0);
+      // apklayer patch: the pair's first picture finds it zeroed by RecordFlowPart; another phase keeps c_cut (byte 56), the cut test runs once a pair
+      if (!first) {
+        dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 56, 0);
+        dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 64, CleanCells() * 4, 0);
+      } else if (!product_) {
+        dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 64 + CleanCells() * 4, 0);
+      }
       if (product_ && !hud_runs_zeroed_) {
         dispatch_.cmd_fill_buffer(cmd, hud_runs_.buffer(), 0, VK_WHOLE_SIZE, 0);   // RZ+ HUD hold: every run starts at 0 pairs
         hud_runs_zeroed_ = true;
       }
       MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kCompute, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
     }
-    if (product_) {
+    if (product_ && first) {
       uint32_t level = uint32_t(levels_.size()) - 1;
       for (uint32_t k = 1; k < uint32_t(levels_.size()); ++k) {
         if (levels_[k].w <= kCutLevelWidth) {
@@ -1011,7 +1062,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   Backend backend_;
   uint32_t flow_max_width_ = kFlowMaxWidth;  // apklayer patch (CreateInfo::flow_max_width)
   int32_t flow_iterations_ = kProductIterations;  // apklayer patch (CreateInfo::flow_iterations)
+  int32_t flow_coarse_stride_ = kStride;  // apklayer patch (CreateInfo::flow_coarse_stride)
   uint32_t final_candidates_ = 0;  // apklayer patch (CreateInfo::final_candidates)
+  bool final_light_ = false;  // apklayer patch (CreateInfo::final_light)
+  bool halo_fill_ = true;  // apklayer patch (CreateInfo::halo_fill)
   uint32_t finest_ = kFinest;  // the finest solved level (RC6 proposals: 2)
   bool starts_ = false;        // the search's other starts and the agreement test: RC5 and RC7
   uint32_t picture_w_ = 0, picture_h_ = 0;  // the picture's size when it is not the flow's Reals' size (RC7)
@@ -1054,6 +1108,11 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   PFN_vkCmdDispatchIndirect cmd_dispatch_indirect_ = nullptr;
   VkSampler sampler_ = VK_NULL_HANDLE;
   uint32_t frame_contexts_ = 1, slot_ = 0;
+  static constexpr uint32_t kMaxWrites = 16;  // apklayer patch: WriteImage's batch
+  VkWriteDescriptorSet write_[kMaxWrites];
+  VkDescriptorImageInfo write_info_[kMaxWrites];
+  uint32_t writes_ = 0;
+  bool batching_ = false;
 };
 
 }  // namespace

@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
+#include <linux/sync_file.h>
 #include "framegen_int.h"
 
 #ifdef HAVE_SHARPEN
@@ -21,6 +24,18 @@ long long fgc_mono_us(void)
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (long long)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+/* when a signalled fence signalled: the kernel keeps it, so the main loop need not wake at that moment to measure a draw */
+long long fgc_fence_us(int fd)
+{
+    struct sync_fence_info fi[8];
+    struct sync_file_info si = { .num_fences = 8, .sync_fence_info = (uint64_t)(uintptr_t)fi };
+    memset(fi, 0, sizeof fi);
+    if (ioctl(fd, SYNC_IOC_FILE_INFO, &si) < 0 || si.status != 1) return 0;
+    uint64_t t = 0;
+    for (uint32_t i = 0; i < si.num_fences && i < 8; i++) if (fi[i].timestamp_ns > t) t = fi[i].timestamp_ns;
+    return (long long)(t / 1000);
 }
 
 double fgc_period_us(struct fgwin *fg)
@@ -136,6 +151,21 @@ double fgc_next_display(struct fgwin *fg, long long now, long long *idx)
     return fg->vs_us + k * per;
 }
 
+/* the refreshes without a new picture may go by without a commit: once the refresh is measured and is the output's own. After 1000 of them 48 refreshes are
+ * committed again, whose callbacks measure it anew (measure_refresh needs one a refresh) */
+int fgc_may_sleep(struct fgwin *fg)
+{
+    if (fg->vs_us <= 0 || fg->cb_n < 16 || fg->per_cnt || fg->per_said) return 0;
+    if (++fg->slept > 1048) fg->slept = 0;
+    return fg->slept <= 1000;
+}
+
+/* asleep: when to commit the next queued picture, half a ms after the refresh before its own (where a frame callback would have come); nothing queued: now */
+long long fgc_wake_us(struct fgwin *fg)
+{
+    return fg->nq ? (long long)(fg->vs_us + (double)(fg->q[0].idx - 1 - fg->vs_n) * fgc_period_us(fg)) + 500 : 0;
+}
+
 /* a picture's GPU time, measured for the pacing line (every picture is drawn: the app shares the GPU with them) */
 void fgc_lat_measure(struct fgwin *fg, double us)
 {
@@ -199,9 +229,9 @@ void fgc_stats_picture(struct fgwin *fg, long long now)
     double secs = (double)(now - fg->st_t0) / 1e6, n = fg->st_draw > 1 ? fg->st_draw - 1 : 1, avg = fg->st_sum / n;
     double sd = sqrt(fmax(0, fg->st_sum2 / n - avg * avg));
     fprintf(stderr, "[shell] %s: framegen: app %.1f fps (median %.2f ms), %.1f pictures/s, %ld repeats, %ld holds (waiting for a late frame), %ld late pictures, %ld redrawn, motion %ld stills %ld skips, "
-            "picture interval avg %.2f ms sd %.2f max %.2f, refresh %.2f ms, margin %.2f ms, GPU %.2f ms a picture, a pair's first done in %.2f ms (dev %.2f), drawn %d ahead, %s%d\n",
+            "picture interval avg %.2f ms sd %.2f max %.2f, refresh %.2f ms, margin %.2f ms, GPU %.2f ms a picture, a pair's first done in %.2f ms (dev %.2f), drawn %d ahead, %ld frames still, %s%d\n",
             fg->w->title, fg->st_app / secs, fg->app_us / 1000.0, fg->st_draw / secs, fg->st_repeat, fg->st_hold, fg->st_miss, fg->st_redraw, fg->st_still, fg->st_skip, avg, sd, fg->st_max,
-            fgc_period_us(fg) / 1000.0, fg->margin_s / 1000.0, fg->gpu_us / 1000.0, fg->lat_us / 1000.0, fg->lat_dev / 1000.0, fg->depth, fg->n >= FG_MAX ? "max " : "x", fg->n >= FG_MAX ? 0 : fg->n);
-    fg->st_t0 = now; fg->st_app = fg->st_draw = fg->st_repeat = fg->st_hold = fg->st_miss = fg->st_redraw = fg->st_still = fg->st_skip = 0; fg->st_sum = fg->st_sum2 = fg->st_max = 0;
+            fgc_period_us(fg) / 1000.0, fg->margin_s / 1000.0, fg->gpu_us / 1000.0, fg->lat_us / 1000.0, fg->lat_dev / 1000.0, fg->depth, fg->st_calm, fg->n >= FG_MAX ? "max " : "x", fg->n >= FG_MAX ? 0 : fg->n);
+    fg->st_t0 = now; fg->st_calm = fg->st_app = fg->st_draw = fg->st_repeat = fg->st_hold = fg->st_miss = fg->st_redraw = fg->st_still = fg->st_skip = 0; fg->st_sum = fg->st_sum2 = fg->st_max = 0;
 }
 #endif

@@ -20,15 +20,13 @@ void main() {
   }
   ivec2 q = ivec2(gl_GlobalInvocationID.xy);
   if (q.x >= tw || q.y >= th) return;
-  uint any_flag = 0u;
-  for (int b = -1; b <= 1; ++b)
-    for (int a = -1; a <= 1; ++a) {
-      ivec2 t = clamp(q + ivec2(a, b), ivec2(0), ivec2(tw - 1, th - 1));
-      any_flag |= c_words[t.y * tw + t.x];
-    }
-  if (any_flag == 0u) return;
+  // apklayer patch: only tiles where some pixel's 9 x 9 can hold enough doubts (was: any flag in the 3 x 3 tiles)
+  ivec2 cells = (pc.a.xy + 7) / 8;
+  bool touch = false;
+  for (int k = 0; k < 9 && !touch; ++k) touch = df_cells_doubts(2 * q - 1 + ivec2(k % 3, k / 3), cells) >= DF_CLEAN_LEAST;
+  if (!touch) return;
   uint at;
   if ((DF_PRODUCT_OPTS & 1) != 0) at = atomicAdd(c_args.x, 1u);
   else at = atomicAdd(c_count, 1u);
-  c_words[uint(tw * th) + at] = uint(q.x) | (uint(q.y) << 16);
+  c_words[uint(cells.x * cells.y) + at] = uint(q.x) | (uint(q.y) << 16);
 }

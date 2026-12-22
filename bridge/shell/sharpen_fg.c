@@ -5,6 +5,7 @@
  * GPU to 99 % and the game to 17 fps; CHANGELOG 2026-12-12). The scheduler is framegen.c. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,26 @@
 
 static int fg_into(struct sharpen *s, int a, int b, float t, struct slot *o, int ow, int oh, int src_slots);
 
+/* the end of a framegen draw: the timer's before the fence, so one flush submits both; a picture the filter upscales next (fg_chain) ends with that pass,
+ * whose GL commands come after these anyway: no flush and no fence here */
+static void fg_end(struct sharpen *s)
+{
+    gt_stop(&s->fg_time);
+    if (s->fg_chain) s->fence = -1;
+    else sh_gpu_end(s);
+}
+
+/* our motion pass, made when a picture first needs it (its ~35 GL programs build on the main thread; ZeroFG alone never uses them): NULL without */
+static struct sflow *flow_ensure(struct sharpen *s)
+{
+    if (!s->flow_tried) {  /* APKLAYER_FRAMEGEN_FLOW=0: the plain blend (a test knob) */
+        const char *e = getenv("APKLAYER_FRAMEGEN_FLOW");
+        s->flow_tried = 1;
+        if (!(e && !strcmp(e, "0"))) { s->flow = sflow_create(sh_program, sh_program_2d); if (!s->flow) fprintf(stderr, "[sharpen] frame generation: no motion pass (a shader did not build): plain blends\n"); }
+    }
+    return s->flow;
+}
+
 #ifdef HAVE_SHARPEN_ZFG
 static struct zfg_buf slot_zbuf(const struct slot *o)
 {
@@ -22,13 +43,38 @@ static struct zfg_buf slot_zbuf(const struct slot *o)
     return z;
 }
 
+/* GL's last read of zmid / gmid ends with the work just fenced (s->fence; -1: waited for): kept for ZeroFG's next picture, which writes them. Without it
+ * each picture began with a GL submission of its own, only to get a fence */
+static void zrd_keep(struct sharpen *s)
+{
+    if (s->zrd >= 0) close(s->zrd);
+    s->zrd = s->fence >= 0 ? fcntl(s->fence, F_DUPFD_CLOEXEC, 3) : -1;
+    if (s->fence >= 0 && s->zrd < 0) glFinish();
+}
+
+/* that end as a sync fd to wait for, or -1: it is over */
+static int zrd_wait(struct sharpen *s)
+{
+    if (s->zrd < 0) return -1;
+    struct pollfd p = { s->zrd, POLLIN, 0 };
+    if (poll(&p, 1, 0) == 0) {
+        int fd = fcntl(s->zrd, F_DUPFD_CLOEXEC, 3);
+        if (fd >= 0) return fd;
+        poll(&p, 1, -1);
+    }
+    close(s->zrd);
+    s->zrd = -1;
+    return -1;
+}
+
 static struct zfg_buf slot_buf(struct sharpen *s, int k) { return slot_zbuf(&s->out[k]); }
 
 /* app buffer buf (frame number id, -1 unknown) as ZeroFG can import it: copied by FS_MIX at t = 0 (exactly in[buf]) into a buffer of a listed modifier at
- * size ow x oh (the caller gives the buffer's own), once per frame number */
+ * size ow x oh (the caller gives the buffer's own), once per frame number: 1 drawn now, 0 there already, -1 */
 static int zfg_stage(struct sharpen *s, int buf, long long id, int ow, int oh, struct zfg_buf *z)
 {
     struct slot *o = &s->zst[buf];
+    int drawn = 0;
     if (!o->bo || o->w != ow || o->h != oh) {
         if (o->bo) sh_slot_free(s, o);
         if (sh_slot_make(s, o, ow, oh) < 0) { sh_slot_free(s, o); return -1; }
@@ -46,10 +92,31 @@ static int zfg_stage(struct sharpen *s, int buf, long long id, int ow, int oh, s
         glUniform1f(glGetUniformLocation(s->mix_prog, "ag"), 0.0f);
         sh_draw();
         s->zst_id[buf] = id;
+        drawn = 1;
     }
     struct zfg_buf r = { o->fd, DRM_FORMAT_XRGB8888, o->w, o->h, o->stride, gbm_bo_get_offset(o->bo, 0), o->modifier };
     *z = r;
-    return 0;
+    return drawn;
+}
+
+/* the engine for picture b's size: started with framegen's first picture (a real frame: before the first pair is there) and made on a thread, as is another
+ * size's. 1 ready, 0 not yet (the caller shows the nearer real frame), -1 no ZeroFG. APKLAYER_FRAMEGEN_ZFG_WAIT=1 waits for it (sharpen-test) */
+static int zfg_want(struct sharpen *s, int b, struct slot *o, int src_slots)
+{
+    static int wait = -1;
+    if (wait < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_WAIT"); wait = e && !strcmp(e, "1"); }
+    const struct zfg_buf *z = &s->zin[b];
+    int own = src_slots || z->modifier == 0x00ffffffffffffffull || z->fd < 0;  /* a picture in a buffer of ours (zfg_stage's copy) */
+    int w = src_slots ? s->out[b].w : s->in[b].w, h = src_slots ? s->out[b].h : s->in[b].h;
+    uint32_t fourcc = own ? DRM_FORMAT_XRGB8888 : z->fourcc;
+    if (!s->zfg_tried) {
+        s->zfg_tried = 1;
+        struct zfg_buf probe = slot_zbuf(o);  /* a buffer of ours: the app's may have no explicit modifier */
+        if (probe.fd >= 0) s->zfg = zfg_start(&probe, w, h, fourcc);
+    }
+    int r = s->zfg ? zfg_ready(s->zfg, w, h, fourcc, wait || !s->async) : -1;
+    if (r < 0 && s->zfg) { zfg_close(s->zfg); s->zfg = NULL; }
+    return r;
 }
 
 /* Frame generation by ZeroFG (sharpen_zfg.h) into slot o (an output slot, or gmid): the pictures are the app's buffers or (src_slots) the filter's output slots, whose GL work it waits
@@ -58,22 +125,16 @@ static int zfg_stage(struct sharpen *s, int buf, long long id, int ow, int oh, s
 static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, int src_slots)
 {
     struct zfg_buf za = src_slots ? slot_buf(s, a) : s->zin[a], zb = src_slots ? slot_buf(s, b) : s->zin[b], zo = slot_zbuf(o);
-    int gl = src_slots || s->fg_chain;  /* fg_chain: GL's upscale of the last picture may still read gmid, which ZeroFG writes now */
-    if (!s->zfg_tried) {
-        s->zfg_tried = 1;
-        struct zfg_buf probe = zo;  /* a buffer of ours: the app's may have no explicit modifier */
-        if (probe.fd >= 0) s->zfg = zfg_open(&probe);
-    }
-    if (!s->zfg) return -1;
+    int gl = src_slots, da = 0, db = 0;
     if (s->async && zfg_busy(s->zfg)) return -3;  /* pictures drawn ahead fill its contexts: later, never a wait on the main thread */
     /* an app buffer of no explicit modifier, or with metadata planes (fd -1: ZeroFG takes one plane), goes through a copy of ours */
     if (!src_slots && (za.modifier == 0x00ffffffffffffffull || zb.modifier == 0x00ffffffffffffffull || za.fd < 0 || zb.fd < 0)) {
         /* at the app's own size: ZeroFG works on the game's pixels, the blit into the slot scales (a render scale below 100 %: fewer pixels) */
-        if (!s->in[a].tex || !s->in[b].tex || zfg_stage(s, a, s->fg_ida, s->in[a].w, s->in[a].h, &za) < 0 || zfg_stage(s, b, s->fg_idb, s->in[b].w, s->in[b].h, &zb) < 0) return -1;
-        gl = 1;
+        if (!s->in[a].tex || !s->in[b].tex || (da = zfg_stage(s, a, s->fg_ida, s->in[a].w, s->in[a].h, &za)) < 0 || (db = zfg_stage(s, b, s->fg_idb, s->in[b].w, s->in[b].h, &zb)) < 0) return -1;
+        gl = da || db;  /* a copy made for an earlier picture: that one's submission waited for it */
     }
-    /* APKLAYER_FRAMEGEN_HYBRID: the weight of our motion pass's picture averaged into ZeroFG's (0 off). Default 0.5 on a dedicated GPU (RTX 5060 Ti at
-     * 2236x936: 0.69 ms of GPU a picture against 0.31), off on an integrated one (our pass alone takes ~3 ms on mp100's Vega 8, its budget is 3.3) */
+    /* APKLAYER_FRAMEGEN_HYBRID: the weight of our motion pass's picture averaged into ZeroFG's (0 off). Default 0.5 on a dedicated GPU, our
+     * pass in its light form (sharpen_flow.c), off on an integrated one (our pass alone takes ~3 ms on mp100's Vega 8, its budget is 3.3) */
     float hyb = s->zfg_hybw;
     if (hyb < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_HYBRID"); hyb = e && *e ? (float)atof(e) : zfg_discrete(s->zfg) ? 0.5f : 0.0f; hyb = hyb < 0 ? 0 : hyb > 1 ? 1 : hyb; s->zfg_hybw = hyb; }
     static float amt_env = -2;  /* APKLAYER_FRAMEGEN_ZFG_SHARP=0..1: CAS on the generated picture. Default 0, none (owner, 2026-12-22): without the hybrid the pass is skipped and ZeroFG
@@ -81,6 +142,8 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
     if (amt_env < -1) { const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_SHARP"); amt_env = e && *e ? (float)atof(e) : -1; }
     float amt = amt_env > 0 ? (amt_env > 1 ? 1 : amt_env) : 0.0f;
     int cas = (amt > 0 || hyb > 0) && s->zcas_prog && s->create_sync && s->wait_sync && za.w == zb.w && za.h == zb.h;
+    int direct = cas && hyb <= 0 && zfg_sharpens(s->zfg, &zo);  /* apklayer patch: ZeroFG sharpens into the slot itself: no zmid, no blit, no GL pass */
+    if (direct) cas = 0;
     if (cas && (!s->zmid.bo || s->zmid.w != za.w || s->zmid.h != za.h)) {
         if (sh_slot_make(s, &s->zmid, za.w, za.h) < 0) { sh_slot_free(s, &s->zmid); cas = 0; }
         else s->zmid_new = 1;
@@ -89,25 +152,29 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
     if (cas) zk = (struct zfg_buf){ s->zmid.fd, DRM_FORMAT_XRGB8888, s->zmid.w, s->zmid.h, s->zmid.stride, gbm_bo_get_offset(s->zmid.bo, 0), s->zmid.modifier };
     if (za.fd < 0 || zb.fd < 0 || zk.fd < 0) return -1;
     int wait = -1;
-    if (gl || cas) {  /* the filter drew those slots with GL, or GL still reads zmid for a picture drawn ahead: a native fence after that work, else all of it finished here */
+    if (gl) {  /* the filter drew those slots with GL, or the copies above: a native fence after that work, else all of it finished here */
         EGLSyncKHR sy = s->create_sync && s->dup_fence ? s->create_sync(s->dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL) : EGL_NO_SYNC_KHR;
         if (sy != EGL_NO_SYNC_KHR) { glFlush(); wait = s->dup_fence(s->dpy, sy); s->destroy_sync(s->dpy, sy); }
         if (wait < 0) glFinish();
-    }
+    } else if (cas || s->fg_chain) wait = zrd_wait(s);  /* GL may still read zmid or gmid for the picture before */
     int fence = -1;
-    if (zfg_draw(s->zfg, &za, &zb, s->fg_ida >= 0 ? (uint64_t)s->fg_ida + 1 : 0, s->fg_idb >= 0 ? (uint64_t)s->fg_idb + 1 : 0, t, &zk, wait, &fence) < 0) {
+    if (zfg_draw(s->zfg, &za, &zb, s->fg_ida >= 0 ? (uint64_t)s->fg_ida + 1 : 0, s->fg_idb >= 0 ? (uint64_t)s->fg_idb + 1 : 0, t, &zk, direct ? amt : 0.0f, wait, &fence) < 0) {
+        if (da > 0) s->zst_id[a] = -2;  /* no submission waited for the copies: made again */
+        if (db > 0) s->zst_id[b] = -2;
         if (++s->zfg_fail >= 3) { fprintf(stderr, "[sharpen] ZeroFG failed 3 times in a row: our motion pass from now on\n"); zfg_close(s->zfg); s->zfg = NULL; }
         return -1;
     }
     s->zfg_fail = 0;
     int ours = 0;  /* the hybrid's other half, drawn by GL while ZeroFG's Vulkan work runs */
-    if (cas && hyb > 0 && s->flow && ((s->omid.bo && s->omid.w == o->w && s->omid.h == o->h) || (sh_slot_free(s, &s->omid), sh_slot_make(s, &s->omid, o->w, o->h) == 0))) {
-        int sharp = s->fg_sharp && (src_slots || (s->in[a].w == o->w && s->in[a].h == o->h && s->in[b].w == o->w && s->in[b].h == o->h));
+    if (cas && hyb > 0 && flow_ensure(s) && ((s->omid.bo && s->omid.w == o->w && s->omid.h == o->h) || (sh_slot_free(s, &s->omid), sh_slot_make(s, &s->omid, o->w, o->h) == 0))) {
         static float ag = -1;
         if (ag < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ANTIGHOST"); ag = e && *e ? (float)atof(e) : 1.0f; ag = ag < 0 ? 0 : ag > 1 ? 1 : ag; }
-        ours = sflow_draw(s->flow, sh_rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ag, sharp,
+        int cr = amt <= 0 && s->fg_sharp && (src_slots || (s->in[a].w == o->w && s->in[a].h == o->h && s->in[b].w == o->w && s->in[b].h == o->h));  /* nothing sharpens after: sharp samples (+0.03 ms on an RTX 5060 Ti, detail 0.75 -> 0.79) */
+        if (!s->fg_untimed) gt_begin(&s->fg_time);
+        ours = sflow_draw(s->flow, sh_rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ag, cr ? -2 : -1,  /* light */
                           o->w, o->h, s->omid.fbo) == 0;
         gt_end(&s->fg_time);  /* the GL timer holds our pass alone (not the wait for ZeroFG below): framegen_gpu_us adds it to ZeroFG's time */
+        if (s->fg_untimed) glFlush();  /* as gt_end does: our pass runs beside ZeroFG's work, not after the wait below */
         s->zfg_hyb = 1;
         glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
         glEnableVertexAttribArray(0);
@@ -146,7 +213,8 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
         glUniform2f(glGetUniformLocation(s->zcas_prog, "px"), 1.0f / (float)s->zmid.w, 1.0f / (float)s->zmid.h);
         glUniform1f(glGetUniformLocation(s->zcas_prog, "amt"), amt);
         sh_draw();
-        sh_gpu_end(s);  /* s->fence for the async callers, else waited for */
+        fg_end(s);  /* s->fence for the async callers, else waited for */
+        if (!s->fg_chain) zrd_keep(s);
         return 0;
     }
     if (s->async) s->fence = fence;
@@ -185,7 +253,6 @@ static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int o
 /* the picture of a and b at t drawn into slot o (ow x oh), ended by sh_gpu_end (s->fence for the async callers): 0, -1 nothing drawn, -3 ZeroFG busy */
 static int fg_into(struct sharpen *s, int a, int b, float t, struct slot *o, int ow, int oh, int src_slots)
 {
-    gt_begin(&s->fg_time);  /* ended by the callers (framegen_async, framegen_render, up_impl) */
     glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
@@ -194,20 +261,18 @@ static int fg_into(struct sharpen *s, int a, int b, float t, struct slot *o, int
     glViewport(0, 0, ow, oh);
     static float ag = -1;
     if (ag < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ANTIGHOST"); ag = e && *e ? (float)atof(e) : 1.0f; ag = ag < 0 ? 0 : ag > 1 ? 1 : ag; }
-    if (!s->flow_tried) {  /* APKLAYER_FRAMEGEN_FLOW=0: the plain blend (a test knob) */
-        const char *e = getenv("APKLAYER_FRAMEGEN_FLOW");
-        s->flow_tried = 1;
-        if (!(e && !strcmp(e, "0"))) { s->flow = sflow_create(sh_program, sh_program_2d); if (!s->flow) fprintf(stderr, "[sharpen] frame generation: no motion pass (a shader did not build): plain blends\n"); }
-    }
 #ifdef HAVE_SHARPEN_ZFG
-    int zr = a != b && t > 0.0f && t < 1.0f ? zfg_impl(s, a, b, t, o, src_slots) : -1;
+    int zw = zfg_want(s, b, o, src_slots);
+    int zr = zw > 0 && a != b && t > 0.0f && t < 1.0f ? zfg_impl(s, a, b, t, o, src_slots) : -1;
+    if (zw == 0) t = t < 0.5f ? 0.0f : 1.0f;  /* the engine is still being made: the nearer real frame */
     if (zr == -3) return -3;  /* ZeroFG busy with pictures drawn ahead: the caller draws this one later */
     if (zr == 0) return 0;
 #endif
+    if (!s->fg_untimed) gt_begin(&s->fg_time);  /* our own passes only (ZeroFG has its timestamps): a query around them cost each ZeroFG picture two GL submissions. Ended by fg_end */
     int sharp = s->fg_sharp && (src_slots || (s->in[a].w == ow && s->in[a].h == oh && s->in[b].w == ow && s->in[b].h == oh));  /* the sharp samples work on the source's texels */
-    if (s->flow && a != b && t > 0.0f && t < 1.0f &&
+    if (a != b && t > 0.0f && t < 1.0f && flow_ensure(s) &&
         sflow_draw(s->flow, sh_rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ag, sharp, ow, oh, o->fbo) == 0) {
-        sh_gpu_end(s);
+        fg_end(s);
         return 0;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
@@ -231,7 +296,7 @@ static int fg_into(struct sharpen *s, int a, int b, float t, struct slot *o, int
     glUniform1f(glGetUniformLocation(prog, "t"), t < 0 ? 0 : t > 1 ? 1 : t);
     glUniform1f(glGetUniformLocation(prog, "ag"), ag);
     sh_draw();
-    sh_gpu_end(s);  /* waited for, or a native fence in s->fence for the async wrapper */
+    fg_end(s);  /* waited for, or a native fence in s->fence for the async wrapper */
     return 0;
 }
 int framegen_render(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh)
@@ -265,7 +330,7 @@ static int framegen_async(struct sharpen *s, int a, int b, float t, int ow, int 
 static double fg_gpu_us(struct sharpen *s)
 {
 #ifdef HAVE_SHARPEN_ZFG
-    if (s && s->zfg) {  /* ZeroFG's own timestamps (its work is on its Vulkan queue); the hybrid's: plus our pass's GL time (zfg_impl) */
+    if (s && s->zfg && zfg_name(s->zfg)[0]) {  /* (no name yet: still being made) ZeroFG's own timestamps (its work is on its Vulkan queue); the hybrid's: plus our pass's GL time (zfg_impl) */
         double g = gt_take(&s->fg_time), z = zfg_gpu_us(s->zfg);
         return s->zfg_hyb && g > 0 && z >= 0 ? z + g : z;
     }
@@ -280,7 +345,32 @@ double framegen_gpu_us(struct sharpen *s)
     return g >= 0 && u >= 0 ? g + u : g >= 0 ? g : u;
 }
 
+/* the pictures frame generation works in go back (the free output slots, the intermediate and staging copies, ZeroFG's working memory; off: its Vulkan
+ * device too): all made again by the next draw. -1: the neural pass holds the instance, nothing done (never waited for) */
+int framegen_release(struct sharpen *s, int off)
+{
+    if (!s || pthread_mutex_trylock(&s->lock) != 0) return -1;
+    if (s->ready) {
+        eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
+#ifdef HAVE_SHARPEN_ZFG
+        if (!off) zfg_release(s->zfg);
+        else if (s->zfg) { zfg_close(s->zfg); s->zfg = NULL; s->zfg_tried = 0; }
+        if (s->zmid.bo) sh_slot_free(s, &s->zmid);
+        if (s->omid.bo) sh_slot_free(s, &s->omid);
+        for (int i = 0; i < BUFS; i++) if (s->zst[i].bo) { sh_slot_free(s, &s->zst[i]); s->zst_id[i] = -2; }
+#endif
+        if (s->gmid.bo) sh_slot_free(s, &s->gmid);
+        sflow_trim(s->flow);
+        for (int i = 0; i < SLOTS; i++) if (!s->out[i].busy && s->out[i].bo) sh_slot_trim(s, i);
+        glFlush();
+        eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+    pthread_mutex_unlock(&s->lock);
+    return 0;
+}
+
 void framegen_set_pair(struct sharpen *s, long long a, long long b) { if (s) { s->fg_ida = a; s->fg_idb = b; } }
+void framegen_set_timed(struct sharpen *s, int on) { if (s) s->fg_untimed = !on; }
 void framegen_set_sharp(struct sharpen *s, int on) { if (s) s->fg_sharp = on; }
 
 int framegen_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int *fence)
@@ -354,23 +444,28 @@ static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int
     struct slot *o = &s->out[k];
     sharp = sharp < 0 ? 0 : sharp > 1 ? 1 : sharp;
     if (a == b || t <= 0.0f || t >= 1.0f) {  /* a real frame: the filter on the app's buffer itself, as the filter alone draws it */
-        gt_begin(&s->up_time);
+        if (!s->fg_untimed) gt_begin(&s->up_time);
         int buf = t <= 0.0f && a != b ? a : b, plain = kind == 1 && sh_fast_bind(s, buf) != s->fast_prog;
         up_pass(s, kind, plain ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES, plain ? s->in[buf].tex2d : s->in[buf].tex, gw, gh, o, ow, oh, sharp);
-        gt_end(&s->up_time);
+        gt_stop(&s->up_time);
     } else {
-        if ((!s->gmid.bo || s->gmid.w != gw || s->gmid.h != gh) && (sh_slot_free(s, &s->gmid), sh_slot_make(s, &s->gmid, gw, gh) < 0)) { sh_slot_free(s, &s->gmid); return -1; }
+        int fresh_g = !s->gmid.bo || s->gmid.w != gw || s->gmid.h != gh;
+        if (fresh_g && (sh_slot_free(s, &s->gmid), sh_slot_make(s, &s->gmid, gw, gh) < 0)) { sh_slot_free(s, &s->gmid); return -1; }
         s->fg_chain = 1;
         int rc = fg_into(s, a, b, t, &s->gmid, gw, gh, 0);  /* the picture at the game's size (ZeroFG, our motion pass or the blend), its end in s->fence */
         s->fg_chain = 0;
         gt_end(&s->fg_time);
         if (rc < 0) { if (s->fence >= 0) close(s->fence); s->fence = -1; return rc; }
         gl_wait_fence(s);
-        gt_begin(&s->up_time);
+        if (fresh_g) glFinish();  /* as zmid's first read (zfg_impl): ZeroFG may have written gmid itself */
+        if (!s->fg_untimed) gt_begin(&s->up_time);
         up_pass(s, kind, GL_TEXTURE_2D, s->gmid.tex, gw, gh, o, ow, oh, sharp);  /* gmid is written again only after this read: GL keeps the order, ZeroFG waits (fg_chain) */
-        gt_end(&s->up_time);
+        gt_stop(&s->up_time);
     }
     sh_gpu_end(s);  /* waited for, or s->fence for the async caller */
+#ifdef HAVE_SHARPEN_ZFG
+    zrd_keep(s);
+#endif
     o->busy = 1;
     o->used = ++s->tick;
     s->last = k;

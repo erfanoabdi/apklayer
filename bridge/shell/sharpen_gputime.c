@@ -48,14 +48,19 @@ void gt_begin(struct gtimer *g)
     g->active = 1;
 }
 
-void gt_end(struct gtimer *g)
+int gt_stop(struct gtimer *g)
 {
-    if (g->state != 1 || !g->active) return;
+    if (g->state != 1 || !g->active) return 0;
     ((PFNGLENDQUERYEXTPROC)g->end)(GL_TIME_ELAPSED_EXT);
-    glFlush();  /* the end in the command stream now, not with the next picture */
     g->pending[g->head] = 1;
     g->head = (g->head + 1) % 4;
     g->active = 0;
+    return 1;
+}
+
+void gt_end(struct gtimer *g)
+{
+    if (gt_stop(g)) glFlush();  /* the end in the command stream now, not with the next picture */
 }
 
 double gt_take(struct gtimer *g)

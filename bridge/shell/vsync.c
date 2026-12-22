@@ -53,7 +53,8 @@ int window_app_refresh_mhz(const struct window *w) { return uncapped(w) ? uncap_
 
 static long long interval_us(void)
 {
-    int mhz = source_win ? window_app_refresh_mhz(source_win) : output_refresh_mhz;
+    /* a suspended window that is still active (a locked screen, displays off) shows nothing: the output's refresh, not the uncapped rate (apklayer patch) */
+    int mhz = source_win ? (source_win->suspended ? window_refresh_mhz(source_win) : window_app_refresh_mhz(source_win)) : output_refresh_mhz;
     if (mhz <= 0) mhz = 60000;
     return source_win && source_win->suspended && !source_win->activated ? 100000 : 1000000000LL / mhz;  /* a hidden inactive window: 10 Hz */
 }

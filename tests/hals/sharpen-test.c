@@ -6,7 +6,9 @@
  * SHARPEN_FG_UP=kind (1 fast, 2 EASU + RCAS; with SHARPEN_SEQ=2): frame generation at the game's size with the filter after it (framegen_up_render_async), checked
  * against the picture drawn at w x h, imported back and filtered as an app frame (kind 2: run with APKLAYER_SHARPEN_AA=off APKLAYER_SHARPEN_TEMPORAL=off), and
  * a real frame against the filter alone; out.raw gets both new pictures. SHARPEN_FG_UP_LOOPS=n: n app frames each way, old (the filter on each frame at the
- * window size, framegen over its pictures) and new, interleaved over SHARPEN_FG_UP_ROUNDS rounds (3), SHARPEN_FG_PAIR pictures a frame (2), each waited for. */
+ * window size, framegen over its pictures) and new, interleaved over SHARPEN_FG_UP_ROUNDS rounds (3), SHARPEN_FG_PAIR pictures a frame (2), each waited for.
+ * SHARPEN_FG_START=ms (with SHARPEN_SEQ=2, APKLAYER_FRAMEGEN_ZFG_WAIT=0): framegen's start as the shell has it, a picture every ms: 6 real frames, 30 in-between
+ * pictures, then the same at a new size (64 lines fewer); prints how long the calling thread (the shell's main thread) stood in the calls. */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <gbm.h>
@@ -18,6 +20,7 @@
 #include <unistd.h>
 #include "../../bridge/shell/sharpen.h"
 
+static struct { int fd; uint32_t stride, off; uint64_t mod; } src[2];  /* the first two producer buffers (fg_start) */
 static void wait_fd(int fd) { if (fd >= 0) { struct pollfd pf = { fd, POLLIN, 0 }; poll(&pf, 1, 1000); close(fd); } }
 static double ms_since(const struct timespec *t0) { struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1); return (t1.tv_sec - t0->tv_sec) * 1e3 + (t1.tv_nsec - t0->tv_nsec) / 1e6; }
 
@@ -114,9 +117,110 @@ static int fg_up(struct sharpen *s, int w, int h, int ow, int oh, float sharp, u
     return bad ? 9 : 0;
 }
 
+/* SHARPEN_FG_START (see the top) */
+static int fg_start(struct sharpen *s, int w, int h, int ms)
+{
+    for (int size = 0; size < 2; size++) {
+        if (size) for (int b = 0; b < 2; b++) if (sharpen_import(s, b, 0x34325258u, w, h -= b ? 0 : 64, 1, &src[b].fd, &src[b].stride, &src[b].off, src[b].mod) < 0) { fprintf(stderr, "import failed\n"); return 4; }
+        double sum = 0, worst = 0;
+        fprintf(stderr, "framegen start %dx%d: calls over 2 ms:", w, h);
+        for (int i = 0; i < 36; i++) {
+            int sl, f2, fence = -1, real = i < 6, pair = 100 * size + i / 2;
+            struct timespec t0;
+            if (real) framegen_set_pair(s, -1, -1); else framegen_set_pair(s, pair, pair + 1);
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            int rc = framegen_render_async(s, real ? 1 : 0, 1, real ? 1.0f : i % 2 ? 0.66f : 0.33f, w, h, &sl, &f2, &fence);
+            double c = ms_since(&t0);
+            if (rc != 0) { fprintf(stderr, " failed (%d)\n", rc); return 8; }
+            sum += c; if (c > worst) worst = c;
+            if (c > 2) fprintf(stderr, " %s%d %.1f", real ? "real" : "between", real ? i : i - 6, c);
+            wait_fd(fence); sharpen_render_done(s);
+            sharpen_slot_release(s, sl);
+            double left = ms - ms_since(&t0);
+            if (left > 0) usleep((useconds_t)(left * 1000));
+        }
+        fprintf(stderr, "; worst %.1f, all 36 %.1f ms\n", worst, sum);
+    }
+    return 0;
+}
+
+/* SHARPEN_MEM=1: what this process holds on the GPU (each DRM client's drm-total-* less drm-shared-* in /proc/self/fdinfo: msm, amdgpu, i915; NVIDIA gives none) and its RSS */
+static void mem_line(const char *what)
+{
+    if (!getenv("SHARPEN_MEM")) return;
+    long long seen[64], gpu = 0, shared = 0, rss = 0;
+    int ns = 0;
+    for (int fd = 0; fd < 256; fd++) {
+        char p[64], l[256];
+        snprintf(p, sizeof p, "/proc/self/fdinfo/%d", fd);
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        long long id = -1, sum = 0, sh = 0, v;
+        char u[8];
+        while (fgets(l, sizeof l, f)) {
+            if (sscanf(l, "drm-client-id: %lld", &v) == 1) id = v;
+            else if (!strncmp(l, "drm-total-", 10) || !strncmp(l, "drm-shared-", 11)) {
+                u[0] = 0;
+                if (sscanf(strchr(l, ':') + 1, "%lld %7s", &v, u) < 1) continue;
+                v = !strcmp(u, "KiB") ? v * 1024 : !strcmp(u, "MiB") ? v << 20 : v;
+                if (l[4] == 't') sum += v; else sh += v;
+            }
+        }
+        fclose(f);
+        for (int i = 0; i < ns; i++) if (seen[i] == id) id = -1;
+        if (id >= 0 && ns < 64) { seen[ns++] = id; gpu += sum - sh; shared += sh; }
+    }
+    FILE *f = fopen("/proc/self/status", "r");
+    char l[256];
+    while (f && fgets(l, sizeof l, f)) sscanf(l, "VmRSS: %lld", &rss);
+    if (f) fclose(f);
+    fprintf(stderr, "mem %-34s GPU %7.1f MB, dmabufs %7.1f MB (once per client), RSS %6.1f MB\n", what, gpu / 1e6, shared / 1e6, rss * 1024 / 1e6);
+}
+
+/* n raw pictures of buffers 0 and 1, `held` output slots held at once; the ms of the first one */
+static double mem_draw(struct sharpen *s, int n, int held, int ow, int oh)
+{
+    static int id = 5000;
+    int sl[16], nh = 0;
+    double first = 0;
+    for (int i = 0; i < n; i++) {
+        int k = -1, f2, fence = -1;
+        struct timespec t0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (nh == held) { sharpen_slot_release(s, sl[0]); memmove(sl, sl + 1, sizeof *sl * (size_t)--nh); }
+        framegen_set_pair(s, id, id + 1); id++;
+        if (framegen_render_async(s, 0, 1, 0.4f, ow, oh, &k, &f2, &fence) != 0) { fprintf(stderr, "mem: a draw failed\n"); break; }
+        if (!i) first = ms_since(&t0);
+        if (fence >= 0) { struct pollfd pf = { fence, POLLIN, 0 }; poll(&pf, 1, 1000); close(fence); sharpen_render_done(s); }
+        sl[nh++] = k;
+    }
+    while (nh > 0) sharpen_slot_release(s, sl[--nh]);
+    return first;
+}
+
+static void mem_test(struct sharpen *s, int ow, int oh)
+{
+    mem_draw(s, 20, 3, ow, oh); mem_line("3 pictures held");
+    mem_draw(s, 20, 11, ow, oh); mem_line("after a peak of 11 held");
+    mem_draw(s, 1600, 3, ow, oh); mem_line("1600 pictures later, 3 held");
+    mem_draw(s, 20, 3, ow * 3 / 4, oh * 3 / 4); mem_line("another size");
+    mem_draw(s, 20, 3, ow, oh);
+    for (int off = 0; off < 2; off++) {
+        struct timespec t0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        framegen_release(s, off);
+        double r = ms_since(&t0);
+        mem_line(off ? "released (off)" : "released (idle)");
+        usleep(200000);  /* a real gap is longer: right after the frees the driver is still busy unmapping (msm: 40 ms in the next allocations) */
+        double f = mem_draw(s, 1, 1, ow, oh);
+        fprintf(stderr, "mem: the release took %.1f ms, the next picture's submit %.1f ms (a running one %.1f)\n", r, f, mem_draw(s, 3, 1, ow, oh));
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 7) { fprintf(stderr, "usage: sharpen-test in.raw w h out.raw ow oh [sharpness]\n"); return 2; }
+    setenv("APKLAYER_FRAMEGEN_ZFG_WAIT", "1", 0);  /* the first pictures too are ZeroFG's (0: real frames until its thread is done, as in the shell) */
     int w = atoi(argv[2]), h = atoi(argv[3]), ow = atoi(argv[5]), oh = atoi(argv[6]);
     float sharp = argc > 7 ? (float)atof(argv[7]) : 0.5f;
     int nseq = getenv("SHARPEN_SEQ") ? atoi(getenv("SHARPEN_SEQ")) : 1;
@@ -135,6 +239,7 @@ int main(int argc, char **argv)
         sharpen_accept(s, mods, n);
     }
     int slot = 0, fresh, slots[64];
+    mem_line("opened");
     const char *fge = getenv("SHARPEN_FRAMEGEN");
     if (fge && nseq != 2) { fprintf(stderr, "SHARPEN_FRAMEGEN needs SHARPEN_SEQ=2\n"); return 2; }
     uint8_t *out = malloc((size_t)ow * oh * 4 * (nseq + (fge ? 1 : 0)));
@@ -195,8 +300,11 @@ int main(int argc, char **argv)
         if (sharpen_readback(s, slot, out + (size_t)fr * ow * oh * 4) < 0) { fprintf(stderr, "readback failed\n"); return 6; }
         if (fr < 64) slots[fr] = slot;
         if (fr + 1 < nseq && !fge) sharpen_slot_release(s, slot);  /* frame generation keeps both filtered pictures as its sources */
+        if (fr < 2) { src[fr].fd = dup(dfd); src[fr].stride = stride; src[fr].off = off; src[fr].mod = gbm_bo_get_modifier(bo); }
         close(dfd);
     }
+    if (getenv("SHARPEN_FG_START") && nseq == 2) { int rc = fg_start(s, w, h, atoi(getenv("SHARPEN_FG_START"))); sharpen_close(s); return rc; }
+    mem_line("before frame generation");
     const char *fgr = getenv("SHARPEN_FRAMEGEN_RAW");  /* the blend of the two app buffers themselves (no filter: a game at the window's own pixels) */
     if (getenv("SHARPEN_FG_SHARP")) framegen_set_sharp(s, atoi(getenv("SHARPEN_FG_SHARP")));  /* SHARPEN_FG_SHARP=0: the motion pass's bilinear samples */
     if (fgr && nseq == 2 && !fge) {
@@ -220,6 +328,7 @@ int main(int argc, char **argv)
                 int s2, f3, fc = -1;
                 double g = framegen_gpu_us(s);
                 if (g >= 0) { gsum += g; gn++; }
+                if (getenv("SHARPEN_FG_TIMED")) framegen_set_timed(s, i % atoi(getenv("SHARPEN_FG_TIMED")) == 0);  /* =n: timer queries on one picture in n, as framegen.c */
                 framegen_set_pair(s, 1000 + i / per, 1001 + i / per);  /* consecutive frames: each one's luma pyramid is reused by the next pair */
                 if (framegen_render_async(s, 0, 1, (float)(i % per + 1) / (float)(per + 1), ow, oh, &s2, &f3, &fc) != 0) { fprintf(stderr, "framegen blend failed\n"); return 8; }
                 if (fc >= 0) { struct pollfd pf = { fc, POLLIN, 0 }; poll(&pf, 1, 1000); close(fc); sharpen_render_done(s); }
@@ -266,6 +375,21 @@ int main(int argc, char **argv)
         free(ref); free(got);
         if (maxd > 2) return 9;
     }
+    if (getenv("SHARPEN_FG_STILL")) {  /* SHARPEN_FG_STILL=n: framegen's stillness probe on each consecutive pair (and a frame with itself), then n more of them timed */
+        int n = atoi(getenv("SHARPEN_FG_STILL"));
+        struct timespec t0, t1;
+        fprintf(stderr, "framegen still: blocks changed");
+        for (int i = 0; i < nseq + n; i++) {
+            int fc = -1, a = i < nseq ? i : 0, b = i < nseq - 1 ? i + 1 : i < nseq ? i : 1;
+            if (i == nseq) clock_gettime(CLOCK_MONOTONIC, &t0);
+            if (framegen_still_async(s, a, b, 0, &fc) != 0) { fprintf(stderr, " probe failed\n"); return 8; }
+            if (fc >= 0) { struct pollfd pf = { fc, POLLIN, 0 }; poll(&pf, 1, 1000); close(fc); }
+            double d = framegen_still_take(s);
+            if (i < nseq) fprintf(stderr, " %.2f%%", d * 100);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        fprintf(stderr, " (the last: a frame with itself); %.3f ms a probe\n", n ? ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / n : 0.0);
+    }
     if (getenv("SHARPEN_FG_UP") && nseq == 2 && !fge && !fgr) { int rc = fg_up(s, w, h, ow, oh, sharp, &out, &nseq); if (rc) return rc; }
     const char *fgs = getenv("SHARPEN_FG_SEQ");  /* SHARPEN_FG_SEQ=t with SHARPEN_SEQ=N (<= 8): out.raw gets the N - 1 pictures at t between consecutive app buffers, in order (an engine's history acts) */
     if (fgs && !fge && !fgr) {
@@ -304,6 +428,7 @@ int main(int argc, char **argv)
         }
         nseq++;
     }
+    if (getenv("SHARPEN_MEM") && nseq >= 2) { sharpen_slot_release(s, slot); mem_test(s, ow, oh); }  /* the frame generation memory */
     struct sharpen_out info;
     if (sharpen_slot_info(s, slot, &info) < 0) { fprintf(stderr, "no slot info\n"); return 7; }
     fprintf(stderr, "ok: %dx%d -> %dx%d, output dmabuf stride %u modifier 0x%llx\n", w, h, ow, oh, info.stride, (unsigned long long)info.modifier);

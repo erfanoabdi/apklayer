@@ -51,6 +51,7 @@ struct sharpen {
     struct zfg *zfg; int zfg_tried, zfg_fail;     /* frame generation by ZeroFG (sharpen_zfg.h); NULL: our motion pass */
     struct slot zmid;                             /* ZeroFG's picture at its own size, before FS_ZCAS sharpens it into the output slot */
     int zmid_new;                                 /* zmid made since its last draw: one glFinish before FS_ZCAS reads it (sharpen_fg.c) */
+    int zrd;                                      /* the end of GL's last read of zmid / gmid (a sync fd; -1: over), which ZeroFG's next picture waits for */
     struct slot omid;                             /* the hybrid's other half: our motion pass's picture at the output size (APKLAYER_FRAMEGEN_HYBRID) */
     int zfg_hyb;                                  /* the hybrid ran: fg_time holds our pass's GL time (framegen_gpu_us adds it) */
     float zfg_hybw;                               /* the hybrid's weight (-1: not read yet; zfg_impl) */
@@ -67,6 +68,7 @@ struct sharpen {
     struct rt sm_src;                             /* their output: the source-sized picture before EASU, or the output-sized one before RCAS */
     GLuint blit_prog;                             /* a copy (FS_BLIT), where SMAA / CMAA2 fail */
     struct sflow *flow; int flow_tried;           /* the motion pass of frame generation (sharpen_flow.c); NULL: blends without motion */
+    int fg_untimed;                               /* framegen_set_timed(0): this picture goes without timer queries */
     struct gtimer fg_time;                        /* framegen pictures' GPU execution time (framegen_gpu_us) */
     long long fg_ida, fg_idb;                     /* the frame numbers of the next framegen draw's pair (framegen_set_pair; -1 unknown: no motion) */
     int fg_sharp;                                 /* the motion pass's samples sharp (framegen_set_sharp; on by default) */
@@ -95,6 +97,8 @@ struct sharpen {
     int aa_off, aa_smaa;                          /* APKLAYER_SHARPEN_AA=off|smaa: test knobs (FSR 1 alone; SMAA ultra where CMAA2 would run), not settings */
     int fp32;                                     /* the passes in highp, bit 0 EASU, bit 1 RCAS: APKLAYER_SHARPEN_FP16=0 both, =easu / =rcas only that one in 16 bit (A/B) */
     struct slot out[SLOTS];
+    uint32_t trimmed;                             /* slots whose buffer was freed (sharpen_trimmed): their wl_buffers go too */
+    int peak, peak0, picks;                       /* output slots held at once, at most, in this stretch of picks and the one before (slots_trim) */
     int nobuf_w, nobuf_h;                         /* the output size no buffer could be made for (pick_slot does not try it again) */
     int last;
     uint64_t accept[64];
@@ -108,6 +112,7 @@ struct sharpen {
     void (*discard)(GLenum, GLsizei, const GLenum *);  /* glDiscardFramebufferEXT / glInvalidateFramebuffer, or NULL (sh_discard) */
     GLuint fast2d_prog;                           /* FS_FAST reading a GL_TEXTURE_2D (gmid) */
     struct gtimer up_time;                        /* the upscale pass's GPU time (framegen_gpu_us adds it to the picture's) */
+    GLuint still_prog[2], still_pbo; struct rt still_rt; int still_n, still_off;  /* the stillness probe (sharpen_still.c): app buffers' and slots' program, its result */
     int fg_chain;                                 /* a framegen draw into gmid is upscaled after it: ZeroFG waits for GL's work on gmid before it writes it */
 };
 
@@ -122,6 +127,7 @@ GLuint sh_mid_ensure(struct sharpen *s, int ow, int oh);           /* EASU's out
 int sh_pick_slot(struct sharpen *s, int ow, int oh, int *fresh);   /* a free output slot made at ow x oh; -2 all held, -1 no buffer */
 int sh_slot_make(struct sharpen *s, struct slot *o, int w, int h); /* a dmabuf of a modifier the compositor takes, imported as a GL target */
 void sh_slot_free(struct sharpen *s, struct slot *o);
+void sh_slot_trim(struct sharpen *s, int i);                       /* free output slot i gives its buffer back (sharpen_trimmed tells the window) */
 void sh_gpu_end(struct sharpen *s);                                /* waited for, or (s->async) a native fence in s->fence */
 void sh_draw(void);                                                /* the fullscreen triangle */
 

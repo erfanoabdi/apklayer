@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
-// From ZeroFG fc906c7, modified for apklayer: neighbour starts of the patch search (marked "apklayer patch"; docs/PATCHES.md).
+// From ZeroFG fc906c7, modified for apklayer: neighbour starts of the patch search and the same sums from fewer reads (marked "apklayer patch"; docs/PATCHES.md).
 // df: the DIS inverse search, SEVERAL PATCHES PER 64-WIDE WAVE (the mobile form). On the Adreno the 64-wide forms pay a fixed cost per
 // patch (one wave each: launch, preamble, the uniform walk), measured at about 1.3 ms of the patch search's 1.7-2.0 ms at 720p with no
 // iteration at all; here LANES lanes carry one 8 x 8 patch, so the waves are 64 / LANES times fewer for the same arithmetic. The sums
@@ -24,8 +24,8 @@ const int NPX = 64 / ZFG_DF_LANES;                 // pixels per lane
 const int BW = ZFG_DF_LANES == 16 ? 2 : 4;          // the lane's block: BW x 2
 const uint LX = 8u / uint(BW);                      // lanes across the patch
 // apklayer patch: the rings of neighbour starts (below), in level pixels
-#define NB 12.0
-#define NB2 32.0
+#define NB 12
+#define NB2 32
 
 
 vec4 sum_group(vec4 v) {
@@ -36,15 +36,38 @@ vec4 sum_group(vec4 v) {
   return v;
 }
 
+vec2 sum_group2(vec2 v) {  // apklayer patch: two sums where two are needed
+  v += subgroupShuffleXor(v, 1u);
+  v += subgroupShuffleXor(v, 2u);
+  v += subgroupShuffleXor(v, 4u);
+  if (LANES == 16u) v += subgroupShuffleXor(v, 8u);
+  return v;
+}
+
 // A start's cost over half the patch: mean-normalised, as the check at the end of the search.
 float start_cost(bool i1b, int bx, int by, vec2 u, float T[NPX]) {
-  vec4 s = vec4(0.0);
+  vec2 s = vec2(0.0);
   for (int q = 0; q < NPX; q += 2) {
     float e = tex_bil(i1b, float(bx + q % BW) + u.x, float(by + q / BW) + u.y) - T[q];
-    s += vec4(e, e * e, 0.0, 0.0);
+    s += vec2(e, e * e);
   }
-  vec4 t = sum_group(s);
+  vec2 t = sum_group2(s);
   return t.y - t.x * t.x / 32.0;
+}
+
+// apklayer patch: the level's starting flow of direction d at (x, y), read from the coarser level (pc.a.z its flow offset, pc.a.w 0 on the coarsest
+// level: zero) instead of from df_up's upsampling of it (that pass is no longer recorded): the same value, its 2 x grid cuts no bilinear cell.
+vec2 start_flow(int d, int w, int h, float x, float y) {
+  if (pc.a.w == 0) return vec2(0.0);
+  int cw = (w + 1) / 2, ch = (h + 1) / 2;
+  return 2.0 * flow_bil(pc.a.z + d * cw * ch, cw, ch, 0.5 * x, 0.5 * y);
+}
+
+// Neighbour start k: the level's flow NB or NB2 pixels beside the patch centre.
+vec2 beside(int d, int w, int h, int x0, int y0, int k) {
+  int r = k < 4 ? NB : NB2;
+  ivec2 o = (k & 3) == 0 ? ivec2(r, 0) : (k & 3) == 1 ? ivec2(-r, 0) : (k & 3) == 2 ? ivec2(0, r) : ivec2(0, -r);
+  return start_flow(d, w, h, float(x0 + o.x) + 3.5, float(y0 + o.y) + 3.5);
 }
 
 void main() {
@@ -60,15 +83,24 @@ void main() {
   int bx = x0 + BW * int(lane % LX), by = y0 + 2 * int(lane / LX);   // the lane's block
   bool zd = pc.c.z != 0;
   int d = DF_DIR;
-  int fo = pc.b.z + (zd ? d * w * h : 0), pb = zd ? d * nx * ny : 0;
+  int pb = zd ? d * nx * ny : 0;
   bool i0b = d != 0, i1b = !i0b;
   float T[NPX], ax[NPX], ay[NPX];
   vec4 s0 = vec4(0.0);
+  // apklayer patch: the lane's block and its border by gathers (6 for a 4 x 2 block; was 5 fetches a pixel), the same texels
+  float g[24];  // 6 x 4 (BW 2: 4 x 4), row by row
+  for (int gy = 0; gy < 2; ++gy)
+    for (int gx = 0; gx < BW / 2 + 1; ++gx) {
+      vec2 c = vec2(bx + 2 * gx, by + 2 * gy) / vec2(w, h);
+      vec4 t = i0b ? textureGather(texB, c) : textureGather(texA, c);
+      int o = 2 * gy * 6 + 2 * gx;
+      g[o] = t.w; g[o + 1] = t.z; g[o + 6] = t.x; g[o + 7] = t.y;
+    }
   for (int q = 0; q < NPX; ++q) {
-    int px = bx + q % BW, py = by + q / BW;
-    T[q] = tex_at(i0b, px, py);
-    ax[q] = 0.5 * (tex_at(i0b, px + 1, py) - tex_at(i0b, px - 1, py));
-    ay[q] = 0.5 * (tex_at(i0b, px, py + 1) - tex_at(i0b, px, py - 1));
+    int o = (q / BW + 1) * 6 + q % BW + 1;
+    T[q] = g[o];
+    ax[q] = 0.5 * (g[o + 1] - g[o - 1]);
+    ay[q] = 0.5 * (g[o + 6] - g[o - 6]);
     s0 += vec4(T[q], ax[q], ay[q], 0.0);
   }
   vec4 m = sum_group(s0) / 64.0;
@@ -81,7 +113,7 @@ void main() {
   vec4 hs = sum_group(s1);
   float det = hs.x * hs.z - hs.y * hs.y;
   float cx = float(x0) + 3.5, cy = float(y0) + 3.5;
-  vec2 u0 = flow_bil(fo, w, h, cx, cy);
+  vec2 u0 = start_flow(d, w, h, cx, cy);
   // RZ+ (DF_PRODUCT_OPTS bit 5, lab cam=1, 2026-11-20): the camera's shift from df_cam.comp is a start on every level; pc.c.w the coarsest
   // level's width (0: no camera word this pair). A fast pan outruns the search's reach and RZ crossfaded A and B (Arkham 1 +1.25 dB).
   const bool cam = (DF_PRODUCT_OPTS & 32) != 0 && pc.c.w > 0 && c_pad[0] != 0u;
@@ -92,11 +124,14 @@ void main() {
     // share as the others: a small or fast object's own motion, which the coarse levels spread into its surroundings or lost to the
     // background's, survives where the centre's upsampled flow is the other motion or a blend of both (fast pans and running figures:
     // the Xiph game bench at 15 fps 24.90 -> 24.65, at 10 fps 30.82 -> 30.56, at 30 fps 15.46 -> 15.33). The test is uniform over a patch's lanes.
-    for (int k = 0; k < 8; ++k) {
-      float r = k < 4 ? NB : NB2;
-      vec2 o = ((k & 3) == 0 ? vec2(r, 0.0) : (k & 3) == 1 ? vec2(-r, 0.0) : (k & 3) == 2 ? vec2(0.0, r) : vec2(0.0, -r));
-      vec2 v = flow_bil(fo, w, h, cx + o.x, cy + o.y);
-      float c = start_cost(i1b, bx, by, v, T) * (dot(v - u0, v - u0) < 1.0 ? 1e9 : 1.0);
+    // The flow reads were its cost on the Adreno (0.4 of the picture's 3.7 ms): each lane first reads one start, and only the starts a pixel or
+    // more off u0 (the others counted for nothing) are read and weighed by the whole patch. Same picture, fewer reads.
+    vec2 mine = beside(d, w, h, x0, y0, int(lane & 7u)) - u0;
+    int far = int(sum_group2(vec2(lane < 8u && dot(mine, mine) >= 1.0 ? float(1 << lane) : 0.0, 0.0)).x + 0.5);
+    for (int k = 0; k < 8 && (far >> k) != 0; ++k) {
+      if (((far >> k) & 1) == 0) continue;
+      vec2 v = beside(d, w, h, x0, y0, k);
+      float c = start_cost(i1b, bx, by, v, T);
       pick = c < best ? v : pick;
       best = c < best ? c : best;
     }
@@ -123,28 +158,29 @@ void main() {
   vec2 u = u0;
   if (det > 1e-3) {
     float ixx = hs.z / det, ixy = -hs.y / det, iyy = hs.x / det;
+    vec2 c0 = vec2(0.0);  // apklayer patch: the start's own error for the check below, from the first step's fetches
     for (int it = 0; it < pc.c.y; ++it) {
       vec4 sb = vec4(0.0);
       for (int q = 0; q < NPX; ++q) {
         float e = tex_bil(i1b, float(bx + q % BW) + u.x, float(by + q / BW) + u.y) - T[q];
-        sb += vec4(ax[q] * e, ay[q] * e, 0.0, 0.0);
+        sb += vec4(ax[q] * e, ay[q] * e, e, e * e);
       }
       vec4 b = sum_group(sb);
+      if (it == 0) c0 = b.zw;
       vec2 du = vec2(ixx * b.x + ixy * b.y, ixy * b.x + iyy * b.y);
       vec2 nu = u - du;
       if (abs(nu.x - u0.x) > 16.0 || abs(nu.y - u0.y) > 16.0) { u = u0; break; }
       u = nu;
       if (dot(du, du) < 1e-4) break;
     }
-    vec4 sd = vec4(0.0);
+    vec2 sd = vec2(0.0);
     for (int q = 0; q < NPX; ++q) {
       float fx = float(bx + q % BW), fy = float(by + q / BW);
-      float d0 = tex_bil(i1b, fx + u0.x, fy + u0.y) - T[q];
       float d1 = tex_bil(i1b, fx + u.x, fy + u.y) - T[q];
-      sd += vec4(d0, d0 * d0, d1, d1 * d1);
+      sd += vec2(d1, d1 * d1);
     }
-    vec4 s = sum_group(sd);
-    if (s.w - s.z * s.z / 64.0 > s.y - s.x * s.x / 64.0) u = u0;
+    vec2 s = sum_group2(sd);
+    if (s.y - s.x * s.x / 64.0 > c0.y - c0.x * c0.x / 64.0) u = u0;
   }
   if (live && lane == 0u) pflow[pb + j * nx + i] = u;
 }

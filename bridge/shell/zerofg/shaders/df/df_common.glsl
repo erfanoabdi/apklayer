@@ -42,6 +42,19 @@ layout(binding = 20, rgb10_a2) uniform writeonly image2D out_image;  // the Zero
 #endif
 // The cleanup only around doubts: a flag per tile, then the list of the tiles with a flag in their 3 x 3, and the dispatch over them.
 layout(std430, binding = 25) buffer CleanBuf { uvec4 c_args; uint c_count; uint c_pad[3]; uint c_corr[6]; int c_cut; uint c_pad2; uint c_words[]; };
+// apklayer patch: c_words holds the number of doubtful pixels of each 8 x 8 cell (upstream: a flag per 16 x 16 tile), then the list. The cleanup
+// changes a pixel only when over 30 % of the 9 x 9 around it are doubtful, 25 of 81; every 9 x 9 window lies in some 2 x 2 cells, so cells whose
+// 2 x 2 hold fewer are skipped without a change to the picture. At the picture's border the windows count its edge pixels repeatedly: one is enough.
+#define DF_CLEAN_LEAST 25u
+uint df_cells_doubts(ivec2 c, ivec2 cells) {  // the doubts in the cells c .. c + 1
+  uint n = 0u;
+  for (int k = 0; k < 4; ++k) {
+    ivec2 q = c + ivec2(k & 1, k >> 1);
+    if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, cells))) n += c_words[q.y * cells.x + q.x];
+  }
+  bool edge = any(lessThanEqual(c, ivec2(0))) || any(greaterThanEqual(c + 2, cells));
+  return edge && n != 0u ? DF_CLEAN_LEAST : n;
+}
 
 layout(push_constant) uniform Push {
   ivec4 a;

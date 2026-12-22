@@ -8,7 +8,8 @@
  * N is a floor on the multiplier, met with even spacing: a new picture every `stride` refreshes, stride = floor(refreshes per app frame / N + 0.1) (a divisor of
  * it where that is whole: fgc_pick_stride), at least 1, counted on the refresh grid. 30 fps on 180 Hz: x4 shows 6 pictures a frame (every refresh), x3 3
  * (every 2nd), x2 2 (every 3rd); an exact x4 (120 of 180 Hz: 1, 2, 1, 2 refreshes) would judder. Refreshes between new pictures re-commit the one on screen
- * (a damage-only commit, no draw), which keeps the compositor's frame callback coming.
+ * (a damage-only commit, no draw) only while the refresh is being measured; else nothing is committed and the main loop's timeout wakes us at the refresh
+ * before the next picture's (fgc_may_sleep, fgc_wake_us): the compositor does not repaint for nothing.
  *
  * Drawn ahead (2026-12-11): the pictures of a pair are drawn as soon as its frame is here, one per coming refresh up to the next frame (4 at 30 fps on
  * 120 Hz, 6 at 20 fps on 120 Hz, at most FG_AHEAD_MAX = 9), each with its own fence, and committed at their refreshes. Drawn one refresh ahead only,
@@ -26,9 +27,13 @@
  * Clocks (framegen_clock.c; us, CLOCK_MONOTONIC): the refresh grid is locked to the compositor's frame callbacks (a skipped refresh is recognised; an error
  * moves the grid by an eighth), cur's arrival is smoothed onto the app's median frame interval (an error moves it by a quarter), so jitter barely moves t.
  *
+ * Stillness: where nothing moves (a menu, dialogue, a paused game) no pictures are generated: a tiny probe (sharpen_still.c) compares the app's frames, every
+ * 8th pair while things move, every pair once two in a row were still. A still pair shows its older frame until the newer one's time (still_begin). A pair is
+ * held back only while its probe runs, and only in the still state: motion that starts is generated from its first pair on, on the same timeline.
+ *
  * GLES only: it rides the sharpen stage (sharpen_win.c), on a window whose render filter is ready and whose buffers are imported (sharpen_win_ready).
  * It never attaches an app dmabuf (always an output slot) and never waits on the GPU in the normal path: a refresh whose picture is not drawn yet commits
- * it when its fence signals (fgwin_poll). It falls back to the plain present on every edge: off, not ready, resize, suspended/turned window, all output
+ * it when its fence signals (fgwin_poll); only such fences wake the main loop (watch), the others are looked at when the next refresh is. It falls back to the plain present on every edge: off, not ready, resize, suspended/turned window, all output
  * slots held with none of ours queued (-2), a draw failure (-1, off everywhere), a forgotten buffer, or no frame callback for a second (the watchdog).
  * Pacing statistics go to shell.log every 10 s (APKLAYER_FRAMEGEN_DEBUG=0: none). */
 #include <math.h>
@@ -73,6 +78,7 @@ static void release_pic(struct fgwin *fg, int id)
 /* a draw still running (queued or dropped) reads picture id */
 static int read_in_flight(const struct fgwin *fg, int id)
 {
+    if (fg->spb >= 0 && (fg->spa == id || fg->spb == id)) return 1;  /* the stillness probe */
     for (int i = 0; i < fg->nq; i++) if (!fg->q[i].ready && (fg->q[i].a == id || fg->q[i].b == id)) return 1;
     for (int i = 0; i < fg->nz; i++) if (fg->zq[i].a == id || fg->zq[i].b == id) return 1;
     return 0;
@@ -96,15 +102,58 @@ static void drop_app(struct fgwin *fg, int buf)
 /* a draw finished (or the GPU hung a second): its fence closed, its GPU time measured */
 static void pic_done(struct fgwin *fg, struct fgpic *p)
 {
-    if (p->fence >= 0) { sharpen_win_ep_del(p->fence); close(p->fence); p->fence = -1; }
+    long long done = fgc_mono_us();
+    if (p->fence >= 0) {
+        long long st = p->first || fg->gpu_fence_only ? fgc_fence_us(p->fence) : done;
+        if (st > 0 && st <= done) done = st > p->us ? st : p->us + 1; else fg->no_stamp = 1;
+        if (p->watched) sharpen_win_ep_del(p->fence);
+        close(p->fence); p->fence = -1;
+    }
     p->ready = 1;
-    if (p->first) fgc_lat_measure(fg, (double)(fgc_mono_us() - p->us));
-    double cost = fg->s ? framegen_gpu_us(fg->s) : -1;  /* the pictures' own GPU time; the fence time includes the wait behind the app (Endfield on mp100:
+    if (p->first) fgc_lat_measure(fg, (double)(done - p->us));
+    double cost = fg->s && p->timed ? framegen_gpu_us(fg->s) : -1;  /* the pictures' own GPU time; the fence time includes the wait behind the app (Endfield on mp100:
                                                           * 0.5 ms of work read as 4-26 ms) */
     if (cost >= 0) { fgc_gpu_measure(fg, cost); fg->gpu_none = 0; }
-    else if (!fg->s || fg->gpu_fence_only) fgc_gpu_measure(fg, (double)(fgc_mono_us() - p->us));
-    else if (++fg->gpu_none > 30) fg->gpu_fence_only = 1;  /* no timer results at all: the fence time it is */
+    else if (!fg->s || fg->gpu_fence_only) fgc_gpu_measure(fg, (double)(done - p->us));
+    else if (p->timed && ++fg->gpu_none > 30) fg->gpu_fence_only = 1;  /* no timer results at all: the fence time it is */
     if (fg->s) sharpen_render_done(fg->s);
+}
+
+/* the fences that must wake the main loop: a late picture's (committed when drawn), those that hold back an app buffer or a dropped picture's slot, and
+ * where a fence tells no signal time a pair's first one. The others are looked at when the next refresh or frame wakes it anyway: a wakeup less a picture */
+static void watch(struct fgwin *fg)
+{
+    for (int i = 0; i < fg->nq + fg->nz; i++) {
+        struct fgpic *p = i < fg->nq ? &fg->q[i] : &fg->zq[i - fg->nq];
+        if (p->ready || p->watched || p->fence < 0) continue;
+        int want = i >= fg->nq || (i == 0 && fg->late) || (p->first && fg->no_stamp);
+        for (int k = 0; k < fg->nrel && !want; k++) want = p->a == fg->rel[k] || p->b == fg->rel[k];
+        if (want) { sharpen_win_ep_add(p->fence); p->watched = 1; }
+    }
+    if (fg->spb < 0 || fg->swatched) return;               /* the stillness probe: only when its pair waits for it, or an app buffer does */
+    int want = fg->still_of[fg->spb & 15] == 2;
+    for (int k = 0; k < fg->nrel && !want; k++) want = fg->spa == fg->rel[k] || fg->spb == fg->rel[k];
+    if (want) { sharpen_win_ep_add(fg->sfence); fg->swatched = 1; }
+}
+
+/* finished draws (or a hung GPU second) are marked drawn, dropped ones give their slot back */
+static void harvest(struct fgwin *fg)
+{
+    long long t = now_ms();
+    for (int i = 0; i < fg->nq; i++) {
+        struct fgpic *p = &fg->q[i];
+        struct pollfd pf = { p->fence, POLLIN, 0 };
+        if (!p->ready && (poll(&pf, 1, 0) > 0 || t - p->ms > 1000)) pic_done(fg, p);
+    }
+    for (int i = 0; i < fg->nz; i++) {
+        struct pollfd pf = { fg->zq[i].fence, POLLIN, 0 };
+        if (poll(&pf, 1, 0) > 0 || t - fg->zq[i].ms > 1000) {
+            pic_done(fg, &fg->zq[i]);
+            if (fg->s) sharpen_slot_release(fg->s, fg->zq[i].slot);
+            fg->zq[i--] = fg->zq[--fg->nz];
+        }
+    }
+    flush_rel(fg, 0);
 }
 
 /* a queued picture leaves the queue unshown: a drawn one gives its slot back now, a running one when its draw is done (a zombie) */
@@ -131,11 +180,50 @@ static void drop_first(struct fgwin *fg, int k)
     fg->nq -= k;
 }
 
+/* APKLAYER_FRAMEGEN_STILL: a pair is still when at most this many of a thousand 16x16 blocks changed (default 0: none; at 2, ~7 blocks at
+ * 1280x720, a small object moving before a still camera ran at the app's frame rate); off: every pair is generated */
+static double still_max(void)
+{
+    static double v = -2;
+    if (v < -1) { const char *e = getenv("APKLAYER_FRAMEGEN_STILL"); v = !e || !*e ? 0 : !strcmp(e, "off") ? -1 : atof(e) / 1000.0; }
+    return v;
+}
+
+/* the probe in flight is done (or given up: ok 0): its pair is still or moves */
+static void still_end(struct fgwin *fg, int ok)
+{
+    int b = fg->spb;
+    if (fg->sfence >= 0) { if (fg->swatched) sharpen_win_ep_del(fg->sfence); close(fg->sfence); fg->sfence = -1; }
+    fg->swatched = 0;
+    fg->spa = fg->spb = -1;
+    double moved = ok && fg->s ? framegen_still_take(fg->s) : -1;
+    int is = moved >= 0 && moved <= still_max();
+    fg->still_run = is ? fg->still_run + 1 : 0;
+    fg->still = fg->still_run >= 2;
+    if (fg->still_of[b & 15] == 2) fg->still_of[b & 15] = is;
+    if (is && fgc_debug()) fg->st_calm++;
+}
+
+/* cur arrived: probe its pair against prev (never two probes at once: a pair without one counts as moving) */
+static void still_begin(struct fgwin *fg)
+{
+    fg->still_of[fg->cur & 15] = 0;
+    if (fg->prev < 0 || fg->spb >= 0 || !fg->s || still_max() < 0) return;
+    if (!fg->still_run && ++fg->still_skip < FG_STILL_EVERY) return;
+    fg->still_skip = 0;
+    if (framegen_still_async(fg->s, fg->prev, fg->cur, fg->slots, &fg->sfence) != 0) { fg->still = fg->still_run = 0; return; }
+    fg->spa = fg->prev; fg->spb = fg->cur; fg->sms = now_ms();
+    if (fg->still) fg->still_of[fg->cur & 15] = 2;
+    if (fg->sfence < 0) still_end(fg, 1);  /* else watch() decides whether its end wakes the main loop */
+}
+
 /* cancel every draw (their slots were never shown: back to the ring) and the frame callback; queued app buffers go back after a bounded GPU wait */
 static void cancel_flight(struct fgwin *fg)
 {
     if (fg->cb) { wl_callback_destroy(fg->cb); fg->cb = NULL; }
     drop_from(fg, 0);
+    if (fg->spb >= 0) { struct pollfd pf = { fg->sfence, POLLIN, 0 }; (void)poll(&pf, 1, FG_DRAIN_MS); still_end(fg, 0); }
+    fg->still = fg->still_run = 0;
     for (int i = 0; i < fg->nz; i++) {  /* rare (resize, shutdown, a fault): the app must not draw into a buffer the GPU still reads */
         struct pollfd pf = { fg->zq[i].fence, POLLIN, 0 };
         (void)poll(&pf, 1, FG_DRAIN_MS);
@@ -143,7 +231,7 @@ static void cancel_flight(struct fgwin *fg)
         if (fg->s) sharpen_slot_release(fg->s, fg->zq[i].slot);
     }
     fg->nz = 0;
-    fg->late = 0;
+    fg->late = fg->asleep = 0;
     flush_rel(fg, 1);
     fg->cycle_ms = 0;
 }
@@ -185,11 +273,12 @@ static void arm(struct fgwin *fg)
     wl_callback_add_listener(fg->cb, &frame_listener, fg);
 }
 
-/* the picture at display time disp: the pair (a, b) at t (a == b: one picture alone); over: the timeline is past cur (the next frame is late) */
-struct pick { int a, b, over; double t; };
+/* the picture at display time disp: the pair (a, b) at t (a == b: one picture alone); over: the timeline is past cur (the next frame is late);
+ * pos: its place on the app's clock */
+struct pick { int a, b, over; double t, pos; };
 static struct pick pick_at(const struct fgwin *fg, double disp, double margin)
 {
-    struct pick p = { fg->cur, fg->cur, 0, 1.0 };
+    struct pick p = { fg->cur, fg->cur, 0, 1.0, 0 };
     if (fg->prev >= 0 && fg->ia_n >= FG_MIN_SAMPLES && fg->app_us > 0) {
         /* the timeline runs one app frame and the margin behind the display; each pair spans its own frames' arrivals, so a long frame's motion is
          * shown over its own length (the median frame time for every pair played a 50 ms frame fast and a 25 ms one slow: fgsim, uneven 18-30 fps
@@ -201,8 +290,10 @@ static struct pick pick_at(const struct fgwin *fg, double disp, double margin)
         else if (fg->pp >= 0 && T >= aq) { p.a = fg->pp; p.b = fg->prev; p.t = (T - aq) / fmax(1.0, ap - aq); }
         else p.a = p.b = fg->pp >= 0 ? fg->pp : fg->prev;
     }
+    if (p.a != p.b && fg->still_of[p.b & 15]) { p.b = p.a; p.t = 1.0; }  /* nothing moves (or not known yet): the older frame until the newer one's time */
     if (p.t >= 1.0) p.a = p.b;
     else if (p.t <= 0.0) { p.b = p.a; p.t = 1.0; }
+    p.pos = fg->arr_of[p.a & 15] + p.t * (fg->arr_of[p.b & 15] - fg->arr_of[p.a & 15]);
     return p;
 }
 
@@ -218,6 +309,8 @@ static int draw_one(struct fgwin *fg, const struct pick *p, long long idx)
     int slot = -1, fresh = 0, fence = -1;
     if (p->a != p->b && p->a >= 0 && p->a < 16 && p->b >= 0 && p->b < 16) framegen_set_pair(s, fg->seqof[p->a], fg->seqof[p->b]); else framegen_set_pair(s, -1, -1);
     float t = p->a == p->b ? 1.0f : (float)p->t;
+    int timed = fgc_debug() && !fg->gpu_fence_only && (fg->gpu_us <= 0 || fg->tick % FG_TIMED == 0);  /* all until the first result */
+    framegen_set_timed(s, timed);
     int rc = fg->slots ? framegen_slots_render_async(s, p->a, p->b, t, fg->ow, fg->oh, &slot, &fresh, &fence)
            : fg->up ? framegen_up_render_async(s, p->a, p->b, t, fg->uw, fg->uh, fg->up, fg->up_sharp, &slot, &fresh, &fence)
                     : framegen_render_async(s, p->a, p->b, t, fg->ow, fg->oh, &slot, &fresh, &fence);
@@ -231,10 +324,12 @@ static int draw_one(struct fgwin *fg, const struct pick *p, long long idx)
         return -1;
     }
     fg->slot_misses = 0;
+    if (fresh) sharpen_win_slot_unbind(fg->w, slot);       /* now, not when it is shown: a picture dropped unshown would take the flag with it, and the slot's next one show the old buffer */
     struct fgpic *q = &fg->q[fg->nq++];
-    *q = (struct fgpic){ slot, fresh, fence, p->a, p->b, fence < 0, p->t, idx, now_ms(), fgc_mono_us(), p->a != p->b && !(p->a == fg->dpa && p->b == fg->dpb) };
+    *q = (struct fgpic){ slot, fresh, fence, p->a, p->b, fence < 0, p->t, idx, now_ms(), fgc_mono_us(), timed, 0, p->a != p->b && !(p->a == fg->dpa && p->b == fg->dpb), p->pos };
     fg->dpa = p->a; fg->dpb = p->b;
-    if (fence >= 0) sharpen_win_ep_add(fence);
+    fg->tick++;
+    if (fence >= 0) { struct pollfd pf = { fence, POLLIN, 0 }; (void)poll(&pf, 1, 0); }  /* a driver that signals lazily (i915) does so on time once polled */
     return 0;
 }
 
@@ -267,12 +362,18 @@ static void plan(struct fgwin *fg, long long now)
     for (int guard = 0; fg->nq < depth && guard < 4 * FG_AHEAD_MAX * stride; guard++, i++) {
         if (stride > 1 && i % stride) continue;
         struct pick p = pick_at(fg, disp0 + (double)(i - idx0) * per, margin);
-        if (same_pic(p.a, p.b, p.t, la, lb, lt)) { if (p.a == p.b) break; continue; }  /* cur alone is on its way: the next frame brings more */
+        /* one frame alone, and what follows it is not known yet: past the newest pair (over), or before one whose probe still runs */
+        int last = p.over || (p.a == p.b && (p.b == fg->cur || (p.b == fg->prev && fg->still_of[fg->cur & 15] == 2)));
+        if (same_pic(p.a, p.b, p.t, la, lb, lt)) { if (last) break; continue; }  /* on its way: the next frame brings more */
+        /* cur alone, past its pair: only at its own refresh, or one ahead once the next frame is overdue. Drawn ahead with every pair it was dropped
+         * unshown whenever the next frame came in time (fgsim: 300 of 900 / 1500 pictures a 10 s at 30 fps on 60 / 120 Hz). After a still pair it is
+         * drawn ahead: the next pair, most likely still too, starts with it */
+        if (p.over && fg->still_of[fg->cur & 15] != 1 && i > idx0 + ((double)now > fg->arr_us + fg->app_us)) break;
         if (fg->slots && fg->nq && sharpen_slots_free(fg->s) < FG_FILTER_SLOTS) break;  /* the render filter's next pictures need slots too */
         int rc = draw_one(fg, &p, i);
         if (rc) break;
         la = p.a; lb = p.b; lt = p.t;
-        if (p.a == p.b) break;
+        if (last) break;
     }
 }
 
@@ -297,7 +398,7 @@ static int commit_due(struct fgwin *fg, long long T)
     flush_rel(fg, 0);
     fg->shown = 1; fg->shown_a = p.a; fg->shown_b = p.b; fg->shown_t = p.t;
     fg->c_idx = T;
-    fgc_stats_motion(fg, fg->arr_of[p.a & 15] + p.t * (fg->arr_of[p.b & 15] - fg->arr_of[p.a & 15]), T);
+    fgc_stats_motion(fg, p.pos, T);
     fgc_stats_picture(fg, fgc_mono_us());
     return 1;
 }
@@ -307,12 +408,14 @@ static int commit_due(struct fgwin *fg, long long T)
 static void step(struct fgwin *fg, long long now)
 {
     struct window *w = fg->w;
-    if (fg->cur < 0) { fg->cycle_ms = 0; return; }
+    if (fg->cur < 0) { fg->cycle_ms = fg->asleep = 0; return; }
     double per = fgc_period_us(fg);
-    if (fg->prev >= 0 && fg->ia_n >= FG_MIN_SAMPLES && fg->app_us > 0) { fgc_margin_us(fg, per); fgc_pick_stride(fg, fg->app_us / per); }
-    fg->cycle_ms = now_ms();
     long long T;
     double disp = fgc_next_display(fg, now, &T);
+    if (fg->prev >= 0 && fg->ia_n >= FG_MIN_SAMPLES && fg->app_us > 0)
+        for (long long k = fg->asleep && T - fg->c_idx < 32 ? T - fg->c_idx : 1; k > 0; k--) { fgc_margin_us(fg, per); fgc_pick_stride(fg, fg->app_us / per); }  /* once a refresh, those slept through too */
+    fg->asleep = 0;
+    fg->cycle_ms = now_ms();
     struct pick np = pick_at(fg, disp, fg->margin_s);
     if (fgc_debug() && np.over) fg->st_hold++;
     if (fg->pp >= 0 && np.a != fg->pp && np.b != fg->pp) { drop_app(fg, fg->pp); fg->pp = -1; }  /* the timeline has passed pp (back once no draw reads it) */
@@ -324,6 +427,12 @@ static void step(struct fgwin *fg, long long now)
     if (!fg->nq && fg->shown_a == fg->cur && fg->shown_b == fg->cur) {  /* cur is on screen: idle until the next app frame */
         fg->cycle_ms = 0;
         fg->cb_last = 0;                                   /* the idle gap is no refresh interval */
+        return;
+    }
+    if (fg->nq && fgc_may_sleep(fg)) {                     /* the next picture is for a later refresh: nothing to commit until then */
+        fg->asleep = 1;
+        fg->c_idx = T;
+        fg->cb_last = 0;                                   /* the gap is no refresh interval */
         return;
     }
     arm(fg);                                               /* the same picture this refresh: keep the callback coming without a draw */
@@ -350,11 +459,12 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
         if (k >= 1 && fabs(err) < per / 3) { fg->vs_us += k * per + err / 8; fg->vs_n += (long long)k; }
         else { fg->vs_us = (double)now; fg->vs_n = 0; fg->c_idx = -1; }
     } else { fg->vs_us = (double)now; fg->vs_n = 0; fg->c_idx = -1; }
-    if (fg->late) return;                                  /* a picture is still being drawn: its commit arms the next callback */
-    step(fg, now);
+    harvest(fg);
+    if (!fg->late) step(fg, now);                          /* late: a picture is still being drawn, its commit arms the next callback */
+    watch(fg);
 }
 
-/* a new frame moved the timeline: queued pictures that no longer fit (another pair, t off by more than a sixteenth) are drawn again */
+/* a new frame moved the timeline: queued pictures that no longer fit (their place on the app's clock off by more than a sixteenth of the pair, or a quarter refresh) are drawn again */
 static void revalidate(struct fgwin *fg, long long now)
 {
     if (!fg->nq) return;
@@ -367,7 +477,10 @@ static void revalidate(struct fgwin *fg, long long now)
         /* the next two refreshes keep their pictures while the pair holds: a dropped draw still runs on the GPU, and the new one would wait behind it
          * and miss its refresh (mp100, Endfield: late pictures 40 -> 286 / 10 s when every small shift of the timeline redrew the queue) */
         int near = q->idx < idx0 + 2;
-        if (p.a != q->a || p.b != q->b || (!near && fabs(p.t - q->t) > 0.0625)) { if (fgc_debug()) fg->st_redraw += fg->nq - i; drop_from(fg, i); return; }
+        /* by place: the end of one pair is the start of the next. Never more than a quarter refresh: a sixteenth of a long pair is about a whole one (10 fps
+         * on 144 Hz), and the kept picture then stood still for a refresh (fgsim: 2.3 stills a 10 s -> 0.04) */
+        int fits = fabs(p.pos - q->pos) <= fmin(per / 4, 0.0625 * (fg->arr_of[p.b & 15] - fg->arr_of[p.a & 15]));
+        if (!fits && !(near && p.a == q->a && p.b == q->b)) { if (fgc_debug()) fg->st_redraw += fg->nq - i; drop_from(fg, i); return; }
     }
 }
 
@@ -380,6 +493,15 @@ static void release_all(struct fgwin *fg, int buf)
     if (fg->cur >= 0 && fg->cur != buf) release_pic(fg, fg->cur);
     fg->pp = fg->prev = fg->cur = -1;
     fg->shown = 0;
+}
+
+/* the GPU memory goes back (framegen_release): idle for FG_IDLE_FREE_MS, or off for this window; the next frame's draw makes it again */
+static void free_mem(struct fgwin *fg, int off)
+{
+    if (!fg->s || fg->freed > off) return;
+    if (framegen_release(fg->s, off) < 0) { fg->arr_ms = now_ms(); return; }  /* the neural pass runs: later */
+    sharpen_win_trim(fg->w);
+    fg->freed = off + 1;
 }
 
 static int want_n(const struct window *w)
@@ -412,16 +534,15 @@ int fgwin_set(const struct window *w) { return want_n(w) >= 2; }  /* the setting
 static struct fgwin *get_fg(struct window *w, int slots, int keep)
 {
     int n = want_n(w);
-    if (n < 2) return NULL;
     struct fgwin *fg = w->fg;
-    if (fg_global_off || (fg && fg->dead)) {
-        if (fg) release_all(fg, fg->slots ? -1 : keep);
+    if (n < 2 || fg_global_off || (fg && fg->dead)) {  /* off (also switched off while it ran: the pictures it held go back) */
+        if (fg) { release_all(fg, fg->slots ? -1 : keep); free_mem(fg, 1); }
         return NULL;
     }
     if (!fg) {
         fg = w->fg = calloc(1, sizeof *fg);
         if (!fg) return NULL;
-        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots; fg->dpa = fg->dpb = -2; fg->c_idx = -1;
+        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots; fg->dpa = fg->dpb = -2; fg->c_idx = -1; fg->spa = fg->spb = fg->sfence = -1;
         if (n == FG_MAX) fprintf(stderr, "[shell] %s: frame generation on (every refresh, evenly paced, drawn ahead)\n", w->title);
         else fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced, drawn ahead)\n", w->title, n);
     }
@@ -438,6 +559,9 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
 static void arrive(struct fgwin *fg, int id, int pair_ok)
 {
     long long now = fgc_mono_us();
+    fg->arr_ms = now_ms();
+    fg->freed = 0;
+    harvest(fg);
     fgc_track(fg, now);
     if (fgc_debug()) fg->st_app++;
     if (fg->pp >= 0 && fg->pp != id) drop_app(fg, fg->pp);
@@ -454,9 +578,11 @@ static void arrive(struct fgwin *fg, int id, int pair_ok)
     fg->cur = id;
     if (id >= 0 && id < 16) fg->seqof[id] = ++fg->seq;
     fg->arr_of[id & 15] = fg->arr_us;                     /* its smoothed arrival: where its pairs sit on the timeline */
+    still_begin(fg);
     revalidate(fg, now);
-    if (!fg->cb && !fg->late) step(fg, now);               /* idle: start now */
+    if (!fg->cb && !fg->late && !fg->asleep) step(fg, now);  /* idle: start now */
     else plan(fg, now);                                    /* running: the new pair's pictures are drawn now, not a refresh at a time */
+    watch(fg);
 }
 
 /* the render filter drew a picture into output slot `slot` (sharpen_win.c commit_slot): 1 = framegen keeps it as a blend source and shows it in time */
@@ -518,36 +644,51 @@ void fgwin_forget(struct window *w, int buf)
     if (fg->cur == buf) fg->cur = -1;
 }
 
-/* main loop: finished draws (or a hung GPU second) are marked drawn, dropped ones give their slot back, a late picture is committed; the watchdog */
+/* main loop: finished draws, a late picture's commit, the refresh slept until; the watchdog */
 void fgwin_poll(struct window *w)
 {
     struct fgwin *fg = w->fg;
     if (!fg) return;
     if (fg->cycle_ms && now_ms() - fg->cycle_ms > FG_CYCLE_MS) { abort_to_plain(fg, 1); return; }  /* no callback for a second (occluded): plain until the next frame */
-    long long t = now_ms();
-    for (int i = 0; i < fg->nq; i++) {
-        struct fgpic *p = &fg->q[i];
-        struct pollfd pf = { p->fence, POLLIN, 0 };
-        if (!p->ready && (poll(&pf, 1, 0) > 0 || t - p->ms > 1000)) pic_done(fg, p);
-    }
-    for (int i = 0; i < fg->nz; i++) {
-        struct pollfd pf = { fg->zq[i].fence, POLLIN, 0 };
-        if (poll(&pf, 1, 0) > 0 || t - fg->zq[i].ms > 1000) {
-            pic_done(fg, &fg->zq[i]);
-            if (fg->s) sharpen_slot_release(fg->s, fg->zq[i].slot);
-            fg->zq[i--] = fg->zq[--fg->nz];
+    harvest(fg);
+    if (fg->spb >= 0) {
+        struct pollfd pf = { fg->sfence, POLLIN, 0 };
+        int ok = poll(&pf, 1, 0) > 0;
+        if (ok || now_ms() - fg->sms > 1000) {
+            int held = fg->still_of[fg->spb & 15] == 2;
+            still_end(fg, ok);
+            flush_rel(fg, 0);
+            if (held) { long long now = fgc_mono_us(); revalidate(fg, now); if (!fg->late) plan(fg, now); }  /* it moves: its pictures now; still: its newer frame */
         }
     }
-    flush_rel(fg, 0);
     if (fg->late && fg->nq && fg->q[0].ready) {
         long long now = fgc_mono_us(), T;
         fgc_next_display(fg, now, &T);
         if (T < fg->q[0].idx) T = fg->q[0].idx;            /* late: shown at the next refresh, whatever its number */
         if (commit_due(fg, T)) plan(fg, now);
-    }
+    } else if (fg->asleep && fgc_mono_us() >= fgc_wake_us(fg)) step(fg, fgc_mono_us());
+    watch(fg);
+    if (fgwin_idle_ms(w) == 0) free_mem(fg, 0);
 }
 
-int fgwin_busy(struct window *w) { return w->fg && (w->fg->nq || w->fg->nz || w->fg->cycle_ms != 0); }
+/* ms until an idle window's memory goes back (the main loop's timeout), -1: not idle, or done */
+int fgwin_idle_ms(const struct window *w)
+{
+    const struct fgwin *fg = w->fg;
+    if (!fg || !fg->s || fg->freed || fg->nq || fg->nz || fg->spb >= 0 || fg->cb || fg->cycle_ms) return -1;
+    long long left = fg->arr_ms + FG_IDLE_FREE_MS - now_ms();
+    return left > 0 ? (int)left : 0;
+}
+
+int fgwin_timeout(struct window *w)
+{
+    struct fgwin *fg = w->fg;
+    if (!fg || !(fg->nq || fg->nz || fg->spb >= 0 || fg->cycle_ms)) return -1;
+    if (fg->late && fg->nq && fg->q[0].ready) return 0;    /* drawn since the last poll (arrive's harvest took its fence out of the epoll): commit it now */
+    if (!fg->asleep) return 1000;
+    long long left = fgc_wake_us(fg) - fgc_mono_us();
+    return left <= 0 ? 0 : left > 999000 ? 1000 : (int)((left + 999) / 1000);
+}
 
 void fgwin_destroy(struct window *w)
 {
@@ -566,6 +707,7 @@ int fgwin_frame(struct window *w, int buf) { (void)w; (void)buf; return 0; }
 int fgwin_upscales(const struct window *w) { (void)w; return 0; }
 void fgwin_forget(struct window *w, int buf) { (void)w; (void)buf; }
 void fgwin_poll(struct window *w) { (void)w; }
-int fgwin_busy(struct window *w) { (void)w; return 0; }
+int fgwin_timeout(struct window *w) { (void)w; return -1; }
+int fgwin_idle_ms(const struct window *w) { (void)w; return -1; }
 void fgwin_destroy(struct window *w) { (void)w; }
 #endif

@@ -1,0 +1,20 @@
+#version 450
+// apklayer patch (apklayer's own shader, sharpen_zfg.cc): ZeroFG's picture sharpened straight into the output slot, FS_ZCAS (sharpen.c) as a compute
+// pass: AMD FidelityFX CAS at its lightest, mixed back by amt. The taps are the picture's own texels apart, the bilinear sampler scales to the slot.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D tex;
+layout(binding = 1) uniform writeonly image2D slot;  // no format: BGRA8 has none in GLSL (shaderStorageImageWriteWithoutFormat)
+layout(push_constant) uniform PC { ivec2 size; float amt; } pc;
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, pc.size))) return;
+  vec2 uv = (vec2(p) + 0.5) / vec2(pc.size);
+#define T(x, y) textureLodOffset(tex, uv, 0.0, ivec2(x, y)).rgb
+  mediump vec3 a = T(-1, -1), b = T(0, -1), c = T(1, -1), d = T(-1, 0), e = T(0, 0), f = T(1, 0), g = T(-1, 1), h = T(0, 1), i = T(1, 1);
+  mediump vec3 mn = min(min(min(d, e), min(f, b)), h), mx = max(max(max(d, e), max(f, b)), h);
+  mn += min(mn, min(min(a, c), min(g, i))); mx += max(mx, max(max(a, c), max(g, i)));
+  mediump vec3 w = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0)) * -0.125;
+  mediump vec3 r = clamp((b * w + d * w + f * w + h * w + e) / (1.0 + 4.0 * w), 0.0, 1.0);
+  imageStore(slot, p, vec4(mix(e, r, pc.amt), 1.0));
+}

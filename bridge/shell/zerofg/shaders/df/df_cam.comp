@@ -18,10 +18,17 @@ void main() {
   int w = pc.a.x, h = pc.a.y;
   uint t = gl_LocalInvocationIndex;
   vec2 s = vec2(0.0);
-  for (int p = int(t); p < w * h; p += 64) {
-    int x = p % w, y = p / w, x2 = x + dx, y2 = y + dy;
-    if (x2 < 0 || y2 < 0 || x2 >= w || y2 >= h) continue;
-    s += vec2(abs(tex_at(false, x, y) - tex_at(true, x2, y2)), 1.0);
+  // apklayer patch: 2 x 2 pixels a step, one gather of each picture (was: a pixel a step, two fetches); the same pixels and sums
+  const int bw = (w + 1) / 2, bn = bw * ((h + 1) / 2);
+  const vec2 px = 1.0 / vec2(w, h);
+  for (int p = int(t); p < bn; p += 64) {
+    ivec2 a = 2 * ivec2(p % bw, p / bw), b = a + ivec2(dx, dy);
+    ivec4 ox = ivec4(0, 1, 1, 0), oy = ivec4(1, 1, 0, 0);  // the gather's order
+    ivec4 x = a.x + ox, y = a.y + oy, x2 = b.x + ox, y2 = b.y + oy;
+    vec4 in_both = vec4(lessThan(x, ivec4(w))) * vec4(lessThan(y, ivec4(h))) * vec4(greaterThanEqual(x2, ivec4(0))) * vec4(greaterThanEqual(y2, ivec4(0))) *
+                   vec4(lessThan(x2, ivec4(w))) * vec4(lessThan(y2, ivec4(h)));
+    vec4 e = abs(textureGather(texA, vec2(a + 1) * px, 0) - textureGather(texB, vec2(b + 1) * px, 0));
+    s += vec2(dot(e, in_both), dot(in_both, vec4(1.0)));
   }
   cam_sum[t] = s;
   barrier();

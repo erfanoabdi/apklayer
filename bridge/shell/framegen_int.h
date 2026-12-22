@@ -10,10 +10,13 @@
 #define FG_MIN_SAMPLES 3      /* before that: cur is shown as it is */
 #define FG_SLOT_MISS_MAX 3    /* consecutive all-slots-held draws (none of ours queued) before the window gives up for good */
 #define FG_CYCLE_MS 1000      /* no frame callback for this long: back to the plain present */
+#define FG_IDLE_FREE_MS 30000 /* no app frame for this long and nothing queued: the GPU memory goes back until the next one */
 #define FG_DRAIN_MS 50        /* a cancelled draw: wait at most this for the GPU before its app buffers go back */
 #define FG_MAX 7              /* the multiplier "max": a new picture every refresh */
 #define FG_AHEAD_MAX 9        /* pictures drawn ahead: a pair's refreshes (4 at 30 fps on 120 Hz, 6 at 20 on 120 or 30 on 180, 9 at 20 on 180) */
 #define FG_Q (FG_AHEAD_MAX + 1)
+#define FG_STILL_EVERY 8      /* while things move, every 8th pair is probed for stillness; while they do not, every pair */
+#define FG_TIMED 16           /* one picture in so many has GPU timer queries (the pacing line's figure) */
 #define FG_FILTER_SLOTS 3     /* output slots drawing ahead leaves free for the render filter (its next picture and one the compositor still holds) */
 
 /* a picture drawn ahead for refresh idx (the refresh grid's number), or one dropped whose draw has not finished (a zombie: its slot goes back then) */
@@ -21,7 +24,9 @@ struct fgpic {
     int slot, fresh, fence, a, b, ready;
     double t;
     long long idx, ms, us;    /* refresh; submitted (ms for the hung-GPU second, us for the GPU time without a timer) */
+    int timed, watched;       /* its GPU time is asked for (one in FG_TIMED); its fence is in the main loop's epoll (watch) */
     int first;                /* the first picture of its pair: it carries the pair's motion estimate (its time from submit to done sets the margin) */
+    double pos;               /* its place on the app's clock (between its pair's arrivals) */
 };
 
 struct fgwin {
@@ -63,12 +68,19 @@ struct fgwin {
     struct fgpic zq[FG_Q];    /* dropped while still drawing */
     int nz;
     int late;                 /* a refresh came before its picture was drawn: commit it when its fence signals (fgwin_poll) */
+    int asleep, slept;        /* no commit until the next picture's refresh: the main loop's timeout wakes us (fgc_wake_us); how often (fgc_may_sleep) */
+    int no_stamp, tick;       /* the fences tell no signal time: a pair's first picture is watched; pictures drawn (FG_TIMED) */
     int depth;                /* pictures drawn ahead in use (the pacing line) */
+    int still, still_run, still_skip;  /* nothing moves (two still pairs in a row); still pairs in a row; pairs since the last probe */
+    int still_of[16];         /* the pair that ends in buffer/slot id: 0 moves, 1 still (its older frame stays up), 2 its probe is on the GPU */
+    int spa, spb, sfence, swatched; long long sms;  /* the probe in flight: its pair (spb < 0: none), fence (in the main loop's epoll: watch), submit */
     struct wl_callback *cb;   /* our frame callback (NULL = idle) */
     long long cycle_ms;       /* last refresh step (the watchdog; 0 = idle) */
+    long long arr_ms;         /* the last app frame (ms), for FG_IDLE_FREE_MS */
+    int freed;                /* framegen_release ran since: 1 idle, 2 off (nothing left to free) */
     int dead, slot_misses;
     long long st_t0, st_last; /* statistics (APKLAYER_FRAMEGEN_DEBUG) */
-    long st_app, st_draw, st_repeat, st_hold, st_miss, st_redraw, st_still, st_skip;
+    long st_calm, st_app, st_draw, st_repeat, st_hold, st_miss, st_redraw, st_still, st_skip;
     double st_pos; long long st_idx;  /* the last commit's place on the app's clock and its refresh (motion stills and skips) */
     double st_sum, st_sum2, st_max;
 };
@@ -85,6 +97,9 @@ double fgc_next_display(struct fgwin *fg, long long now, long long *idx);
 void fgc_gpu_measure(struct fgwin *fg, double us);
 void fgc_stats_motion(struct fgwin *fg, double pos, long long idx);  /* a commit: its picture's place on the app's clock, its refresh */
 void fgc_lat_measure(struct fgwin *fg, double us);            /* a pair's first picture, submit to done */
+int fgc_may_sleep(struct fgwin *fg);                         /* the refreshes before the next picture's may go without a commit */
+long long fgc_wake_us(struct fgwin *fg);                     /* then: when to commit it */
+long long fgc_fence_us(int fd);                              /* when a signalled fence signalled (0: unknown) */
 void fgc_stats_picture(struct fgwin *fg, long long now);     /* a new picture went on screen */
 #endif
 #endif
