@@ -158,7 +158,7 @@ struct sharpen *sharpen_open(void)
     if (s) { const char *t = getenv("APKLAYER_SHARPEN_FP16"); s->fp32 = !t ? 0 : !strcmp(t, "0") ? 3 : !strcmp(t, "easu") ? 2 : !strcmp(t, "rcas") ? 1 : 0; }
     if (s) { const char *a = getenv("APKLAYER_SHARPEN_AA"); s->aa_off = a && !strcmp(a, "off"); s->aa_smaa = a && !strcmp(a, "smaa"); s->drm_fd = -1; for (int i = 0; i < SLOTS; i++) s->out[i].fd = -1; s->gmid.fd = -1; }
 #ifdef HAVE_SHARPEN_ZFG
-    if (s) { s->zmid.fd = s->omid.fd = -1; s->zfg_hybw = -1; }
+    if (s) { s->zmid.fd = s->omid.fd = s->zrd = -1; s->zfg_hybw = -1; }
     if (s) for (int i = 0; i < BUFS; i++) { s->zin[i].fd = -1; s->zst[i].fd = -1; s->zst_id[i] = -2; }
 #endif
     return s;
@@ -1049,6 +1049,7 @@ void sharpen_close(struct sharpen *s)
 #ifdef HAVE_SHARPEN_ZFG
         for (int i = 0; i < BUFS; i++) if (s->zst[i].bo) slot_free(s, &s->zst[i]);
         if (s->zmid.bo) slot_free(s, &s->zmid);
+        if (s->zrd >= 0) close(s->zrd);
         if (s->omid.bo) slot_free(s, &s->omid);
 #endif
         eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);

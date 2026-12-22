@@ -21,7 +21,7 @@
     X(vkGetDeviceProcAddr) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceImageFormatProperties2)
 #define DEV_FNS(X) X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) \
     X(vkFreeMemory) X(vkBindImageMemory) X(vkCreateImageView) X(vkDestroyImageView) X(vkGetMemoryFdPropertiesKHR) X(vkCreateCommandPool) \
-    X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkResetCommandBuffer) X(vkCmdPipelineBarrier) \
+    X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdPipelineBarrier) \
     X(vkCmdBlitImage) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkGetFenceFdKHR) \
     X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkImportSemaphoreFdKHR) X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) \
     X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateSampler) X(vkDestroySampler) \
@@ -155,7 +155,7 @@ static void ctx_wait(zfg *z, Ctx *c)
     if (!c->pending) return;
     if (c->fd >= 0) { struct pollfd p = { c->fd, POLLIN, 0 }; poll(&p, 1, -1); close(c->fd); c->fd = -1; }
     else if (c->exported_done) c->exported_done = 0;
-    else z->vkWaitForFences(z->dev, 1, &c->fence, VK_TRUE, UINT64_MAX);
+    else { z->vkWaitForFences(z->dev, 1, &c->fence, VK_TRUE, UINT64_MAX); z->vkResetFences(z->dev, 1, &c->fence); }  // (an export has reset it)
     c->pending = 0;
     if (c->timed) {
         uint64_t ts[2];
@@ -499,8 +499,6 @@ extern "C" int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg
     z->next = (z->next + 1) % CTXS;
     Ctx *c = &z->c[ci];
     ctx_wait(z, c);
-    z->vkResetFences(z->dev, 1, &c->fence);
-    z->vkResetCommandBuffer(c->cb, 0);
     VkCommandBufferBeginInfo bg = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     VkCommandBuffer cb = c->cb;
     z->vkBeginCommandBuffer(cb, &bg);

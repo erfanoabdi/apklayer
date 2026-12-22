@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
-// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations, flow_coarse_stride and final_candidates, the densification's weight exponent (docs/PATCHES.md).
+// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations, flow_coarse_stride, final_candidates and halo_fill, the densification's weight exponent, a record's descriptors and discards batched (docs/PATCHES.md).
 // ReallyZero (Mode::kReallyZero), the dense flow: RC5 seed 2 from the ZeroFG laboratory, the Eco form of its `df` profile
 // (testbed/src/core/df_runner.cc on the algorithm repository), written from the published algorithms (DIS, Kroeger et al. 2016; the Super SloMo
 // midpoint flow) and the laboratory's own cleanup:
@@ -307,13 +307,13 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     const VkImageView view_b = crop ? tight_[1].view() : current.view;
     const VkImageLayout layout_a = crop ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : previous.layout;
     const VkImageLayout layout_b = crop ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : current.layout;
-    for (Stage stage : {Stage::kDown, Stage::kDownB}) {
-      if (stage == Stage::kDownB && !retain_pyramid_) continue;
-      for (uint32_t level = 0; level < uint32_t(levels_.size()); ++level) {
-        const uint32_t set = Copy(stage, PyramidSet(level));
-        BindSampled(stage, set, 13, view_a, layout_a);
-        BindSampled(stage, set, 14, view_b, layout_b);
-      }
+    batching_ = true;  // apklayer patch: one update for the record's descriptors
+    // apklayer patch: only level 1 of the pass this record runs reads the Reals (upstream wrote every level's set of both passes, one call a binding)
+    if (!repeat && levels_.size() > 1) {
+      const Stage stage = pyramid_reuse_ ? Stage::kDownB : Stage::kDown;
+      const uint32_t set = Copy(stage, PyramidSet(1));
+      BindSampled(stage, set, 13, view_a, layout_a);
+      BindSampled(stage, set, 14, view_b, layout_b);
     }
     BindSampled(Stage::kFinal, Copy(Stage::kFinal, 0), 13, picture_a ? picture_a->view : view_a, picture_a ? picture_a->layout : layout_a);
     BindSampled(Stage::kFinal, Copy(Stage::kFinal, 0), 14, picture_b ? picture_b->view : view_b, picture_b ? picture_b->layout : layout_b);
@@ -332,6 +332,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       BindSampled(Stage::kCrop, Copy(Stage::kCrop, 1), 0, current.view, current.layout);
       BindStorageImage(Stage::kCrop, Copy(Stage::kCrop, 1), 1, tight_[1].view());
     }
+    FlushDescriptors();
 
     // What the earlier submissions of this queue wrote is visible to this record, and this record's writes do not overtake their reads.
     MemoryBarrier(command_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
@@ -649,25 +650,31 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   }
 
   void BindSampled(Stage stage, uint32_t set, uint32_t binding, VkImageView view, VkImageLayout layout) {
-    VkDescriptorImageInfo info{sampler_, view, layout};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = P(stage).sets[set];
-    write.dstBinding = binding;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    write.pImageInfo = &info;
-    dispatch_.update_descriptor_sets(vulkan_.device, 1, &write, 0, nullptr);
+    WriteImage(P(stage).sets[set], binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {sampler_, view, layout});
   }
 
   void BindStorageImage(Stage stage, uint32_t set, uint32_t binding, VkImageView view) {
-    VkDescriptorImageInfo info{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = P(stage).sets[set];
+    WriteImage(P(stage).sets[set], binding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL});
+  }
+
+  // apklayer patch: written now, or (batching_) with the record's other image descriptors by FlushDescriptors
+  void WriteImage(VkDescriptorSet set, uint32_t binding, VkDescriptorType type, const VkDescriptorImageInfo& info) {
+    if (writes_ == kMaxWrites) FlushDescriptors(true);
+    write_info_[writes_] = info;
+    VkWriteDescriptorSet& write = write_[writes_];
+    write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set;
     write.dstBinding = binding;
     write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    write.pImageInfo = &info;
-    dispatch_.update_descriptor_sets(vulkan_.device, 1, &write, 0, nullptr);
+    write.descriptorType = type;
+    write.pImageInfo = &write_info_[writes_++];
+    if (!batching_) FlushDescriptors();
+  }
+
+  void FlushDescriptors(bool more = false) {
+    if (writes_) dispatch_.update_descriptor_sets(vulkan_.device, writes_, write_, 0, nullptr);
+    writes_ = 0;
+    batching_ = more;
   }
 
   // Everything but the Reals and the output, for every set of every df pass: set l binds level l's textures (the pyramid pass, its finer
@@ -791,17 +798,31 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     const VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     // Normally every internal image is rewritten. On a cache hit, A is the exact
     // former B and stays GENERAL; only the other pyramid bank is discarded.
-    std::vector<VkImage> internal;
+    // apklayer patch: one barrier command for all of them (upstream: one each)
+    std::array<VkImageMemoryBarrier2, 2 * kMaxLevels + 2> internal;
+    uint32_t count = 0;
+    const auto discard = [&](VkImage image) {
+      VkImageMemoryBarrier2& barrier = internal[count++];
+      barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+      barrier.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+      barrier.dstStageMask = kCompute;
+      barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+      barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+      barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.image = image;
+      barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    };
     for (size_t l = 0; l < levels_.size(); ++l) {
-      if (!pyramid_reuse_ || pyramid_a_ != 0) internal.push_back(pyr_a_[l].image());
-      if (!pyramid_reuse_ || pyramid_a_ != 1) internal.push_back(pyr_b_[l].image());
+      if (!pyramid_reuse_ || pyramid_a_ != 0) discard(pyr_a_[l].image());
+      if (!pyramid_reuse_ || pyramid_a_ != 1) discard(pyr_b_[l].image());
     }
-    internal.push_back(flow_image_[0].image());
-    internal.push_back(flow_image_[1].image());
-    for (VkImage image : internal) {
-      ImageBarrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, kCompute,
-                   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    }
+    discard(flow_image_[0].image());
+    discard(flow_image_[1].image());
+    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependency.imageMemoryBarrierCount = count;
+    dependency.pImageMemoryBarriers = internal.data();
+    dispatch_.cmd_pipeline_barrier_2(cmd, &dependency);
 
     // The pyramid: level 1 from the Reals (mode 2), each coarser level from the one above (mode 1, four bilinear fetches).
     for (size_t l = 1; l < levels_.size(); ++l) {
@@ -1067,6 +1088,11 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   PFN_vkCmdDispatchIndirect cmd_dispatch_indirect_ = nullptr;
   VkSampler sampler_ = VK_NULL_HANDLE;
   uint32_t frame_contexts_ = 1, slot_ = 0;
+  static constexpr uint32_t kMaxWrites = 16;  // apklayer patch: WriteImage's batch
+  VkWriteDescriptorSet write_[kMaxWrites];
+  VkDescriptorImageInfo write_info_[kMaxWrites];
+  uint32_t writes_ = 0;
+  bool batching_ = false;
 };
 
 }  // namespace
