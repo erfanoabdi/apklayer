@@ -57,6 +57,7 @@ void framegen_set_pair(struct sharpen *s, long long a, long long b);
  * turns them off before it draws fewer pictures). */
 void framegen_set_sharp(struct sharpen *s, int on);
 /* The GPU execution time of a recent framegen picture in us (timer queries: without the wait behind the app's work), then forgotten; -1 none. */
+void framegen_set_timed(struct sharpen *s, int on);  /* 0: the next pictures go without GL timer queries (framegen_gpu_us then has nothing new of them) */
 double framegen_gpu_us(struct sharpen *s);
 /* The same blend of two output slots a and b (pictures the render filter drew at out_w x out_h, held by the caller: not released until it is done with them),
  * so the FSR / neural filter runs once per app frame and frame generation blends its results. -3: the neural pass holds the instance (not waited for). */

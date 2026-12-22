@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
+#include <linux/sync_file.h>
 #include "framegen_int.h"
 
 #ifdef HAVE_SHARPEN
@@ -21,6 +24,18 @@ long long fgc_mono_us(void)
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (long long)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+/* when a signalled fence signalled: the kernel keeps it, so the main loop need not wake at that moment to measure a draw */
+long long fgc_fence_us(int fd)
+{
+    struct sync_fence_info fi[8];
+    struct sync_file_info si = { .num_fences = 8, .sync_fence_info = (uint64_t)(uintptr_t)fi };
+    memset(fi, 0, sizeof fi);
+    if (ioctl(fd, SYNC_IOC_FILE_INFO, &si) < 0 || si.status != 1) return 0;
+    uint64_t t = 0;
+    for (uint32_t i = 0; i < si.num_fences && i < 8; i++) if (fi[i].timestamp_ns > t) t = fi[i].timestamp_ns;
+    return (long long)(t / 1000);
 }
 
 double fgc_period_us(struct fgwin *fg)
@@ -134,6 +149,21 @@ double fgc_next_display(struct fgwin *fg, long long now, long long *idx)
     if (k < 1) k = 1;
     *idx = fg->vs_n + (long long)k;
     return fg->vs_us + k * per;
+}
+
+/* the refreshes without a new picture may go by without a commit: once the refresh is measured and is the output's own. After 1000 of them 48 refreshes are
+ * committed again, whose callbacks measure it anew (measure_refresh needs one a refresh) */
+int fgc_may_sleep(struct fgwin *fg)
+{
+    if (fg->vs_us <= 0 || fg->cb_n < 16 || fg->per_cnt || fg->per_said) return 0;
+    if (++fg->slept > 1048) fg->slept = 0;
+    return fg->slept <= 1000;
+}
+
+/* asleep: when to commit the next queued picture, half a ms after the refresh before its own (where a frame callback would have come); nothing queued: now */
+long long fgc_wake_us(struct fgwin *fg)
+{
+    return fg->nq ? (long long)(fg->vs_us + (double)(fg->q[0].idx - 1 - fg->vs_n) * fgc_period_us(fg)) + 500 : 0;
 }
 
 /* a picture's GPU time, measured for the pacing line (every picture is drawn: the app shares the GPU with them) */

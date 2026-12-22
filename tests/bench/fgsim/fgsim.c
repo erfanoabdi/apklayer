@@ -1,7 +1,8 @@
 /* fgsim (tests/bench/fgsim/run.sh): the real framegen.c + framegen_clock.c on a simulated clock. A display (SIM_HZ, a commit shows at the next refresh, then its frame callback),
  * a GPU (a pair's first picture SIM_FIRST ms, others SIM_OTHER ms), a game (SIM_MODE steady|combat) whose content moves with its own clock.
  * Per refresh: the content time on screen. Prints holds (stills: no motion), jumps (skips: more than 2 refreshes of motion), judder (mean |step - period| / period),
- * the latency (display - content), all outside the game's own hitches. */
+ * the latency (display - content), all outside the game's own hitches; and the main loop's wakeups (frame callbacks, app frames, watched fences, timeouts) and
+ * the commits, a second. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +13,7 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <stdarg.h>
+#include <linux/sync_file.h>
 #include "framegen_int.h"
 
 static double vt;  /* us */
@@ -20,7 +22,15 @@ long long now_ms(void) { return (long long)(vt / 1000); }
 
 /* fences: fd 1000 + n, done at fdone[n] */
 #define NF 100000
-static double fdone[NF]; static int nfence;
+static double fdone[NF]; static int nfence; static char watched[NF];
+int ioctl(int fd, unsigned long rq, ...)  /* SYNC_IOC_FILE_INFO: when the fence signalled */
+{
+    va_list ap; va_start(ap, rq); struct sync_file_info *si = va_arg(ap, struct sync_file_info *); va_end(ap);
+    if (rq != SYNC_IOC_FILE_INFO || fd < 1000 || getenv("SIM_NOSTAMP")) return -1;
+    si->num_fences = 1; si->status = vt >= fdone[fd - 1000];
+    ((struct sync_fence_info *)(uintptr_t)si->sync_fence_info)->timestamp_ns = (uint64_t)(fdone[fd - 1000] * 1000);
+    return 0;
+}
 int poll(struct pollfd *p, nfds_t n, int to)
 {
     int r = 0;
@@ -39,6 +49,7 @@ static long nd, npairs, ncopies, nunshown, ncommit, nlate, nmissed; static doubl
 /* Wayland */
 struct cbk { const struct wl_callback_listener *l; void *data; int live, committed; };
 static struct cbk cbs[4096]; static int ncb;
+static long wakes;
 static int commit_pending; static double pend_ct;
 static int surf_dummy;
 uint32_t wl_proxy_get_version(struct wl_proxy *p) { (void)p; return 6; }
@@ -90,6 +101,7 @@ int framegen_still_async(struct sharpen *s, int a, int b, int slots, int *fence)
     return 0;
 }
 double framegen_still_take(struct sharpen *s) { (void)s; return still_diff; }
+void framegen_set_timed(struct sharpen *s, int on) { (void)s; (void)on; }
 double framegen_gpu_us(struct sharpen *s) { (void)s; return 500; }
 void sharpen_render_done(struct sharpen *s) { (void)s; }
 void sharpen_slot_release(struct sharpen *s, int slot) { (void)s; if (slot >= 0 && slot != shown_slot) { slot_used[slot] = 0; if (slot_new[slot]) { nunshown++; waste_ms += slot_ms[slot]; slot_new[slot] = 0; } } }
@@ -108,10 +120,10 @@ int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int 
     shown_slot = slot; slot_new[slot] = 0; ncommit++; commit_pending = 1; pend_ct = slot_ct[slot]; pend_pos = slot_pos[slot];
     return 0;
 }
-void sharpen_win_ep_add(int fd) { (void)fd; }
+void sharpen_win_ep_add(int fd) { watched[fd - 1000] = 1; }
+void sharpen_win_ep_del(int fd) { watched[fd - 1000] = 0; }
 void sharpen_win_trim(struct window *w) { (void)w; }
 int framegen_release(struct sharpen *s, int off) { (void)s; (void)off; return 0; }
-void sharpen_win_ep_del(int fd) { (void)fd; }
 void sharpen_win_slot_unbind(struct window *w, int slot) { (void)w; (void)slot; }
 void window_dmabuf_attach(struct window *w, int buf, const int32_t *d) { (void)w; (void)d; commit_pending = 1; pend_ct = buf_ct[buf]; pend_pos = buf_pos[buf]; }
 void window_output_px(const struct window *w, int lw, int lh, int *ow, int *oh) { (void)w; (void)lw; (void)lh; *ow = 1280; *oh = 720; }
@@ -124,6 +136,7 @@ static double rnd(void) { return (rand() + 0.5) / ((double)RAND_MAX + 1); }
 static double gauss(void) { return sqrt(-2 * log(rnd())) * cos(2 * M_PI * rnd()); }
 static double env(const char *n, double d) { const char *e = getenv(n); return e ? atof(e) : d; }
 
+int fgwin_timeout(struct window *w) __attribute__((weak));
 int main(void)
 {
     srand((unsigned)env("SIM_SEED", 1));
@@ -149,9 +162,12 @@ int main(void)
     int was_late = 0; long refreshes = 0, holds = 0, jumps = 0, nstep = 0; double jud = 0; double lats[200000]; int nl = 0;
     while (vt < 1e6 + secs * 1e6) {
         double fence_t = 1e18;
-        for (int i = 0; i < nfence; i++) if (fdone[i] > vt && fdone[i] < fence_t) fence_t = fdone[i];
-        double t = fmin(next_vs, fmin(next_arr, fence_t));
+        for (int i = 0; i < nfence; i++) if (watched[i] && fdone[i] < fence_t) fence_t = fmax(vt, fdone[i]);  /* watched after it signalled: now */
+        int to = fgwin_timeout ? fgwin_timeout(&win) : -1;  /* as sharpen_win_timeout hands it to poll */
+        double wake_t = to < 0 ? 1e18 : vt + to * 1000.0;
+        double t = fmin(fmin(next_vs, wake_t), fmin(next_arr, fence_t));
         vt = t;
+        if (t != next_vs) wakes++;
         if (t == next_arr) {
             if (next_c - c > 150000) last_hitch = next_arr;
             c = next_c;
@@ -165,7 +181,7 @@ int main(void)
             if (win.fg && win.fg->late && !commit_pending) nmissed++;  /* a late picture that did not make its refresh either */
             if (commit_pending) { shown_ct = pend_ct; commit_pending = 0;
                 int fire[64], nfi = 0; for (int i = 0; i < 4096 && nfi < 64; i++) if (cbs[i].live && cbs[i].l) fire[nfi++] = i;
-                for (int k = 0; k < nfi; k++) { int i = fire[k]; if (!cbs[i].live) continue; cbs[i].live = 0; cbs[i].l->done(cbs[i].data, (struct wl_callback *)(long)(i + 1), 0); }
+                for (int k = 0; k < nfi; k++) { int i = fire[k]; if (!cbs[i].live) continue; cbs[i].live = 0; if (!k) wakes++; cbs[i].l->done(cbs[i].data, (struct wl_callback *)(long)(i + 1), 0); }
             }
             if (vt > 3e6 && last_ct >= 0) {
                 refreshes++;
@@ -187,8 +203,8 @@ int main(void)
     }
     int cmpd(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
     qsort(lats, nl, sizeof(double), cmpd);
-    printf("%s %.0f Hz: refreshes %ld, holds %.1f/10s, jumps %.1f/10s, judder %.3f, latency p50 %.1f ms p95 %.1f ms\n", mode, hz, refreshes,
-           holds * 10.0 / secs, jumps * 10.0 / secs, jud / nstep, lats[nl / 2] / 1000, lats[nl * 95 / 100] / 1000);
+    printf("%s %.0f Hz: refreshes %ld, holds %.1f/10s, jumps %.1f/10s, judder %.3f, latency p50 %.1f ms p95 %.1f ms, wakeups %.1f/s, commits %.1f/s\n", mode, hz, refreshes,
+           holds * 10.0 / secs, jumps * 10.0 / secs, jud / nstep, lats[nl / 2] / 1000, lats[nl * 95 / 100] / 1000, wakes / secs, ncommit / secs);
     printf("  per 10 s: drawn %.1f (%.1f pairs estimated, %.1f copies), never shown %.1f, GPU %.1f ms (%.1f never shown), late %.1f (%.1f missed the refresh), commits %.1f, stillness probes %.1f\n",
            nd * 10 / secs, npairs * 10 / secs, ncopies * 10 / secs, nunshown * 10 / secs, gpu_ms * 10 / secs, waste_ms * 10 / secs, nlate * 10 / secs, nmissed * 10 / secs, ncommit * 10 / secs, n_probe * 10 / secs);
     return 0;
