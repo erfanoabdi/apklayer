@@ -758,14 +758,6 @@ int main(int argc, char** argv) {
         float zoom = std::clamp(std::min(pw / base / 1920.f, ph / base / 1080.f), 1.f, 3.f);
         if (zoom < 1.05f) zoom = 1.f;
         mine = base * zoom;
-        // Lomiri's fractional scale: Slint paints one pixel row short (1017 px / 2.625), the last keeps the old frame. Half a pixel more in dp.
-        if (zoom == 1.f && getenv("GRID_UNIT_PX"))
-            slint::Timer::single_shot(std::chrono::milliseconds(1), [w, mine] {
-                if (auto u = w.lock()) {
-                    auto s = (*u)->window().size();
-                    (*u)->window().dispatch_resize_event(slint::LogicalSize({(s.width + .5f) / mine, (s.height + .5f) / mine}));
-                }
-            });
         if (std::abs(mine - now) > 0.01f) {  // the window keeps its pixels: its dp size follows
             // later, not inside the property change that reported the size (the items of the first frame are not all laid out yet)
             slint::Timer::single_shot(std::chrono::milliseconds(1), [w, mine, pw, ph, &busy] {

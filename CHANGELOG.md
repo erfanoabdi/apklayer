@@ -1,6 +1,6 @@
-## 2026-12-22: Ubuntu Touch: clipboard with UT apps, manager landscape (click 0.5.22.16)
+## 2026-12-22: Ubuntu Touch: clipboard with UT apps, manager landscape (click 0.5.22.17)
 - Cause: UT apps (platform plugin ubuntumirclient) use Content Hub's pasteboard over D-Bus, never the Wayland selection. `bridge/shell/lomiri_clip.c`: the shell reads it when one of its windows gets focus and writes it on an Android copy (text, HTML, image out; text in). Elsewhere the service is not on the bus.
-- Manager landscape: a title line on every tab, the search field beside the chips (>= 480 dp), and the last pixel row painted (Lomiri's 2.625 scale left it with the old frame).
+- Manager landscape: a title line on every tab, the search field beside the chips (>= 480 dp).
 - Phone (haydn, click built on Parallels with click.sh from this branch): System Settings pasted an Android copy and its own copy reached hello.clip; the six tabs in landscape. No test group run.
 
 ## 2026-12-22: final confirmation after the merges: car usb under sudo, test fixes
