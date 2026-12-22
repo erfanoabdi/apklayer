@@ -20,9 +20,12 @@ void zfg_close(struct zfg *z);
 void zfg_forget(struct zfg *z, int fd);
 /* the picture at t (strictly between 0 and 1) between a and b (sequence: increasing frame numbers, 0 unknown) into out, scaled to its size; wait_fd (-1 none,
  * consumed): the GL work that wrote a or b. *fence: a sync fd that signals when out is written (-1: already done). 0, or -1 (nothing recorded). */
+/* amt > 0: sharpened on the way (FS_ZCAS's CAS at that weight, in ZeroFG's own command buffer), only for an out that zfg_sharpens takes. */
 /* 1: the next frame context is still on the GPU (zfg_draw would wait for it on the CPU) */
 int zfg_busy(struct zfg *z);
-int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg_buf *b, uint64_t seqa, uint64_t seqb, float t, const struct zfg_buf *out, int wait_fd, int *fence);
+/* 1: zfg_draw can write out from a compute shader (storage usage with its modifier), so it can sharpen */
+int zfg_sharpens(struct zfg *z, const struct zfg_buf *out);
+int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg_buf *b, uint64_t seqa, uint64_t seqb, float t, const struct zfg_buf *out, float amt, int wait_fd, int *fence);
 /* the GPU time of a recent picture in us (timestamps), then forgotten; -1 none */
 double zfg_gpu_us(struct zfg *z);
 const char *zfg_name(struct zfg *z);

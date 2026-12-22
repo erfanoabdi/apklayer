@@ -7,13 +7,14 @@ one() {  # one NAME SUBDIR SOURCE DEFINES...
     n=$1; d=$2; s=$3; shift 3
     python3 "$C" "$Z/shaders/$d/$s" "$P/$n.h" "zerofg_${n}_spv" "$@"
 }
-for n in ${*:-df_final df_final_phase df_clean_t df_clist df_halo df_cam df_patch_q8}; do
+for n in ${*:-df_final df_final_phase df_clean_t df_clist df_halo df_cam df_patch_q8 zcas}; do
     case $n in
     df_final) one df_final df df_final.comp -DZFG_DF_IMAGE_OUT=1 ;;
     df_final_phase) one df_final_phase df df_final.comp -DZFG_DF_IMAGE_OUT=1 -DZFG_PHASE=1 ;;
     df_clean_t) one df_clean_t df df_clean_t.comp -DZFG_DF_IMAGE_OUT=1 ;;
     df_clist|df_halo|df_cam) one $n df $n.comp ;;
     df_patch_q8) one df_patch_q8 df df_patch_q.comp -DZFG_DF_LANES=8 ;;
+    zcas) one zcas df zcas.comp ;;
     *) echo "regen.sh: $n is not listed" >&2; exit 2 ;;
     esac
 done

@@ -14,16 +14,20 @@
 #include <memory>
 
 #include "zerofg/zerofg.h"
+#include "zcas.h"
 
 #define INST_FNS(X) X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) \
     X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkEnumerateDeviceExtensionProperties) X(vkCreateDevice) \
-    X(vkGetDeviceProcAddr) X(vkGetPhysicalDeviceFeatures2)
+    X(vkGetDeviceProcAddr) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceImageFormatProperties2)
 #define DEV_FNS(X) X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) \
     X(vkFreeMemory) X(vkBindImageMemory) X(vkCreateImageView) X(vkDestroyImageView) X(vkGetMemoryFdPropertiesKHR) X(vkCreateCommandPool) \
     X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkResetCommandBuffer) X(vkCmdPipelineBarrier) \
     X(vkCmdBlitImage) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkGetFenceFdKHR) \
     X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkImportSemaphoreFdKHR) X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) \
-    X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
+    X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateSampler) X(vkDestroySampler) \
+    X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateComputePipelines) \
+    X(vkDestroyPipeline) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindPipeline) \
+    X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDispatch)
 
 #define CTXS 8    // frame contexts: pictures drawn ahead (framegen.c, up to 9 a pair; zfg_busy defers the rest) within ZeroFG's limit of 8
 #define CACHE 48  // imported dmabufs (app buffers, output slots)
@@ -31,7 +35,7 @@
 
 namespace {
 struct Ent { ino_t ino; int w, h, out; uint32_t stride, offset; uint64_t mod; VkFormat fmt; VkImage img; VkDeviceMemory mem; VkImageView view; int seen; uint64_t used; };
-struct Ctx { VkCommandBuffer cb; VkFence fence; VkSemaphore wait; VkQueryPool qp; int fd, timed, pending, exported_done; };
+struct Ctx { VkCommandBuffer cb; VkFence fence; VkSemaphore wait; VkQueryPool qp; VkDescriptorSet cas; int fd, timed, pending, exported_done; };
 }
 
 struct zfg {
@@ -57,7 +61,10 @@ struct zfg {
     std::unique_ptr<zerofg::Interpolator> zi;
     int mode;  // 0 Zero, 1 ReallyZero
     int zw, zh; VkFormat zfmt;
-    VkImage mid; VkDeviceMemory midmem; VkImageView midview; int mid_new;  // ZeroFG's output at the input size, blitted into the slot
+    VkImage mid; VkDeviceMemory midmem; VkImageView midview; int mid_new;  // ZeroFG's output at the input size, blitted or sharpened into the slot
+    int store;  // the device writes storage images of no declared format (BGRA8 slots)
+    int cas_state;  // zcas.comp's pipeline: 0 not made yet, 1 there, -1 not possible
+    VkSampler cas_smp; VkDescriptorSetLayout cas_dl; VkPipelineLayout cas_pl; VkPipeline cas_pipe; VkDescriptorPool cas_dp;
     double gpu_us;
     char name[300];
 };
@@ -86,7 +93,7 @@ static void ent_free(zfg *z, Ent *e)
     memset(e, 0, sizeof *e);
 }
 
-// a dmabuf as an image: sampled (a picture) or a blit destination (an output slot)
+// a dmabuf as an image: out 0 sampled (a picture), 1 a blit destination (an output slot), 2 an output slot written by zcas.comp
 static Ent *get(zfg *z, const zfg_buf *b, int out)
 {
     struct stat st;
@@ -110,7 +117,7 @@ static Ent *get(zfg *z, const zfg_buf *b, int out)
     VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     ci.pNext = &ex; ci.imageType = VK_IMAGE_TYPE_2D; ci.format = fmt; ci.extent = { (uint32_t)b->w, (uint32_t)b->h, 1 }; ci.mipLevels = 1; ci.arrayLayers = 1;
     ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
-    ci.usage = out ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : VK_IMAGE_USAGE_SAMPLED_BIT; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ci.usage = out == 2 ? VK_IMAGE_USAGE_STORAGE_BIT : out ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : VK_IMAGE_USAGE_SAMPLED_BIT; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (z->vkCreateImage(z->dev, &ci, nullptr, &e->img) != VK_SUCCESS) { e->img = VK_NULL_HANDLE; return nullptr; }
     int fd = dup(b->fd);
     VkMemoryFdPropertiesKHR fp = { VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
@@ -127,7 +134,7 @@ static Ent *get(zfg *z, const zfg_buf *b, int out)
     }
     if (fd >= 0) close(fd);
     if (!e->mem || z->vkBindImageMemory(z->dev, e->img, e->mem, 0) != VK_SUCCESS) { ent_free(z, e); return nullptr; }
-    if (!out) {
+    if (out != 1) {
         VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
         vi.image = e->img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = fmt; vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         if (z->vkCreateImageView(z->dev, &vi, nullptr, &e->view) != VK_SUCCESS) { e->view = VK_NULL_HANDLE; ent_free(z, e); return nullptr; }
@@ -157,6 +164,50 @@ static void ctx_wait(zfg *z, Ctx *c)
     }
 }
 
+static void cas_free(zfg *z)
+{
+    if (z->cas_pipe) z->vkDestroyPipeline(z->dev, z->cas_pipe, nullptr);
+    if (z->cas_pl) z->vkDestroyPipelineLayout(z->dev, z->cas_pl, nullptr);
+    if (z->cas_dp) z->vkDestroyDescriptorPool(z->dev, z->cas_dp, nullptr);
+    if (z->cas_dl) z->vkDestroyDescriptorSetLayout(z->dev, z->cas_dl, nullptr);
+    if (z->cas_smp) z->vkDestroySampler(z->dev, z->cas_smp, nullptr);
+    z->cas_pipe = VK_NULL_HANDLE; z->cas_pl = VK_NULL_HANDLE; z->cas_dp = VK_NULL_HANDLE; z->cas_dl = VK_NULL_HANDLE; z->cas_smp = VK_NULL_HANDLE;
+    z->cas_state = 0;
+}
+
+// zcas.comp's pipeline and one descriptor set a frame context: 0, or -1
+static int cas_make(zfg *z)
+{
+    VkSamplerCreateInfo sci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (z->vkCreateSampler(z->dev, &sci, nullptr, &z->cas_smp) != VK_SUCCESS) { z->cas_smp = VK_NULL_HANDLE; return -1; }
+    VkDescriptorSetLayoutBinding b[2] = { { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &z->cas_smp },
+                                          { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr } };
+    VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, b };
+    if (z->vkCreateDescriptorSetLayout(z->dev, &dli, nullptr, &z->cas_dl) != VK_SUCCESS) { z->cas_dl = VK_NULL_HANDLE; return -1; }
+    VkPushConstantRange pr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 12 };
+    VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &z->cas_dl, 1, &pr };
+    if (z->vkCreatePipelineLayout(z->dev, &pli, nullptr, &z->cas_pl) != VK_SUCCESS) { z->cas_pl = VK_NULL_HANDLE; return -1; }
+    VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, CTXS }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, CTXS } };
+    VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, CTXS, 2, ps };
+    if (z->vkCreateDescriptorPool(z->dev, &dpi, nullptr, &z->cas_dp) != VK_SUCCESS) { z->cas_dp = VK_NULL_HANDLE; return -1; }
+    for (Ctx &c : z->c) {
+        VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, z->cas_dp, 1, &z->cas_dl };
+        if (z->vkAllocateDescriptorSets(z->dev, &ai, &c.cas) != VK_SUCCESS) return -1;
+    }
+    VkShaderModuleCreateInfo smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof zerofg_zcas_spv, zerofg_zcas_spv };
+    VkShaderModule m;
+    if (z->vkCreateShaderModule(z->dev, &smi, nullptr, &m) != VK_SUCCESS) return -1;
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpi.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main", nullptr };
+    cpi.layout = z->cas_pl;
+    VkResult r = z->vkCreateComputePipelines(z->dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &z->cas_pipe);
+    z->vkDestroyShaderModule(z->dev, m, nullptr);
+    if (r != VK_SUCCESS) { z->cas_pipe = VK_NULL_HANDLE; return -1; }
+    return 0;
+}
+
 static void device_free(zfg *z)
 {
     if (!z->dev) return;
@@ -170,6 +221,7 @@ static void device_free(zfg *z)
     }
     z->zi.reset();
     for (Ent &e : z->e) if (e.img) ent_free(z, &e);
+    cas_free(z);
     if (z->midview) z->vkDestroyImageView(z->dev, z->midview, nullptr);
     if (z->mid) z->vkDestroyImage(z->dev, z->mid, nullptr);
     if (z->midmem) z->vkFreeMemory(z->dev, z->midmem, nullptr);
@@ -222,6 +274,8 @@ static int device_make(zfg *z, VkPhysicalDevice pd, const zfg_buf *probe)
     f12.shaderFloat16 = h12.shaderFloat16;
     VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12 };
     f2.features.shaderStorageImageExtendedFormats = VK_TRUE;
+    f2.features.shaderStorageImageWriteWithoutFormat = hf.features.shaderStorageImageWriteWithoutFormat;
+    z->store = hf.features.shaderStorageImageWriteWithoutFormat == VK_TRUE;
     VkDeviceCreateInfo di = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     di.pNext = &f2; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi; di.enabledExtensionCount = (uint32_t)nw; di.ppEnabledExtensionNames = want;
     if (z->vkCreateDevice(pd, &di, nullptr, &z->dev) != VK_SUCCESS) { z->dev = VK_NULL_HANDLE; NO("vkCreateDevice failed"); }
@@ -345,6 +399,27 @@ extern "C" void zfg_close(struct zfg *z)
     delete z;
 }
 
+// out as a storage image: its modifier must allow that usage. -1 is remembered: the slots of a window share one modifier (apklayer patch)
+extern "C" int zfg_sharpens(struct zfg *z, const struct zfg_buf *out)
+{
+    if (!z || !z->dev || !z->store || z->cas_state < 0) return 0;
+    if (z->cas_state > 0 && get(z, out, 2)) return 1;
+    const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_DIRECT");  // 0: zmid and the GL pass as before (a test knob)
+    VkFormat fmt = vkfmt(out->fourcc);
+    VkPhysicalDeviceExternalImageFormatInfo xi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+    VkPhysicalDeviceImageDrmFormatModifierInfoEXT mi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT, &xi, out->modifier, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr };
+    VkPhysicalDeviceImageFormatInfo2 fi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &mi, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, VK_IMAGE_USAGE_STORAGE_BIT, 0 };
+    VkImageFormatProperties2 fp = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
+    int ok = !(e && !strcmp(e, "0")) && fmt != VK_FORMAT_UNDEFINED && z->vkGetPhysicalDeviceImageFormatProperties2(z->pd, &fi, &fp) == VK_SUCCESS &&
+             (z->cas_state > 0 || cas_make(z) == 0) && get(z, out, 2);
+    if (ok) { z->cas_state = 1; return 1; }
+    z->vkQueueWaitIdle(z->q);
+    cas_free(z);
+    z->cas_state = -1;
+    fprintf(stderr, "[sharpen] ZeroFG: output modifier 0x%llx not written by compute: sharpened by GL\n", (unsigned long long)out->modifier);
+    return 0;
+}
+
 extern "C" void zfg_forget(struct zfg *z, int fd)
 {
     struct stat st;
@@ -381,7 +456,7 @@ static int size_engine(zfg *z, int w, int h, VkFormat fmt)
     VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32; ci.extent = { (uint32_t)w, (uint32_t)h, 1 }; ci.mipLevels = 1; ci.arrayLayers = 1;
     ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (z->vkCreateImage(z->dev, &ci, nullptr, &z->mid) != VK_SUCCESS) { z->mid = VK_NULL_HANDLE; return -1; }
     VkMemoryRequirements rq;
     z->vkGetImageMemoryRequirements(z->dev, z->mid, &rq);
@@ -414,11 +489,11 @@ extern "C" int zfg_busy(struct zfg *z)
     return poll(&p, 1, 0) == 0;
 }
 
-extern "C" int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg_buf *b, uint64_t seqa, uint64_t seqb, float t, const struct zfg_buf *out, int wait_fd, int *fence)
+extern "C" int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg_buf *b, uint64_t seqa, uint64_t seqb, float t, const struct zfg_buf *out, float amt, int wait_fd, int *fence)
 {
     *fence = -1;
     if (!z || !z->zi || !(t > 0.0f && t < 1.0f) || a->w != b->w || a->h != b->h || a->fourcc != b->fourcc) { if (wait_fd >= 0) close(wait_fd); return -1; }
-    Ent *ea = get(z, a, 0), *eb = get(z, b, 0), *eo = get(z, out, 1);
+    Ent *ea = get(z, a, 0), *eb = get(z, b, 0), *eo = get(z, out, amt > 0 ? 2 : 1);
     if (!ea || !eb || !eo || size_engine(z, a->w, a->h, ea->fmt) < 0) { if (wait_fd >= 0) close(wait_fd); return -1; }
     int ci = z->next;
     z->next = (z->next + 1) % CTXS;
@@ -438,7 +513,7 @@ extern "C" int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg
         e->seen = 1;
     }
     barrier(z, cb, z->mid, z->mid_new ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
     z->mid_new = 0;
     auto wrap = [&](VkImage im, VkImageView v, VkFormat f, VkImageLayout l, VkImageUsageFlags u, uint64_t seq) {
         zerofg::Image r; r.image = im; r.view = v; r.layout = l; r.format = f; r.width = (uint32_t)a->w; r.height = (uint32_t)a->h; r.usage = u; r.sequence = seq; return r; };
@@ -453,14 +528,29 @@ extern "C" int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg
         return -1;
     }
     // ZeroFG's picture (the input size) into the output slot (the window's size), released to its consumer (the compositor)
-    barrier(z, cb, z->mid, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    barrier(z, cb, eo->img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
-    VkImageBlit bl = {};
-    bl.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; bl.dstSubresource = bl.srcSubresource;
-    bl.srcOffsets[1] = { a->w, a->h, 1 }; bl.dstOffsets[1] = { out->w, out->h, 1 };
-    z->vkCmdBlitImage(cb, z->mid, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, eo->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
-    barrier(z, cb, eo->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, z->foreign ? z->qf : VK_QUEUE_FAMILY_IGNORED, fq, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
-    barrier(z, cb, z->mid, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_TRANSFER_READ_BIT, 0);
+    if (amt > 0) {  // apklayer patch: sharpened by zcas.comp in one step (no blit into a dmabuf of 8 bits, no GL pass, no fence between the two APIs)
+        barrier(z, cb, z->mid, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        barrier(z, cb, eo->img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, 0, VK_ACCESS_SHADER_WRITE_BIT);
+        VkDescriptorImageInfo in = { VK_NULL_HANDLE, z->midview, VK_IMAGE_LAYOUT_GENERAL }, oi = { VK_NULL_HANDLE, eo->view, VK_IMAGE_LAYOUT_GENERAL };
+        VkWriteDescriptorSet wr[2] = { { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c->cas, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in, nullptr, nullptr },
+                                       { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, c->cas, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &oi, nullptr, nullptr } };
+        z->vkUpdateDescriptorSets(z->dev, 2, wr, 0, nullptr);  // this context's set: its last use is over (ctx_wait)
+        struct { int32_t w, h; float amt; } pc = { out->w, out->h, amt };
+        z->vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, z->cas_pipe);
+        z->vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, z->cas_pl, 0, 1, &c->cas, 0, nullptr);
+        z->vkCmdPushConstants(cb, z->cas_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+        z->vkCmdDispatch(cb, ((uint32_t)out->w + 7) / 8, ((uint32_t)out->h + 7) / 8, 1);
+        barrier(z, cb, eo->img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, z->foreign ? z->qf : VK_QUEUE_FAMILY_IGNORED, fq, VK_ACCESS_SHADER_WRITE_BIT, 0);
+    } else {
+        barrier(z, cb, z->mid, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        barrier(z, cb, eo->img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkImageBlit bl = {};
+        bl.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; bl.dstSubresource = bl.srcSubresource;
+        bl.srcOffsets[1] = { a->w, a->h, 1 }; bl.dstOffsets[1] = { out->w, out->h, 1 };
+        z->vkCmdBlitImage(cb, z->mid, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, eo->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+        barrier(z, cb, eo->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, z->foreign ? z->qf : VK_QUEUE_FAMILY_IGNORED, fq, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+        barrier(z, cb, z->mid, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_TRANSFER_READ_BIT, 0);
+    }
     z->vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->qp, 1);
     z->vkEndCommandBuffer(cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };

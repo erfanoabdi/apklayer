@@ -80,6 +80,8 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
     if (amt_env < -1) { const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_SHARP"); amt_env = e && *e ? (float)atof(e) : -1; }
     float amt = amt_env >= 0 ? (amt_env > 1 ? 1 : amt_env) : hyb > 0 ? 0.5f : 0.6f;
     int cas = (amt > 0 || hyb > 0) && s->zcas_prog && s->create_sync && s->wait_sync && za.w == zb.w && za.h == zb.h;
+    int direct = cas && hyb <= 0 && zfg_sharpens(s->zfg, &zo);  /* apklayer patch: ZeroFG sharpens into the slot itself: no zmid, no blit, no GL pass */
+    if (direct) cas = 0;
     if (cas && (!s->zmid.bo || s->zmid.w != za.w || s->zmid.h != za.h)) {
         if (sh_slot_make(s, &s->zmid, za.w, za.h) < 0) { sh_slot_free(s, &s->zmid); cas = 0; }
         else s->zmid_new = 1;
@@ -94,7 +96,7 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
         if (wait < 0) glFinish();
     }
     int fence = -1;
-    if (zfg_draw(s->zfg, &za, &zb, s->fg_ida >= 0 ? (uint64_t)s->fg_ida + 1 : 0, s->fg_idb >= 0 ? (uint64_t)s->fg_idb + 1 : 0, t, &zk, wait, &fence) < 0) {
+    if (zfg_draw(s->zfg, &za, &zb, s->fg_ida >= 0 ? (uint64_t)s->fg_ida + 1 : 0, s->fg_idb >= 0 ? (uint64_t)s->fg_idb + 1 : 0, t, &zk, direct ? amt : 0.0f, wait, &fence) < 0) {
         if (++s->zfg_fail >= 3) { fprintf(stderr, "[sharpen] ZeroFG failed 3 times in a row: our motion pass from now on\n"); zfg_close(s->zfg); s->zfg = NULL; }
         return -1;
     }
@@ -356,13 +358,15 @@ static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int
         up_pass(s, kind, GL_TEXTURE_EXTERNAL_OES, s->in[t <= 0.0f && a != b ? a : b].tex, gw, gh, o, ow, oh, sharp);
         gt_end(&s->up_time);
     } else {
-        if ((!s->gmid.bo || s->gmid.w != gw || s->gmid.h != gh) && (sh_slot_free(s, &s->gmid), sh_slot_make(s, &s->gmid, gw, gh) < 0)) { sh_slot_free(s, &s->gmid); return -1; }
+        int fresh_g = !s->gmid.bo || s->gmid.w != gw || s->gmid.h != gh;
+        if (fresh_g && (sh_slot_free(s, &s->gmid), sh_slot_make(s, &s->gmid, gw, gh) < 0)) { sh_slot_free(s, &s->gmid); return -1; }
         s->fg_chain = 1;
         int rc = fg_into(s, a, b, t, &s->gmid, gw, gh, 0);  /* the picture at the game's size (ZeroFG, our motion pass or the blend), its end in s->fence */
         s->fg_chain = 0;
         gt_end(&s->fg_time);
         if (rc < 0) { if (s->fence >= 0) close(s->fence); s->fence = -1; return rc; }
         gl_wait_fence(s);
+        if (fresh_g) glFinish();  /* as zmid's first read (zfg_impl): ZeroFG may have written gmid itself */
         gt_begin(&s->up_time);
         up_pass(s, kind, GL_TEXTURE_2D, s->gmid.tex, gw, gh, o, ow, oh, sharp);  /* gmid is written again only after this read: GL keeps the order, ZeroFG waits (fg_chain) */
         gt_end(&s->up_time);
