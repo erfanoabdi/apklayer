@@ -337,6 +337,7 @@ void clipboard_dispatch(struct pollfd *p);  /* clipboard.c */
 int maliit_pollfds(struct pollfd *p);
 void maliit_dispatch(struct pollfd *p);
 void maliit_enable(struct window *w, int enable);  /* maliit.c: the host keyboard without zwp_text_input_v3 (enable 2: show it again, 4: hide it) */
+void maliit_away(struct window *w);                     /* another app is up */
 void maliit_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);  /* the field's text around the cursor */
 void text_input_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);  /* textinput.c: set_surrounding_text */
 void text_input_cursor(struct window *w, int x, int top, int bottom);  /* textinput.c: set_cursor_rectangle */
