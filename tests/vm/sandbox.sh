@@ -1,8 +1,8 @@
 #!/bin/bash
 # sandbox.sh: the per-app sandbox (APKLAYER_SANDBOX=1, cli/sandbox.cpp). hello.sandbox runs as its own uid with Android's groups and sees neither another
 # app's data, the user's home nor the system's part of /data (keystore2's database); a file picked through apklayerd's picker (APKLAYER_PICKER) is readable,
-# the one beside it is not; the hub's kernel caller uid is the app's uid; a launch's intent file from the user's home reaches it; GeoClue answers it through
-# apklayerd; with `apklayer home-access` on it reads the home, a 0600 file in a 0700 folder and writes a file there (apklayerd's file broker), still not the
+# the one beside it is not; the hub's kernel caller uid is the app's uid; a launch's intent file from the user's home reaches it; GeoClue (a python-dbusmock one on a private system bus, so the
+# host's desktop agent is not needed; python3-dbusmock) answers it through apklayerd; with `apklayer home-access` on it reads the home, a 0600 file in a 0700 folder and writes a file there (apklayerd's file broker), still not the
 # other app's data; a GPU node the user may open but the app's uid may not (a seat-ACL card node) opens through the broker. Needs tools/host-setup/sandbox.sh once. On the VM, in the
 # group's instance (tests/run sandbox).
 : "${APKLY_STATE:=${XDG_STATE_HOME:-$HOME/.local/state}/apklayer/${APKLAYER_INSTANCE:-default}}"
@@ -12,6 +12,13 @@ out=$APKLY_STATE/sandbox.out home=$HOME/.apklayer-sandbox-test-$inst
 other=$root/app-data/hello.other
 mkdir -p "$other" "$home/private" && chmod 755 "$home" && chmod 700 "$home/private" && (umask 077; echo private > "$home/private/p.txt") && echo secret > "$other/secret.txt" && echo home > "$home/home.txt" && echo picked > "$home/picked.txt" && echo beside > "$home/notpicked.txt"
 export APKLAYER_PICKER="echo $home/picked.txt"  # apklayerd's picker (it runs as the user); the app's own environment does not reach it
+# apklayerd's GeoClue: the stand-in (geoclue2-mock.py). The real one's Start hangs where no desktop agent runs (a host at its greeter)
+python3 -c 'import dbusmock' 2>/dev/null || { echo "FAIL: python3-dbusmock is not installed (sudo apt install python3-dbusmock)"; exit 1; }
+read -r DBUS_SYSTEM_BUS_ADDRESS busd < <(dbus-daemon --session --fork --print-address=1 --print-pid=1 | paste -sd' ')
+export DBUS_SYSTEM_BUS_ADDRESS
+python3 -m dbusmock --system --template tests/vm/geoclue2-mock.py -p '{"latitude": 47.3769, "longitude": 8.5417, "accuracy": 6}' >/dev/null 2>&1 & mockpid=$!
+trap 'bin/apklayer stop >/dev/null 2>&1; sh tests/vm/kill-instance.sh "$inst" "[a]pklayer daemon --on-demand"; kill $mockpid $busd 2>/dev/null' EXIT
+gdbus wait --system --timeout 10 org.freedesktop.GeoClue2 || { echo "FAIL: no mock GeoClue"; exit 1; }
 # an on-demand apklayerd keeps its first client's environment: one an earlier group in this instance started has no picker of the test's
 bin/apklayer stop >/dev/null 2>&1; sh tests/vm/kill-instance.sh "$inst" "[a]pklayer daemon --on-demand"
 bin/apklayer install .tests/apks/hello-sandbox.apk 2>&1 | grep -aq installed || { echo "install hello-sandbox failed"; exit 1; }
@@ -28,7 +35,7 @@ reg=$(grep -a "registered hello.sandbox " "$APKLY_STATE/hub.log" | tail -1); ech
 # an android:isolatedProcess service: its own uid from 99000 (the hub's registration of it names the kernel's uid too)
 isoreg=$(grep -a "registered hello.sandbox#hello.sandbox.IsolatedService " "$APKLY_STATE/hub.log" | tail -1); echo "hub isolated: ${isoreg#*registered }"
 # GeoClue for a sandboxed process: through apklayerd, as the user (the buses know no app uid)
-geo=$(bin/apklayer sandbox-exec hello.sandbox -- timeout 5 bin/apklayer portal helper geoclue.py 2>&1 | grep -a "^ready\|^unavailable\|refuses" | head -1); echo "geoclue: $geo"
+geo=$(bin/apklayer sandbox-exec hello.sandbox -- timeout 5 bin/apklayer portal helper geoclue.py 2>&1 | grep -a "^ready\|^location\|^unavailable\|refuses" | head -2); echo "geoclue: $geo"
 consumed=1; [ -e "$home/intent.properties" ] && consumed=0
 # the opt-in: the whole home, still not the other apps' data
 bin/apklayer home-access hello.sandbox on
@@ -63,8 +70,7 @@ grep -aq "\[sandbox\] iso back uid=$isouid packages=\[hello.sandbox\] name=hello
 echo "$isoreg" | grep -q " uid=$isouid kernel-uid=$isouid " || { echo "FAIL: the hub's caller uid of the isolated process is not $isouid"; ok=0; }
 # Chromium's switch file is written only where a WebView provider is installed
 [ ! -e "$root/data/local/tmp/webview-command-line" ] || grep -aq "\[sandbox\] webview read webview" "$out" || { echo "FAIL: no '[sandbox] webview read webview'"; ok=0; }
-# GeoClue reached as the user: ready, or its own refusal of the user's uid (its agent whitelist, Parallels)
-[ "$geo" = ready ] || echo "$geo" | grep -q "for UID $(id -u)$" || [ ! -x /usr/libexec/geoclue ] || { echo "FAIL: no GeoClue in the sandbox ($geo)"; ok=0; }
+[ "$geo" = $'ready\nlocation 47.3769 8.5417 6.0' ] || { echo "FAIL: no GeoClue in the sandbox ($geo)"; ok=0; }
 grep -aq "\[sandbox\] home read home" "$out.home" && grep -aq "\[sandbox\] other denied" "$out.home" || { echo "FAIL: home-access on: not the home, or the other app's data too"; ok=0; }
 echo "$reg" | grep -q " uid=$uid kernel-uid=$uid " || { echo "FAIL: the hub's caller uid is not $uid"; ok=0; }
 grep -aq "\[sandbox\] private read private" "$out.home" && grep -aq "\[sandbox\] privdir listed 1" "$out.home" && grep -aq "\[sandbox\] write ok" "$out.home" &&
