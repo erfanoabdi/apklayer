@@ -76,9 +76,10 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
      * 2236x936: 0.69 ms of GPU a picture against 0.31), off on an integrated one (our pass alone takes ~3 ms on mp100's Vega 8, its budget is 3.3) */
     float hyb = s->zfg_hybw;
     if (hyb < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_HYBRID"); hyb = e && *e ? (float)atof(e) : zfg_discrete(s->zfg) ? 0.5f : 0.0f; hyb = hyb < 0 ? 0 : hyb > 1 ? 1 : hyb; s->zfg_hybw = hyb; }
-    static float amt_env = -2;  /* APKLAYER_FRAMEGEN_ZFG_SHARP; default 0.6 alone, 0.5 with the hybrid (whose average is sharper: the same 0.95-0.96 of the real frames' detail) */
+    static float amt_env = -2;  /* APKLAYER_FRAMEGEN_ZFG_SHARP=0..1: CAS on the generated picture. Default 0, none (owner, 2026-12-22): without the hybrid the pass is skipped and ZeroFG
+                                  * draws into the slot itself. 0.6 (0.5 with the hybrid) was the default before: 0.95-0.98 of the real frames' detail */
     if (amt_env < -1) { const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_SHARP"); amt_env = e && *e ? (float)atof(e) : -1; }
-    float amt = amt_env >= 0 ? (amt_env > 1 ? 1 : amt_env) : hyb > 0 ? 0.5f : 0.6f;
+    float amt = amt_env > 0 ? (amt_env > 1 ? 1 : amt_env) : 0.0f;
     int cas = (amt > 0 || hyb > 0) && s->zcas_prog && s->create_sync && s->wait_sync && za.w == zb.w && za.h == zb.h;
     if (cas && (!s->zmid.bo || s->zmid.w != za.w || s->zmid.h != za.h)) {
         if (sh_slot_make(s, &s->zmid, za.w, za.h) < 0) { sh_slot_free(s, &s->zmid); cas = 0; }
