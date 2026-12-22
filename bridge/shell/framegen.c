@@ -26,6 +26,10 @@
  * Clocks (framegen_clock.c; us, CLOCK_MONOTONIC): the refresh grid is locked to the compositor's frame callbacks (a skipped refresh is recognised; an error
  * moves the grid by an eighth), cur's arrival is smoothed onto the app's median frame interval (an error moves it by a quarter), so jitter barely moves t.
  *
+ * Stillness: where nothing moves (a menu, dialogue, a paused game) no pictures are generated: a tiny probe (sharpen_still.c) compares the app's frames, every
+ * 8th pair while things move, every pair once two in a row were still. A still pair shows its older frame until the newer one's time (still_begin). A pair is
+ * held back only while its probe runs, and only in the still state: motion that starts is generated from its first pair on, on the same timeline.
+ *
  * GLES only: it rides the sharpen stage (sharpen_win.c), on a window whose render filter is ready and whose buffers are imported (sharpen_win_ready).
  * It never attaches an app dmabuf (always an output slot) and never waits on the GPU in the normal path: a refresh whose picture is not drawn yet commits
  * it when its fence signals (fgwin_poll). It falls back to the plain present on every edge: off, not ready, resize, suspended/turned window, all output
@@ -73,6 +77,7 @@ static void release_pic(struct fgwin *fg, int id)
 /* a draw still running (queued or dropped) reads picture id */
 static int read_in_flight(const struct fgwin *fg, int id)
 {
+    if (fg->spb >= 0 && (fg->spa == id || fg->spb == id)) return 1;  /* the stillness probe */
     for (int i = 0; i < fg->nq; i++) if (!fg->q[i].ready && (fg->q[i].a == id || fg->q[i].b == id)) return 1;
     for (int i = 0; i < fg->nz; i++) if (fg->zq[i].a == id || fg->zq[i].b == id) return 1;
     return 0;
@@ -131,11 +136,50 @@ static void drop_first(struct fgwin *fg, int k)
     fg->nq -= k;
 }
 
+/* APKLAYER_FRAMEGEN_STILL: a pair is still when at most this many of a thousand 16x16 blocks changed (default 2: ~7 blocks at 1280x720, a blinking cursor);
+ * off: every pair is generated */
+static double still_max(void)
+{
+    static double v = -2;
+    if (v < -1) { const char *e = getenv("APKLAYER_FRAMEGEN_STILL"); v = !e || !*e ? 0.002 : !strcmp(e, "off") ? -1 : atof(e) / 1000.0; }
+    return v;
+}
+
+/* the probe in flight is done (or given up: ok 0): its pair is still or moves */
+static void still_end(struct fgwin *fg, int ok)
+{
+    int b = fg->spb;
+    if (fg->sfence >= 0) { sharpen_win_ep_del(fg->sfence); close(fg->sfence); fg->sfence = -1; }
+    fg->spa = fg->spb = -1;
+    double moved = ok && fg->s ? framegen_still_take(fg->s) : -1;
+    int is = moved >= 0 && moved <= still_max();
+    fg->still_run = is ? fg->still_run + 1 : 0;
+    fg->still = fg->still_run >= 2;
+    if (fg->still_of[b & 15] == 2) fg->still_of[b & 15] = is;
+    if (is && fgc_debug()) fg->st_calm++;
+}
+
+/* cur arrived: probe its pair against prev (never two probes at once: a pair without one counts as moving) */
+static void still_begin(struct fgwin *fg)
+{
+    fg->still_of[fg->cur & 15] = 0;
+    if (fg->prev < 0 || fg->spb >= 0 || !fg->s || still_max() < 0) return;
+    if (!fg->still_run && ++fg->still_skip < FG_STILL_EVERY) return;
+    fg->still_skip = 0;
+    if (framegen_still_async(fg->s, fg->prev, fg->cur, fg->slots, &fg->sfence) != 0) { fg->still = fg->still_run = 0; return; }
+    fg->spa = fg->prev; fg->spb = fg->cur; fg->sms = now_ms();
+    if (fg->still) fg->still_of[fg->cur & 15] = 2;
+    if (fg->sfence >= 0) sharpen_win_ep_add(fg->sfence);
+    else still_end(fg, 1);
+}
+
 /* cancel every draw (their slots were never shown: back to the ring) and the frame callback; queued app buffers go back after a bounded GPU wait */
 static void cancel_flight(struct fgwin *fg)
 {
     if (fg->cb) { wl_callback_destroy(fg->cb); fg->cb = NULL; }
     drop_from(fg, 0);
+    if (fg->spb >= 0) { struct pollfd pf = { fg->sfence, POLLIN, 0 }; (void)poll(&pf, 1, FG_DRAIN_MS); still_end(fg, 0); }
+    fg->still = fg->still_run = 0;
     for (int i = 0; i < fg->nz; i++) {  /* rare (resize, shutdown, a fault): the app must not draw into a buffer the GPU still reads */
         struct pollfd pf = { fg->zq[i].fence, POLLIN, 0 };
         (void)poll(&pf, 1, FG_DRAIN_MS);
@@ -202,6 +246,7 @@ static struct pick pick_at(const struct fgwin *fg, double disp, double margin)
         else if (fg->pp >= 0 && T >= aq) { p.a = fg->pp; p.b = fg->prev; p.t = (T - aq) / fmax(1.0, ap - aq); }
         else p.a = p.b = fg->pp >= 0 ? fg->pp : fg->prev;
     }
+    if (p.a != p.b && fg->still_of[p.b & 15]) { p.b = p.a; p.t = 1.0; }  /* nothing moves (or not known yet): the older frame until the newer one's time */
     if (p.t >= 1.0) p.a = p.b;
     else if (p.t <= 0.0) { p.b = p.a; p.t = 1.0; }
     p.pos = fg->arr_of[p.a & 15] + p.t * (fg->arr_of[p.b & 15] - fg->arr_of[p.a & 15]);
@@ -269,15 +314,18 @@ static void plan(struct fgwin *fg, long long now)
     for (int guard = 0; fg->nq < depth && guard < 4 * FG_AHEAD_MAX * stride; guard++, i++) {
         if (stride > 1 && i % stride) continue;
         struct pick p = pick_at(fg, disp0 + (double)(i - idx0) * per, margin);
-        if (same_pic(p.a, p.b, p.t, la, lb, lt)) { if (p.over) break; continue; }  /* cur alone is on its way: the next frame brings more */
+        /* one frame alone, and what follows it is not known yet: past the newest pair (over), or before one whose probe still runs */
+        int last = p.over || (p.a == p.b && (p.b == fg->cur || (p.b == fg->prev && fg->still_of[fg->cur & 15] == 2)));
+        if (same_pic(p.a, p.b, p.t, la, lb, lt)) { if (last) break; continue; }  /* on its way: the next frame brings more */
         /* cur alone, past its pair: only at its own refresh, or one ahead once the next frame is overdue. Drawn ahead with every pair it was dropped
-         * unshown whenever the next frame came in time (fgsim: 300 of 900 / 1500 pictures a 10 s at 30 fps on 60 / 120 Hz) */
-        if (p.over && i > idx0 + ((double)now > fg->arr_us + fg->app_us)) break;
+         * unshown whenever the next frame came in time (fgsim: 300 of 900 / 1500 pictures a 10 s at 30 fps on 60 / 120 Hz). After a still pair it is
+         * drawn ahead: the next pair, most likely still too, starts with it */
+        if (p.over && fg->still_of[fg->cur & 15] != 1 && i > idx0 + ((double)now > fg->arr_us + fg->app_us)) break;
         if (fg->slots && fg->nq && sharpen_slots_free(fg->s) < FG_FILTER_SLOTS) break;  /* the render filter's next pictures need slots too */
         int rc = draw_one(fg, &p, i);
         if (rc) break;
         la = p.a; lb = p.b; lt = p.t;
-        if (p.over) break;
+        if (last) break;
     }
 }
 
@@ -435,7 +483,7 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
     if (!fg) {
         fg = w->fg = calloc(1, sizeof *fg);
         if (!fg) return NULL;
-        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots; fg->dpa = fg->dpb = -2; fg->c_idx = -1;
+        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots; fg->dpa = fg->dpb = -2; fg->c_idx = -1; fg->spa = fg->spb = fg->sfence = -1;
         if (n == FG_MAX) fprintf(stderr, "[shell] %s: frame generation on (every refresh, evenly paced, drawn ahead)\n", w->title);
         else fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced, drawn ahead)\n", w->title, n);
     }
@@ -470,6 +518,7 @@ static void arrive(struct fgwin *fg, int id, int pair_ok)
     fg->cur = id;
     if (id >= 0 && id < 16) fg->seqof[id] = ++fg->seq;
     fg->arr_of[id & 15] = fg->arr_us;                     /* its smoothed arrival: where its pairs sit on the timeline */
+    still_begin(fg);
     revalidate(fg, now);
     if (!fg->cb && !fg->late) step(fg, now);               /* idle: start now */
     else plan(fg, now);                                    /* running: the new pair's pictures are drawn now, not a refresh at a time */
@@ -554,6 +603,15 @@ void fgwin_poll(struct window *w)
             fg->zq[i--] = fg->zq[--fg->nz];
         }
     }
+    if (fg->spb >= 0) {
+        struct pollfd pf = { fg->sfence, POLLIN, 0 };
+        int ok = poll(&pf, 1, 0) > 0;
+        if (ok || t - fg->sms > 1000) {
+            int held = fg->still_of[fg->spb & 15] == 2;
+            still_end(fg, ok);
+            if (held) { long long now = fgc_mono_us(); revalidate(fg, now); if (!fg->late) plan(fg, now); }  /* it moves: its pictures now; still: its newer frame */
+        }
+    }
     flush_rel(fg, 0);
     if (fg->late && fg->nq && fg->q[0].ready) {
         long long now = fgc_mono_us(), T;
@@ -568,12 +626,12 @@ void fgwin_poll(struct window *w)
 int fgwin_idle_ms(const struct window *w)
 {
     const struct fgwin *fg = w->fg;
-    if (!fg || !fg->s || fg->freed || fg->nq || fg->nz || fg->cb || fg->cycle_ms) return -1;
+    if (!fg || !fg->s || fg->freed || fg->nq || fg->nz || fg->spb >= 0 || fg->cb || fg->cycle_ms) return -1;
     long long left = fg->arr_ms + FG_IDLE_FREE_MS - now_ms();
     return left > 0 ? (int)left : 0;
 }
 
-int fgwin_busy(struct window *w) { return w->fg && (w->fg->nq || w->fg->nz || w->fg->cycle_ms != 0); }
+int fgwin_busy(struct window *w) { return w->fg && (w->fg->nq || w->fg->nz || w->fg->spb >= 0 || w->fg->cycle_ms != 0); }
 
 void fgwin_destroy(struct window *w)
 {

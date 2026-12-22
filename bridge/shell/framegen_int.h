@@ -15,6 +15,7 @@
 #define FG_MAX 7              /* the multiplier "max": a new picture every refresh */
 #define FG_AHEAD_MAX 9        /* pictures drawn ahead: a pair's refreshes (4 at 30 fps on 120 Hz, 6 at 20 on 120 or 30 on 180, 9 at 20 on 180) */
 #define FG_Q (FG_AHEAD_MAX + 1)
+#define FG_STILL_EVERY 8      /* while things move, every 8th pair is probed for stillness; while they do not, every pair */
 #define FG_FILTER_SLOTS 3     /* output slots drawing ahead leaves free for the render filter (its next picture and one the compositor still holds) */
 
 /* a picture drawn ahead for refresh idx (the refresh grid's number), or one dropped whose draw has not finished (a zombie: its slot goes back then) */
@@ -66,13 +67,16 @@ struct fgwin {
     int nz;
     int late;                 /* a refresh came before its picture was drawn: commit it when its fence signals (fgwin_poll) */
     int depth;                /* pictures drawn ahead in use (the pacing line) */
+    int still, still_run, still_skip;  /* nothing moves (two still pairs in a row); still pairs in a row; pairs since the last probe */
+    int still_of[16];         /* the pair that ends in buffer/slot id: 0 moves, 1 still (its older frame stays up), 2 its probe is on the GPU */
+    int spa, spb, sfence; long long sms;  /* the probe in flight: its pair (spb < 0: none), fence, submit */
     struct wl_callback *cb;   /* our frame callback (NULL = idle) */
     long long cycle_ms;       /* last refresh step (the watchdog; 0 = idle) */
     long long arr_ms;         /* the last app frame (ms), for FG_IDLE_FREE_MS */
     int freed;                /* framegen_release ran since: 1 idle, 2 off (nothing left to free) */
     int dead, slot_misses;
     long long st_t0, st_last; /* statistics (APKLAYER_FRAMEGEN_DEBUG) */
-    long st_app, st_draw, st_repeat, st_hold, st_miss, st_redraw, st_still, st_skip;
+    long st_calm, st_app, st_draw, st_repeat, st_hold, st_miss, st_redraw, st_still, st_skip;
     double st_pos; long long st_idx;  /* the last commit's place on the app's clock and its refresh (motion stills and skips) */
     double st_sum, st_sum2, st_max;
 };

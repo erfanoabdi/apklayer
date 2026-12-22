@@ -374,6 +374,21 @@ int main(int argc, char **argv)
         free(ref); free(got);
         if (maxd > 2) return 9;
     }
+    if (getenv("SHARPEN_FG_STILL")) {  /* SHARPEN_FG_STILL=n: framegen's stillness probe on each consecutive pair (and a frame with itself), then n more of them timed */
+        int n = atoi(getenv("SHARPEN_FG_STILL"));
+        struct timespec t0, t1;
+        fprintf(stderr, "framegen still: blocks changed");
+        for (int i = 0; i < nseq + n; i++) {
+            int fc = -1, a = i < nseq ? i : 0, b = i < nseq - 1 ? i + 1 : i < nseq ? i : 1;
+            if (i == nseq) clock_gettime(CLOCK_MONOTONIC, &t0);
+            if (framegen_still_async(s, a, b, 0, &fc) != 0) { fprintf(stderr, " probe failed\n"); return 8; }
+            if (fc >= 0) { struct pollfd pf = { fc, POLLIN, 0 }; poll(&pf, 1, 1000); close(fc); }
+            double d = framegen_still_take(s);
+            if (i < nseq) fprintf(stderr, " %.2f%%", d * 100);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        fprintf(stderr, " (the last: a frame with itself); %.3f ms a probe\n", n ? ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / n : 0.0);
+    }
     if (getenv("SHARPEN_FG_UP") && nseq == 2 && !fge && !fgr) { int rc = fg_up(s, w, h, ow, oh, sharp, &out, &nseq); if (rc) return rc; }
     const char *fgs = getenv("SHARPEN_FG_SEQ");  /* SHARPEN_FG_SEQ=t with SHARPEN_SEQ=N (<= 8): out.raw gets the N - 1 pictures at t between consecutive app buffers, in order (an engine's history acts) */
     if (fgs && !fge && !fgr) {
