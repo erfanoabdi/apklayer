@@ -1,3 +1,8 @@
+## 2026-12-22: Ubuntu Touch manager landscape: the stale bottom row, two columns
+- Cause of the strip: at Lomiri's scale 2.625 Slint's px -> dp -> px turns 1017 into 1016.99994 and paints 1016 rows; the last one kept the portrait frame. The manager takes the next scale up that keeps both sides (main.cpp, window-size).
+- A turned phone: two columns in the apps, instances and properties lists, tighter padding and pager: 6 apps a page (was 2).
+- Phone (haydn, this manager repacked into the installed click as 0.5.22.20): several turns, portrait as before. No test group run.
+
 ## 2026-12-22: Ubuntu Touch manager: first start after an update (click 0.5.22.18)
 - "No apps installed" while loading: the list waited for every CLI call (slow when cold). `apklayer list` now shows first; "Loading apps…" until then.
 - Window wider than the phone at the first start after a click install: it ended at the preferred 1024x720 dp; maximized is asked again then.

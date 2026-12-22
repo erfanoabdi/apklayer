@@ -44,6 +44,7 @@ export component AppWindow inherits MaterialWindow {
         Metrics.short = root.height < 420px;
         Metrics.cols = Math.max(1, Math.min(3, Math.floor(Metrics.content-width / 640px)));
         Metrics.col-width = Math.min(840px, Metrics.content-width / Metrics.cols);
+        Metrics.list-cols = Metrics.short && Metrics.content-width >= 600px ? 2 : Metrics.cols;
         Metrics.page-max = Metrics.cols * 840px;
     }
     changed width => { root.classify(); Backend.window-size(root.width / 1phx, root.height / 1phx); }
@@ -190,7 +191,7 @@ export component AppWindow inherits MaterialWindow {
                 if root.page == 5 : SettingsPage { width: 100%; height: 100%; }
                 if !root.wide && root.fab-text != "" && !(root.page == 0 && root.app-detail-open && Backend.has-current-app) : FloatingActionButton {
                     x: parent.width - self.width - MaterialStyleMetrics.padding_16;
-                    y: parent.height - self.height - MaterialStyleMetrics.padding_16;
+                    y: parent.height - self.height - (root.short ? 4px : MaterialStyleMetrics.padding_16);
                     icon: root.fab-icon;
                     text: root.width >= 480px ? root.fab-text : "";  // the pager shares the row on a phone
                     accessible-label: root.fab-text;

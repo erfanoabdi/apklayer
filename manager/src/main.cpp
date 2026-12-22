@@ -768,15 +768,19 @@ int main(int argc, char** argv) {
         if (std::abs(now - mine) > 0.01f) base = now;
         float zoom = std::clamp(std::min(pw / base / 1920.f, ph / base / 1080.f), 1.f, 3.f);
         if (zoom < 1.05f) zoom = 1.f;
+        // a fractional scale can lose a pixel in Slint's px -> dp -> px (2.625: 1017 px are painted as 1016, the last row keeps the frame before
+        // a turn): the next scale up that keeps both sides
+        auto lossy = [](float px, float s) { return std::floor(std::round(px) / s * s) < std::round(px); };
         mine = base * zoom;
-        if (std::abs(mine - now) > 0.01f) {  // the window keeps its pixels: its dp size follows
+        for (int i = 0; i < 1000 && (lossy(pw, mine) || lossy(ph, mine)); i++) mine = std::nextafter(mine, 100.f);
+        if (mine != now) {  // the window keeps its pixels: its dp size follows
             // later, not inside the property change that reported the size (the items of the first frame are not all laid out yet)
             slint::Timer::single_shot(std::chrono::milliseconds(1), [w, mine, pw, ph, &busy] {
                 auto u = w.lock();
                 if (!u) return;
                 busy = true;  // (the size callbacks of these two events see half-way values)
                 (*u)->window().dispatch_scale_factor_change_event(mine);
-                (*u)->window().dispatch_resize_event(slint::LogicalSize({pw / mine, ph / mine}));
+                (*u)->window().dispatch_resize_event(slint::LogicalSize({std::round(pw) / mine, std::round(ph) / mine}));
                 busy = false;
             });
         }

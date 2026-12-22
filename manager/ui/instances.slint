@@ -10,7 +10,7 @@ export component InstancesPage {
     property <bool> gpu-tab: root.view == "GPU" && Backend.gpus.length > 1;
     // rows are 72; the body is what the tabs and the VPN row leave
     property <int> per-col: max(1, Math.floor(body.height / 72px));
-    property <int> per-page: root.per-col * Metrics.cols;
+    property <int> per-page: root.per-col * Metrics.list-cols;
     changed gpu-tab => { pager.page = 0; }
 holder := Rectangle {
     HorizontalLayout {
@@ -18,6 +18,8 @@ holder := Rectangle {
         padding-right: Metrics.side(holder.width);
         VerticalLayout {
             padding: MaterialStyleMetrics.padding_16;
+            padding-top: Metrics.short ? MaterialStyleMetrics.padding_8 : MaterialStyleMetrics.padding_16;
+            padding-bottom: Metrics.short ? MaterialStyleMetrics.padding_8 : MaterialStyleMetrics.padding_16;
             spacing: MaterialStyleMetrics.spacing_8;
             if Backend.gpus.length > 1 : ChoiceRow { labels: ["Instances", "GPU"]; current: root.view; reserve: 32px; cap: Metrics.col-width; chosen(v) => { root.view = v; } }
             if Backend.vpn-text != "" : Row {
@@ -39,7 +41,8 @@ Overlay {
                     width: parent.width;
                     height: parent.height;
                     spacing: MaterialStyleMetrics.spacing_16;
-                    for c in Metrics.cols : VerticalLayout {
+                    for c in Metrics.list-cols : VerticalLayout {
+                        width: (parent.width - (Metrics.list-cols - 1) * MaterialStyleMetrics.spacing_16) / Metrics.list-cols;
                         alignment: start;
                         if !root.gpu-tab : VerticalLayout {
                             for inst[i] in Backend.instances : VerticalLayout { if i >= pager.first + c * root.per-col && i < pager.first + (c + 1) * root.per-col : Row {
