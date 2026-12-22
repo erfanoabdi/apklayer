@@ -16,7 +16,7 @@ KEYS = {('org.freedesktop.appearance', k) for k in ('color-scheme', 'accent-colo
 def window_scale():
     """KDE on X11 writes the whole font DPI, window scale included, as text-scaling-factor (2.0 at 200%). Apps
     take their density from that DPI: without this division fonts are scaled twice."""
-    if not os.environ.get('WAYLAND_DISPLAY', '').endswith('apklayer-nested/wayland-0'):  # 12to11; weston does not scale
+    if not os.environ.get('WAYLAND_DISPLAY', '').endswith('apklayer-nested/wayland-0'):  # the nested 12to11
         return 1
     # apps' density already follows the whole DPI (cli/nested.cpp, shell mobile.c)
     try:

@@ -7,6 +7,7 @@
 #include "gpus.h"
 #include "logs.h"
 #include "manage.h"
+#include "nested.h"
 #include "sandbox.h"
 #include "jit.h"
 #include "spare.h"
@@ -205,6 +206,7 @@ bool openStackGate(const Layout& l, const Instance& inst, const NativeEnv& ne, i
 
 int runApp(const Layout& l, const Instance& inst, const std::string& package, RunMode mode) {
     applySettings(package);  // the app's own settings over the global ones (cli/config.cpp)
+    if (std::string error = displayError(l); !error.empty()) die(error);
     std::vector<std::string> own = packageJvmArgs(l, inst, package);
     std::vector<std::string> files(own.end() - 2, own.end());  // the APK and classes jar: Main's arguments
     own.resize(own.size() - files.size());

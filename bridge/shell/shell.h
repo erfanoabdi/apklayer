@@ -326,13 +326,6 @@ int clip_new_file(const char *ext, char *path, size_t size);  /* a new 0600 file
 void clipboard_set_rich(struct client *c, const uint8_t *p, size_t len);
 /* clipboard.c: become the selection owner with these malloc'ed buffers (taken over; html and img may be NULL) */
 void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, size_t hlen, char *img, size_t ilen, const char *img_mime, char *uris, size_t ulen, const char *files_dir);
-const char *clipboard_source_data(const char *mime, size_t *len);  /* clipboard.c: our selection's bytes for a mime, NULL if none */
-/* xclip.c: the X CLIPBOARD bridge of the nested route (APKLAYER_XCLIP=1) */
-void xclip_init(void);
-int xclip_fd(void);
-void xclip_poll(void);
-void xclip_own(struct client *c);
-uint32_t xclip_serial(uint32_t input_serial);
 void clipboard_pollfds(struct pollfd *p);
 void clipboard_dispatch(struct pollfd *p);  /* clipboard.c */
 #define MALIIT_FDS 4 /* maliit.c: its GMainContext's descriptors */

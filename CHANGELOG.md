@@ -1,3 +1,6 @@
+## 2026-12-22: X11 is 12to11 only; the weston route is removed
+Owner: the nested weston did not match what was asked (no proper multi-window). Removed: the weston fallback in cli/nested.cpp, `APKLAYER_NESTED`, `APKLAYER_NESTED_RENDERER`, the shell's X clipboard bridge (`bridge/shell/xclip.c`, only weston needed it) with its xcb-xfixes build dependency. Without 12to11 on an X11 desktop a launch fails with one line saying to install it (the manager shows it). weston stays only as a test compositor (tests/vm/gamescope.py).
+
 ## 2026-12-22: sandbox group, evalfilter gate, large PNG paste on KDE X11
 - `sandbox` failed on GeoClue also before the startup-files merge: Parallels at its greeter has no GeoClue agent (Start hangs). The group now uses geoclue2-mock.py on a private bus (needs python3-dbusmock). The start-up phase also failed there: its throwaway HOME left the runtime dir in a 0750 home; it now has a runtime dir in /tmp. PASS on Parallels (headless Weston).
 - `evalfilter`: not a CMAA2 bug. virgl is ES 3.0, so SMAA ultra ran. The default pipeline is gated against bilinear again (CMAA2: PASS on the MacBook); the SMAA fallback has a measured floor (FILTER-EVAL.md). PASS on both.
