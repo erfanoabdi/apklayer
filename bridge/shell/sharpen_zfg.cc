@@ -5,12 +5,14 @@
 
 #include <dlfcn.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <memory>
 
 #include "zerofg/zerofg.h"
@@ -67,6 +69,14 @@ struct zfg {
     VkSampler cas_smp; VkDescriptorSetLayout cas_dl; VkPipelineLayout cas_pl; VkPipeline cas_pipe; VkDescriptorPool cas_dp;
     double gpu_us;
     char name[300];
+    // the thread that opens the device or sizes the engine (zfg_start, zfg_ready): while `running` everything above is its own
+    pthread_t th;
+    int running;                // main thread's: th is to be joined
+    std::atomic<int> done;      // th has finished
+    int failed, jw, jh;         // no device; the size th works on
+    uint32_t jfourcc;
+    zfg_buf probe;              // to open on (fd -1: open already)
+    ino_t gone[64]; int ngone;  // buffers forgotten meanwhile: freed after it (our import keeps the inode from being used again)
 };
 
 static VkFormat vkfmt(uint32_t fourcc)
@@ -347,19 +357,33 @@ static int device_make(zfg *z, VkPhysicalDevice pd, const zfg_buf *probe)
     return 0;
 }
 
-extern "C" struct zfg *zfg_open(const struct zfg_buf *probe)
+static int engine_mode(void)
 {
     const char *e = getenv("APKLAYER_FRAMEGEN_ENGINE");
     int mode = 1;  // ReallyZero unless asked: on 1080p60 game recordings (Xiph's, every other frame as the truth) it beats Zero on 5 of 6 games and costs less (CHANGELOG 2026-12-09)
     if (e && *e) {
         if (!strcmp(e, "zero") || !strcmp(e, "zerofg")) mode = 0;
         else if (!strcmp(e, "reallyzero")) mode = 1;
-        else return nullptr;  // apklayer (ours), or a name we do not know
+        else return -1;  // apklayer (ours), or a name we do not know
     }
-    zfg *z = new (std::nothrow) zfg();
+    return mode;
+}
+
+static zfg *zfg_new(void)
+{
+    int mode = engine_mode();
+    zfg *z = mode < 0 ? nullptr : new (std::nothrow) zfg();
     if (!z) return nullptr;
     for (Ctx &c : z->c) c.fd = -1;
     z->gpu_us = -1;
+    z->mode = mode;
+    z->probe.fd = -1;
+    return z;
+}
+
+// the instance and the first device that takes the probe buffer: 0, or -1
+static int open_device(zfg *z, const zfg_buf *probe)
+{
     z->lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     z->gipa = z->lib ? (PFN_vkGetInstanceProcAddr)dlsym(z->lib, "vkGetInstanceProcAddr") : nullptr;
     PFN_vkCreateInstance create = z->gipa ? (PFN_vkCreateInstance)z->gipa(nullptr, "vkCreateInstance") : nullptr;
@@ -367,7 +391,7 @@ extern "C" struct zfg *zfg_open(const struct zfg_buf *probe)
     app.pApplicationName = "apklayer-shell framegen"; app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ic = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     ic.pApplicationInfo = &app;
-    if (!create || create(&ic, nullptr, &z->inst) != VK_SUCCESS) { z->inst = VK_NULL_HANDLE; zfg_close(z); return nullptr; }
+    if (!create || create(&ic, nullptr, &z->inst) != VK_SUCCESS) { z->inst = VK_NULL_HANDLE; return -1; }
 #define X(f) z->f = (PFN_##f)z->gipa(z->inst, #f);
     INST_FNS(X)
 #undef X
@@ -382,17 +406,19 @@ extern "C" struct zfg *zfg_open(const struct zfg_buf *probe)
             z->vkGetPhysicalDeviceProperties(pds[i], &pr);
             int discrete = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
             if ((pass == 0) != discrete || pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) continue;
-            z->mode = mode;
             device_make(z, pds[i], probe);
         }
-    if (!z->dev) { fprintf(stderr, "[sharpen] ZeroFG: no Vulkan 1.3 device takes the app's buffers: our motion pass\n"); zfg_close(z); return nullptr; }
+    if (!z->dev) { fprintf(stderr, "[sharpen] ZeroFG: no Vulkan 1.3 device takes the app's buffers: our motion pass\n"); return -1; }
     fprintf(stderr, "[sharpen] frame generation: %s\n", z->name);
-    return z;
+    return 0;
 }
+
+static void job_end(zfg *z);
 
 extern "C" void zfg_close(struct zfg *z)
 {
     if (!z) return;
+    job_end(z);
     device_free(z);
     if (z->inst) z->vkDestroyInstance(z->inst, nullptr);
     if (z->lib) dlclose(z->lib);
@@ -411,7 +437,7 @@ extern "C" int zfg_sharpens(struct zfg *z, const struct zfg_buf *out)
     VkPhysicalDeviceImageFormatInfo2 fi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &mi, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, VK_IMAGE_USAGE_STORAGE_BIT, 0 };
     VkImageFormatProperties2 fp = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
     int ok = !(e && !strcmp(e, "0")) && fmt != VK_FORMAT_UNDEFINED && z->vkGetPhysicalDeviceImageFormatProperties2(z->pd, &fi, &fp) == VK_SUCCESS &&
-             (z->cas_state > 0 || cas_make(z) == 0) && get(z, out, 2);
+             (z->cas_pipe || cas_make(z) == 0) && get(z, out, 2);
     if (ok) { z->cas_state = 1; return 1; }
     z->vkQueueWaitIdle(z->q);
     cas_free(z);
@@ -420,13 +446,22 @@ extern "C" int zfg_sharpens(struct zfg *z, const struct zfg_buf *out)
     return 0;
 }
 
+static void forget_ino(zfg *z, ino_t ino);
+
 extern "C" void zfg_forget(struct zfg *z, int fd)
 {
     struct stat st;
     if (!z || fd < 0 || fstat(fd, &st) < 0) return;
+    if (z->running && !z->done.load(std::memory_order_acquire) && z->ngone < (int)(sizeof z->gone / sizeof z->gone[0])) { z->gone[z->ngone++] = st.st_ino; return; }
+    job_end(z);
+    forget_ino(z, st.st_ino);
+}
+
+static void forget_ino(zfg *z, ino_t ino)
+{
     int waited = 0;
     for (Ent &e : z->e)
-        if (e.img && e.ino == st.st_ino) {
+        if (e.img && e.ino == ino) {
             if (!waited) { z->vkQueueWaitIdle(z->q); waited = 1; }
             ent_free(z, &e);
         }
@@ -434,14 +469,14 @@ extern "C" void zfg_forget(struct zfg *z, int fd)
 
 extern "C" double zfg_gpu_us(struct zfg *z)
 {
-    if (!z) return -1;
+    if (!z || z->running) return -1;
     double r = z->gpu_us;
     z->gpu_us = -1;
     return r;
 }
 
-extern "C" const char *zfg_name(struct zfg *z) { return z ? z->name : ""; }
-extern "C" int zfg_discrete(struct zfg *z) { return z ? z->discrete : 0; }
+extern "C" const char *zfg_name(struct zfg *z) { return z && !z->running ? z->name : ""; }
+extern "C" int zfg_discrete(struct zfg *z) { return z && !z->running ? z->discrete : 0; }
 
 static int size_engine(zfg *z, int w, int h, VkFormat fmt)
 {
@@ -469,6 +504,64 @@ static int size_engine(zfg *z, int w, int h, VkFormat fmt)
     if (z->vkCreateImageView(z->dev, &vi, nullptr, &z->midview) != VK_SUCCESS) { z->midview = VK_NULL_HANDLE; return -1; }
     z->zw = w; z->zh = h; z->zfmt = fmt; z->mid_new = 1;
     return 0;
+}
+
+// what the thread does: the device when there is none yet, then the engine's working set for the size
+static void *job(void *arg)
+{
+    zfg *z = (zfg *)arg;
+    if (z->probe.fd >= 0) {
+        if (open_device(z, &z->probe) < 0) z->failed = 1;
+        close(z->probe.fd);
+        z->probe.fd = -1;
+    }
+    if (!z->failed) size_engine(z, z->jw, z->jh, vkfmt(z->jfourcc));  // a failure shows in zfg_draw, which tries again
+    if (!z->failed && !z->discrete && z->store && !z->cas_pipe && z->cas_state == 0 && cas_make(z) < 0) cas_free(z);  // zcas.comp's pipeline with the rest (zfg_sharpens)
+    z->done.store(1, std::memory_order_release);
+    return nullptr;
+}
+
+static void job_start(zfg *z, int w, int h, uint32_t fourcc)
+{
+    z->jw = w; z->jh = h; z->jfourcc = fourcc;
+    z->done.store(0, std::memory_order_relaxed);
+    if (pthread_create(&z->th, nullptr, job, z) == 0) z->running = 1;
+    else job(z);
+}
+
+// the thread is waited for (at once when it is done), and what was forgotten meanwhile freed
+static void job_end(zfg *z)
+{
+    if (!z->running) return;
+    pthread_join(z->th, nullptr);
+    z->running = 0;
+    for (int i = 0; i < z->ngone; i++) if (z->dev) forget_ino(z, z->gone[i]);
+    z->ngone = 0;
+}
+
+extern "C" struct zfg *zfg_start(const struct zfg_buf *probe, int w, int h, uint32_t fourcc)
+{
+    zfg *z = zfg_new();
+    if (!z) return nullptr;
+    z->probe = *probe;
+    z->probe.fd = dup(probe->fd);
+    if (z->probe.fd < 0) { zfg_close(z); return nullptr; }
+    job_start(z, w, h, fourcc);
+    return z;
+}
+
+extern "C" int zfg_ready(struct zfg *z, int w, int h, uint32_t fourcc, int wait)
+{
+    if (!z) return -1;
+    if (z->running && !wait && !z->done.load(std::memory_order_acquire)) return 0;
+    job_end(z);
+    if (z->failed) return -1;
+    if ((z->jw != w || z->jh != h || vkfmt(z->jfourcc) != vkfmt(fourcc)) && vkfmt(fourcc) != VK_FORMAT_UNDEFINED) {
+        job_start(z, w, h, fourcc);
+        if (!wait) return 0;
+        job_end(z);
+    }
+    return 1;
 }
 
 static void barrier(zfg *z, VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to, uint32_t srcq, uint32_t dstq, VkAccessFlags sa, VkAccessFlags da)

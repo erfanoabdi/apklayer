@@ -6,7 +6,9 @@
  * SHARPEN_FG_UP=kind (1 fast, 2 EASU + RCAS; with SHARPEN_SEQ=2): frame generation at the game's size with the filter after it (framegen_up_render_async), checked
  * against the picture drawn at w x h, imported back and filtered as an app frame (kind 2: run with APKLAYER_SHARPEN_AA=off APKLAYER_SHARPEN_TEMPORAL=off), and
  * a real frame against the filter alone; out.raw gets both new pictures. SHARPEN_FG_UP_LOOPS=n: n app frames each way, old (the filter on each frame at the
- * window size, framegen over its pictures) and new, interleaved over SHARPEN_FG_UP_ROUNDS rounds (3), SHARPEN_FG_PAIR pictures a frame (2), each waited for. */
+ * window size, framegen over its pictures) and new, interleaved over SHARPEN_FG_UP_ROUNDS rounds (3), SHARPEN_FG_PAIR pictures a frame (2), each waited for.
+ * SHARPEN_FG_START=ms (with SHARPEN_SEQ=2, APKLAYER_FRAMEGEN_ZFG_WAIT=0): framegen's start as the shell has it, a picture every ms: 6 real frames, 30 in-between
+ * pictures, then the same at a new size (64 lines fewer); prints how long the calling thread (the shell's main thread) stood in the calls. */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <gbm.h>
@@ -18,6 +20,7 @@
 #include <unistd.h>
 #include "../../bridge/shell/sharpen.h"
 
+static struct { int fd; uint32_t stride, off; uint64_t mod; } src[2];  /* the first two producer buffers (fg_start) */
 static void wait_fd(int fd) { if (fd >= 0) { struct pollfd pf = { fd, POLLIN, 0 }; poll(&pf, 1, 1000); close(fd); } }
 static double ms_since(const struct timespec *t0) { struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1); return (t1.tv_sec - t0->tv_sec) * 1e3 + (t1.tv_nsec - t0->tv_nsec) / 1e6; }
 
@@ -114,9 +117,37 @@ static int fg_up(struct sharpen *s, int w, int h, int ow, int oh, float sharp, u
     return bad ? 9 : 0;
 }
 
+/* SHARPEN_FG_START (see the top) */
+static int fg_start(struct sharpen *s, int w, int h, int ms)
+{
+    for (int size = 0; size < 2; size++) {
+        if (size) for (int b = 0; b < 2; b++) if (sharpen_import(s, b, 0x34325258u, w, h -= b ? 0 : 64, 1, &src[b].fd, &src[b].stride, &src[b].off, src[b].mod) < 0) { fprintf(stderr, "import failed\n"); return 4; }
+        double sum = 0, worst = 0;
+        fprintf(stderr, "framegen start %dx%d: calls over 2 ms:", w, h);
+        for (int i = 0; i < 36; i++) {
+            int sl, f2, fence = -1, real = i < 6, pair = 100 * size + i / 2;
+            struct timespec t0;
+            if (real) framegen_set_pair(s, -1, -1); else framegen_set_pair(s, pair, pair + 1);
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            int rc = framegen_render_async(s, real ? 1 : 0, 1, real ? 1.0f : i % 2 ? 0.66f : 0.33f, w, h, &sl, &f2, &fence);
+            double c = ms_since(&t0);
+            if (rc != 0) { fprintf(stderr, " failed (%d)\n", rc); return 8; }
+            sum += c; if (c > worst) worst = c;
+            if (c > 2) fprintf(stderr, " %s%d %.1f", real ? "real" : "between", real ? i : i - 6, c);
+            wait_fd(fence); sharpen_render_done(s);
+            sharpen_slot_release(s, sl);
+            double left = ms - ms_since(&t0);
+            if (left > 0) usleep((useconds_t)(left * 1000));
+        }
+        fprintf(stderr, "; worst %.1f, all 36 %.1f ms\n", worst, sum);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 7) { fprintf(stderr, "usage: sharpen-test in.raw w h out.raw ow oh [sharpness]\n"); return 2; }
+    setenv("APKLAYER_FRAMEGEN_ZFG_WAIT", "1", 0);  /* the first pictures too are ZeroFG's (0: real frames until its thread is done, as in the shell) */
     int w = atoi(argv[2]), h = atoi(argv[3]), ow = atoi(argv[5]), oh = atoi(argv[6]);
     float sharp = argc > 7 ? (float)atof(argv[7]) : 0.5f;
     int nseq = getenv("SHARPEN_SEQ") ? atoi(getenv("SHARPEN_SEQ")) : 1;
@@ -195,8 +226,10 @@ int main(int argc, char **argv)
         if (sharpen_readback(s, slot, out + (size_t)fr * ow * oh * 4) < 0) { fprintf(stderr, "readback failed\n"); return 6; }
         if (fr < 64) slots[fr] = slot;
         if (fr + 1 < nseq && !fge) sharpen_slot_release(s, slot);  /* frame generation keeps both filtered pictures as its sources */
+        if (fr < 2) { src[fr].fd = dup(dfd); src[fr].stride = stride; src[fr].off = off; src[fr].mod = gbm_bo_get_modifier(bo); }
         close(dfd);
     }
+    if (getenv("SHARPEN_FG_START") && nseq == 2) { int rc = fg_start(s, w, h, atoi(getenv("SHARPEN_FG_START"))); sharpen_close(s); return rc; }
     const char *fgr = getenv("SHARPEN_FRAMEGEN_RAW");  /* the blend of the two app buffers themselves (no filter: a game at the window's own pixels) */
     if (getenv("SHARPEN_FG_SHARP")) framegen_set_sharp(s, atoi(getenv("SHARPEN_FG_SHARP")));  /* SHARPEN_FG_SHARP=0: the motion pass's bilinear samples */
     if (fgr && nseq == 2 && !fge) {

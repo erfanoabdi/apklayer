@@ -631,6 +631,9 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     P(Stage::kDown).stride = sets;
     if (retain_pyramid_) P(Stage::kDownB).stride = sets;
     P(Stage::kFinal).stride = P(Stage::kClean).stride = P(Stage::kHalo).stride = 1;
+    // apklayer patch: ReallyZero's phase form with the rest (the shell builds the engine on a thread and draws at any phase): at the first record it
+    // compiled on the shell's main thread (20 ms on an Adreno 732 without a shader cache)
+    if (ok && product_ && !EnsurePhasePipeline()) return Status::kVulkanError;
     return ok ? Status::kSuccess : Status::kVulkanError;
   }
 
