@@ -317,7 +317,7 @@ static void up_pass(struct sharpen *s, int kind, GLenum tgt, GLuint tex, int sw,
     }
     glUniform1i(glGetUniformLocation(prog, "tex"), 0);
     glUniform2f(glGetUniformLocation(prog, "src"), (float)sw, (float)sh);
-    if (kind == 1) glUniform1f(glGetUniformLocation(prog, "sharp"), sharp);
+    if (kind == 1) glUniform1f(glGetUniformLocation(prog, "sharp"), sh_sgsr_sharpness(sharp));
     else glUniform1f(glGetUniformLocation(prog, "down"), 0.0f);
     sh_draw();
     if (kind == 1) return;

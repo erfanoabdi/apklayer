@@ -4,20 +4,14 @@
  * 2026-12-12). Frame generation upscales its in-between picture with the same shader read as a GL_TEXTURE_2D (fast2d_prog, program_2d; sharpen_fg.c),
  * so it is a peer of FSR 1's EASU+RCAS upscale (sharpen_fg.c kind 2) on the frame-generation path too.
  *
- * FS_FAST is Snapdragon Game Super Resolution 1 (Qualcomm, BSD-3-Clause, sgsr1_shader_mobile.frag, RGBA mode) ported to GLES2: the reference's
- * textureGather is point fetches of the same texels (external images have no gather), the fastLanczos2 edge-directed kernel (lz/wy) is the reference's,
- * edgeSharpness follows render-sharpness (1 + sharp: 2.0 = the reference's at high, 1.0 none). The base is the reference's bilinear, the kernel's
- * green is clamped into the range of the four nearest texels, and the edge vote is a soft gate (smoothstep, not the reference's hard
- * threshold) so a pixel does not flip between the two paths from frame to frame. Sharper than the shimmer-faded variant before it, with the crawl SGSR's
- * kernel shows on an aliased game's foliage one-to-one.
- *
- * Two forms of the same picture (2026-12-22), colours and weights mediump, texel positions highp:
- * - FS_FAST31, OpenGL ES 3.1 with the picture as a plain 2D texture (framegen's own, or an app buffer whose modifier allows it: fast_tex2d, sharpen.c):
- *   textureGather as the reference, 2 reads in flat areas and 5 on edges (the bilinear and the left gather; right, up, down).
- * - FS_FAST, any GLES 2 and external images: point fetches, 4 in flat areas and 12 on edges (3 and 13 with
- *   the hardware's bilinear measured no faster).
- * The gate starts at 8/255, the reference's threshold, and only green is kept inside its four nearest, as there. A Catmull-Rom base is 5-6 %
- * sharper and was slower: the owner chose the faster one. Numbers: CHANGELOG 2026-12-22. */
+ * This is Snapdragon Game Super Resolution 1 (Qualcomm, BSD-3-Clause, sgsr1_shader_mobile.frag, RGBA mode, github.com/SnapdragonStudios/snapdragon-gsr)
+ * with its own numbers: the green edge vote against 8/255, the 12-tap fastLanczos2 kernel, EdgeSharpness 2.0, green kept inside its four nearest, the
+ * change limited to 23/255 and added to red, green and blue. `sharp` is EdgeSharpness (sh_sgsr_sharpness: render-sharpness medium and high 2.0, low 1.57,
+ * off 1.0, the reference's range). Two forms (2026-12-22), colours and weights mediump, texel positions highp:
+ * - FS_FAST31, OpenGL ES 3.1 with the picture as a plain 2D texture (framegen's own, or an app buffer whose modifier allows it: sh_fast_bind, sharpen.c):
+ *   textureGather as the reference, 2 reads in flat areas and 5 on edges.
+ * - FS_FAST, any GLES 2 and external images: the hardware's bilinear and point fetches of the same texels, 3 in flat areas and 13 on edges.
+ * Checked against Qualcomm's file itself: CHANGELOG 2026-12-22. */
 #ifndef APKLAYER_SHARPEN_FAST_H
 #define APKLAYER_SHARPEN_FAST_H
 /* the kernel's weights, and (in both shaders' edge branch) the kernel over left, right, ud: x y z w as textureGather orders them */
@@ -42,8 +36,8 @@
     "    a += wy(f.x - 2.0, f.y, right.z, std);\n" \
     "    a += wy(f.x - 1.0, f.y, right.w, std);\n" \
     "    mediump float mx = max(max(left.y, left.z), max(right.x, right.w)), mn = min(min(left.y, left.z), min(right.x, right.w));\n" \
-    "    mediump float fy = clamp((1.0 + sharp) * a.y / a.x, mn, mx);\n" \
-    "    dl = clamp(fy - cw, -sharp * 23.0 / 255.0, sharp * 23.0 / 255.0) * gate;  /* sharp 1.0 = the reference at high */\n"
+    "    mediump float fy = clamp(sharp * (a.y / a.x), mn, mx);\n" \
+    "    color = clamp(color + clamp(fy - cw, -23.0 / 255.0, 23.0 / 255.0), 0.0, 1.0);\n"
 
 static const char *FS_FAST =
     "#extension GL_OES_EGL_image_external : require\n"
@@ -53,17 +47,15 @@ static const char *FS_FAST =
     "void main() {\n"
     "  vec2 inv = 1.0 / src, p = uv * src - 0.5, i0 = floor(p), q = (i0 + 0.5) * inv, r = q + inv;\n"
     "  mediump vec2 f = p - i0;\n"
-    "  mediump vec3 t0 = texture2D(tex, q).rgb, t1 = texture2D(tex, vec2(r.x, q.y)).rgb, t2 = texture2D(tex, vec2(q.x, r.y)).rgb, t3 = texture2D(tex, r).rgb;\n"
-    "  mediump vec3 color = mix(mix(t0, t1, f.x), mix(t2, t3, f.x), f.y);\n"
-    "  mediump float dl = 0.0, edge = abs(t0.g - t2.g) + abs(color.g - t2.g) + abs(color.g - t0.g);\n"
-    "  mediump float gate = smoothstep(8.0 / 255.0, 14.0 / 255.0, edge);  /* soft gate: no flip between the two paths from frame to frame */\n"
-    "  if (gate > 0.0) {\n"
+    "  mediump vec3 color = texture2D(tex, uv).rgb;\n"
+    "  mediump float g0 = texture2D(tex, q).g, g2 = texture2D(tex, vec2(q.x, r.y)).g;\n"
+    "  mediump float edge = abs(g0 - g2) + abs(color.g - g2) + abs(color.g - g0);\n"
+    "  if (edge > 8.0 / 255.0) {\n"
     "    vec2 m = q - inv, n = r + inv;\n"
-    "    mediump vec4 left = vec4(texture2D(tex, vec2(m.x, r.y)).g, t2.g, t0.g, texture2D(tex, vec2(m.x, q.y)).g);\n"
-    "    mediump vec4 right = vec4(t3.g, texture2D(tex, vec2(n.x, r.y)).g, texture2D(tex, vec2(n.x, q.y)).g, t1.g);\n"
+    "    mediump vec4 left = vec4(texture2D(tex, vec2(m.x, r.y)).g, g2, g0, texture2D(tex, vec2(m.x, q.y)).g);\n"
+    "    mediump vec4 right = vec4(texture2D(tex, r).g, texture2D(tex, vec2(n.x, r.y)).g, texture2D(tex, vec2(n.x, q.y)).g, texture2D(tex, vec2(r.x, q.y)).g);\n"
     "    mediump vec4 ud = vec4(texture2D(tex, vec2(q.x, m.y)).g, texture2D(tex, vec2(r.x, m.y)).g, texture2D(tex, vec2(r.x, n.y)).g, texture2D(tex, vec2(q.x, n.y)).g);\n"
     SGSR_EDGE
-    "    color = clamp(color + dl, 0.0, 1.0);  /* dl keeps green inside its four nearest: red and blue follow it, as the reference */\n"
     "  }\n"
     "  gl_FragColor = vec4(color, 1.0);\n"
     "}\n";
@@ -78,14 +70,12 @@ static const char *FS_FAST31 =
     "  vec2 inv = 1.0 / src, p = uv * src - 0.5, i0 = floor(p);\n"
     "  mediump vec3 color = texture(tex, uv).rgb;\n"
     "  mediump vec4 left = textureGather(tex, (i0 + vec2(0.0, 1.0)) * inv, 1);  /* a texel corner: far from where the choice of the four flips */\n"
-    "  mediump float dl = 0.0, edge = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);\n"
-    "  mediump float gate = smoothstep(8.0 / 255.0, 14.0 / 255.0, edge);\n"
-    "  if (gate > 0.0) {\n"
+    "  mediump float edge = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);\n"
+    "  if (edge > 8.0 / 255.0) {\n"
     "    mediump vec2 f = p - i0;\n"
     "    mediump vec4 right = textureGather(tex, (i0 + vec2(2.0, 1.0)) * inv, 1);\n"
     "    mediump vec4 ud = vec4(textureGather(tex, (i0 + vec2(1.0, 0.0)) * inv, 1).wz, textureGather(tex, (i0 + vec2(1.0, 2.0)) * inv, 1).yx);\n"
     SGSR_EDGE
-    "    color = clamp(color + dl, 0.0, 1.0);\n"
     "  }\n"
     "  o = vec4(color, 1.0);\n"
     "}\n";

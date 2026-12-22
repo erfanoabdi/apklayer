@@ -115,6 +115,7 @@ struct sharpen {
 GLuint sh_program(const char *fs);                                 /* a fragment shader on the fullscreen triangle; 0 if it does not build */
 void sh_discard(struct sharpen *s);
 GLuint sh_fast_bind(struct sharpen *s, int buf);
+float sh_sgsr_sharpness(float v);
 GLuint sh_program_2d(const char *fs);                              /* the same, its samplerExternalOES made sampler2D */
 GLuint sh_rt_ensure(struct rt *r, int w, int h);                   /* a w x h RGBA8 render target (0: failed) */
 GLuint sh_mid_ensure(struct sharpen *s, int ow, int oh);           /* EASU's output picture (s->mid_tex) */

@@ -244,6 +244,9 @@ void sh_discard(struct sharpen *s)
     if (s->discard) s->discard(GL_FRAMEBUFFER, 1, &c0);
 }
 
+/* render-sharpness (RCAS's 0..1: off 0, low 0.5, medium 0.87, high 1) as SGSR 1's EdgeSharpness 1..2: medium is the reference's default 2.0, its most */
+float sh_sgsr_sharpness(float v) { v /= 0.87f; return 1.0f + (v < 0 ? 0 : v > 1 ? 1 : v); }
+
 /* binds app buffer buf for SGSR 1 and returns the program that reads it: textureGather where the image can be a plain 2D texture (not a modifier the
  * driver takes as external only), else the external one */
 GLuint sh_fast_bind(struct sharpen *s, int buf)
@@ -824,7 +827,7 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
         glUseProgram(fp);
         glUniform1i(glGetUniformLocation(fp, "tex"), 0);
         glUniform2f(glGetUniformLocation(fp, "src"), (float)s->in[buf].w, (float)s->in[buf].h);
-        glUniform1f(glGetUniformLocation(fp, "sharp"), sharpness < 0 ? 0 : sharpness > 1 ? 1 : sharpness);
+        glUniform1f(glGetUniformLocation(fp, "sharp"), sh_sgsr_sharpness(sharpness));
         glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
