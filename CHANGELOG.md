@@ -1,3 +1,6 @@
+## 2026-12-22: released v0.5.23 (runtime 0.5.23, prebuilts c145027e)
+- GitHub release with 42 files, releases.json updated; dry runs first caught the stale Nix pin and the Sailfish build.
+
 ## 2026-12-22: PR #17 merged: the Bluetooth helper is the hub's only
 - A sandboxed app could run `portal helper bluez.py` and skip the Bluetooth permission check; apklayerd now refuses it, and drops stale `APKLAYER_PEER_*` variables. Fixed on merge: the PR used C++20 `erase_if` (did not compile), and an apklayerd's own stale variables were not dropped.
 - MacBook (private X server): sandbox-shield (plain, `STORE=1`, `CHAIN=1`), `sandbox.sh` and `bluetooth.sh` pass.
