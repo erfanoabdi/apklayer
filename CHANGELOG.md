@@ -1,3 +1,9 @@
+## 2026-12-22: Parallels rerun after the disk-full hang
+- PASS: splash fullscreen cds open-files adb autofill mobile usb-serial padnav a11y a11y-orca webview. acediff now SKIPs on arm64 (the app segfaults natively there; the group compares the translator).
+- Fixed: `adb shell settings` with a real SettingsProvider: put refused (CLI's uid as caller), list empty. open-files ran the sandbox part without the sandbox set up (now `sandbox-ready.sh`).
+- The VM hang was not usb-serial: kernel oops in `usbip_vudc` `vudc_shutdown` (Ubuntu 6.8.0-155) at 01:35 during the Android Auto USB groups; soft lockups followed. Reboot after such an oops.
+- Without a desktop login after the reboot the run used `gnome-shell --unsafe-mode --headless` (screenshots by its D-Bus), a card1 ACL and a temporary udev mode on the serial gadget, all removed after.
+
 ## 2026-12-22: final confirmation after the merges: car usb under sudo, test fixes
 - `sudo apklayer car usb ...` used root's home and runtime directory (status said off, on found no daemon): it now takes the invoking user's (SUDO_UID), and the socket is the user's. `car usb on` returned 0 when the daemon refused the port: it now waits for the socket and prints the log otherwise.
 - Phone (haydn, click 0.5.22.7, CLI with the SUDO_UID change from a Parallels build): `on` refused (port held), `on --take`, `status`, `off` work; gadget and usb0 restored, no reset. The wait for the socket was not run.

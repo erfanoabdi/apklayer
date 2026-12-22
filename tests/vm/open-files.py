@@ -101,7 +101,7 @@ try:
     check(line is not None and 'name=second.ovpn' in line and 'remote two.example.org 443' in line, 'a second file reaches the running app in onNewIntent')
     instance.stop()
     # under the per-app sandbox (`apklayer open`: the copy cannot go into the app's own, uid-owned data): the same Uri, type, name and content in the app
-    if not any(l.startswith(os.environ.get('USER', '?') + ':') for l in Path('/etc/subuid').read_text().splitlines()):
+    if subprocess.run(['sh', 'tests/vm/sandbox-ready.sh']).returncode:
         print('skipped: no sandbox here (tools/host-setup/sandbox.sh)')
     else:
         env['APKLAYER_SANDBOX'] = '1'
