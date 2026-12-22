@@ -31,7 +31,7 @@ component GlesSettingsRow {
             spacing: MaterialStyleMetrics.spacing_16;
             MaterialText {
                 horizontal-stretch: 1;
-                text: Metrics.cramped ? "ANGLE for GLES (next start)" : "GLES: Automatic prefers ANGLE on NVIDIA. Switch on to prefer ANGLE on any GPU, or off for native GLES. ANGLE uses its OpenGL ES backend when Vulkan is off or unavailable. Applies at the next instance start.";
+                text: Metrics.short ? "Use ANGLE" : Metrics.cramped ? "ANGLE for GLES (next start)" : "GLES: Automatic prefers ANGLE on NVIDIA. Switch on to prefer ANGLE on any GPU, or off for native GLES. ANGLE uses its OpenGL ES backend when Vulkan is off or unavailable. Applies at the next instance start.";
                 style: MaterialTypography.body_medium;
                 color: MaterialPalette.on_surface_variant;
                 wrap: word-wrap;
@@ -126,9 +126,10 @@ component DomainChoice {
 
     VerticalLayout {
         spacing: MaterialStyleMetrics.spacing_12;
+        alignment: start;  // beside taller notes the buttons keep their height
             HorizontalLayout {
                 spacing: MaterialStyleMetrics.spacing_16;
-                VerticalLayout {
+                if !Metrics.short : VerticalLayout {  // a turned phone: the title and what runs need the width
                     alignment: center;
                     Icon { width: MaterialStyleMetrics.icon_size_24; source: root.icon(root.domain.name); colorize: MaterialPalette.on_surface_variant; }
                 }
@@ -146,7 +147,7 @@ component DomainChoice {
             }
             DropDownMenu {
                 // DropDownMenu shows no text of its own before a selection
-                label: "Backend" + (root.chosen >= 0 && root.chosen < root.domain.menu.length ? ": " + root.domain.menu[root.chosen].text : "");
+                label: (Metrics.short ? "" : "Backend: ") + (root.chosen >= 0 && root.chosen < root.domain.menu.length ? root.domain.menu[root.chosen].text : "");
                 items: root.domain.menu;
                 current_index: root.chosen;
                 enabled: !Backend.busy;
@@ -162,8 +163,8 @@ component DomainChoice {
                     clicked => { Backend.set-provider(root.domain.name, root.chosen); }
                 }
                 if root.domain.test != "" : TonalButton {
-                    text: root.domain.test;
-                    icon: AppIcons.play;
+                    text: Metrics.short ? "Test" : root.domain.test;  // the full name does not fit half a turned phone
+                    icon: Metrics.short ? @image-url("") : AppIcons.play;  // a turned phone: two columns, no room for it
                     enabled: Backend.instance-running && root.chosen == root.domain.current;
                     clicked => { Backend.test-provider(root.domain.name); }
                 }
@@ -186,15 +187,15 @@ component DomainNotes {
                 style: MaterialTypography.body_small;
                 color: MaterialPalette.on_surface_variant;
                 wrap: word-wrap;
-                height: root.high(self.text, 0);
+                height: root.high(self.text, Metrics.short ? 1 : 0);
             }
             if root.domain.unavailable != "" : MaterialText {
                 text: "Not available here:\n" + root.domain.unavailable;
                 style: MaterialTypography.body_small;
                 color: MaterialPalette.on_surface_variant;
                 wrap: word-wrap;
-                overflow: Metrics.cramped ? TextOverflow.elide : TextOverflow.clip;  // little room: the first lines only
-                height: Metrics.cramped ? 52px : root.high(self.text, 1);
+                overflow: Metrics.cramped && !Metrics.short ? TextOverflow.elide : TextOverflow.clip;  // little room: the first lines only
+                height: Metrics.cramped && !Metrics.short ? 52px : root.high(self.text, 1);
             }
             if root.domain.name == "graphics" : GlesSettingsRow { }
             for o in root.domain.backends[root.chosen].options : OptionField { option: o; domain: root.domain.name; backend: root.chosen; }
@@ -216,8 +217,8 @@ component DomainCard {
         if Metrics.short : HorizontalLayout {
             padding: MaterialStyleMetrics.padding_16;
             spacing: MaterialStyleMetrics.spacing_16;
-            DomainChoice { domain: root.domain; chosen <=> root.chosen; min-width: 200px; horizontal-stretch: 0; }
-            DomainNotes { domain: root.domain; chosen: root.chosen; text-w: root.text-w - 216px; horizontal-stretch: 1; }
+            DomainChoice { domain: root.domain; chosen <=> root.chosen; width: 224px; horizontal-stretch: 0; }
+            DomainNotes { domain: root.domain; chosen: root.chosen; text-w: root.text-w - 240px; horizontal-stretch: 1; }
         }
     } } }
 }
@@ -227,13 +228,13 @@ component DomainCard {
 export component HardwarePage {
     in-out property <int> index;
     property <length> gap: MaterialStyleMetrics.spacing_16;
-    property <length> col-w: (body.width - 16px - (Metrics.cols - 1) * root.gap) / Metrics.cols;
+    property <length> col-w: (body.width - 16px - (Metrics.list-cols - 1) * root.gap) / Metrics.list-cols;   // list-cols: two on a turned phone
     // what the cards may take: a window with less than this per page cuts their long texts short (Metrics.cramped)
     function cramp() { Metrics.cramped = Metrics.short || body.height < 460px; }
     changed width => { root.cramp(); }
     changed height => { root.cramp(); }
     init => { root.cramp(); }
-    property <[HwPlace]> place: Backend.hw-place(Backend.hw-heights, body.height, Metrics.cols);
+    property <[HwPlace]> place: Backend.hw-place(Backend.hw-heights, body.height, Metrics.list-cols);
     property <int> pages: root.place.length > 0 ? root.place[0].pages : 1;
     function at(i: int) -> HwPlace { root.place.length > i ? root.place[i] : { page: 0, col: 0, y: 0px, bottom: 0px, pages: 1 } }
 holder := Rectangle {

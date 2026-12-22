@@ -1,3 +1,9 @@
+## 2026-12-22: Ubuntu Touch manager: Hardware tab in two columns on a turned phone (click 0.5.22.27)
+- Two cards a page (4 pages, was 7); short labels there ("Test", "Use ANGLE", the backend without "Backend:"), no icons. Portrait unchanged.
+- Phone (haydn, clean click built on Parallels with click.sh, includes the gcc 15 TLS fix): every Hardware page in both orientations, app list, hello.input launched. manager/tests/ui.sh passes on Parallels under xvfb-run.
+- The click installed through gdbus did not move phablet's registration: Lomiri then refused the new version until `click register --user=phablet`.
+- Seen, not changed: in portrait the Graphics card cuts the GLES text.
+
 ## 2026-12-22: Ubuntu Touch manager: all tabs checked in both orientations (click 0.5.22.23)
 - A "PreInstrument: ..." row in the app list after a click update: the CLI sets the runtime up inside `list`, and the script's Java wrote to stdout. setup-runtime.sh now sends everything to stderr.
 - gcc 15 builds (UTM, Ubuntu 25.10+): the preload's TLS segment got alignment 64, so bionic's slots sat at tp+64 ("[bionic-tls]" warnings, group adb failed). paths_preload.c keeps its array at 8.
