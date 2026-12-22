@@ -336,9 +336,15 @@ holder2 := Rectangle {
                     padding: Metrics.content-width < 360px ? 0px : MaterialStyleMetrics.padding_8;  // three chips fit a 320 dp phone
                     spacing: Metrics.content-width < 360px ? 4px : MaterialStyleMetrics.spacing_8;
                     alignment: listpane.search-in-row && !listpane.show-addons ? stretch : start;
-                    FilterChip { text: "Installed"; checked <=> Backend.show-installed; }
-                    FilterChip { text: "System"; checked <=> Backend.show-system; }
-                    FilterChip { text: "Add-ons"; checked <=> listpane.show-addons; }
+                    VerticalLayout {  // the chips keep their height beside the taller search field
+                        alignment: center;
+                        HorizontalLayout {
+                            spacing: Metrics.content-width < 360px ? 4px : MaterialStyleMetrics.spacing_8;
+                            FilterChip { text: "Installed"; checked <=> Backend.show-installed; }
+                            FilterChip { text: "System"; checked <=> Backend.show-system; }
+                            FilterChip { text: "Add-ons"; checked <=> listpane.show-addons; }
+                        }
+                    }
                     if !listpane.show-addons && listpane.search-in-row : TextField {
                         horizontal-stretch: 1;
                         max-height: 64px;
