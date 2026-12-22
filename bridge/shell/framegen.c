@@ -185,11 +185,12 @@ static void arm(struct fgwin *fg)
     wl_callback_add_listener(fg->cb, &frame_listener, fg);
 }
 
-/* the picture at display time disp: the pair (a, b) at t (a == b: one picture alone); over: the timeline is past cur (the next frame is late) */
-struct pick { int a, b, over; double t; };
+/* the picture at display time disp: the pair (a, b) at t (a == b: one picture alone); over: the timeline is past cur (the next frame is late);
+ * pos: its place on the app's clock */
+struct pick { int a, b, over; double t, pos; };
 static struct pick pick_at(const struct fgwin *fg, double disp, double margin)
 {
-    struct pick p = { fg->cur, fg->cur, 0, 1.0 };
+    struct pick p = { fg->cur, fg->cur, 0, 1.0, 0 };
     if (fg->prev >= 0 && fg->ia_n >= FG_MIN_SAMPLES && fg->app_us > 0) {
         /* the timeline runs one app frame and the margin behind the display; each pair spans its own frames' arrivals, so a long frame's motion is
          * shown over its own length (the median frame time for every pair played a 50 ms frame fast and a 25 ms one slow: fgsim, uneven 18-30 fps
@@ -203,6 +204,7 @@ static struct pick pick_at(const struct fgwin *fg, double disp, double margin)
     }
     if (p.t >= 1.0) p.a = p.b;
     else if (p.t <= 0.0) { p.b = p.a; p.t = 1.0; }
+    p.pos = fg->arr_of[p.a & 15] + p.t * (fg->arr_of[p.b & 15] - fg->arr_of[p.a & 15]);
     return p;
 }
 
@@ -232,7 +234,7 @@ static int draw_one(struct fgwin *fg, const struct pick *p, long long idx)
     }
     fg->slot_misses = 0;
     struct fgpic *q = &fg->q[fg->nq++];
-    *q = (struct fgpic){ slot, fresh, fence, p->a, p->b, fence < 0, p->t, idx, now_ms(), fgc_mono_us(), p->a != p->b && !(p->a == fg->dpa && p->b == fg->dpb) };
+    *q = (struct fgpic){ slot, fresh, fence, p->a, p->b, fence < 0, p->t, idx, now_ms(), fgc_mono_us(), p->a != p->b && !(p->a == fg->dpa && p->b == fg->dpb), p->pos };
     fg->dpa = p->a; fg->dpb = p->b;
     if (fence >= 0) sharpen_win_ep_add(fence);
     return 0;
@@ -267,12 +269,15 @@ static void plan(struct fgwin *fg, long long now)
     for (int guard = 0; fg->nq < depth && guard < 4 * FG_AHEAD_MAX * stride; guard++, i++) {
         if (stride > 1 && i % stride) continue;
         struct pick p = pick_at(fg, disp0 + (double)(i - idx0) * per, margin);
-        if (same_pic(p.a, p.b, p.t, la, lb, lt)) { if (p.a == p.b) break; continue; }  /* cur alone is on its way: the next frame brings more */
+        if (same_pic(p.a, p.b, p.t, la, lb, lt)) { if (p.over) break; continue; }  /* cur alone is on its way: the next frame brings more */
+        /* cur alone, past its pair: only at its own refresh, or one ahead once the next frame is overdue. Drawn ahead with every pair it was dropped
+         * unshown whenever the next frame came in time (fgsim: 300 of 900 / 1500 pictures a 10 s at 30 fps on 60 / 120 Hz) */
+        if (p.over && i > idx0 + ((double)now > fg->arr_us + fg->app_us)) break;
         if (fg->slots && fg->nq && sharpen_slots_free(fg->s) < FG_FILTER_SLOTS) break;  /* the render filter's next pictures need slots too */
         int rc = draw_one(fg, &p, i);
         if (rc) break;
         la = p.a; lb = p.b; lt = p.t;
-        if (p.a == p.b) break;
+        if (p.over) break;
     }
 }
 
@@ -297,7 +302,7 @@ static int commit_due(struct fgwin *fg, long long T)
     flush_rel(fg, 0);
     fg->shown = 1; fg->shown_a = p.a; fg->shown_b = p.b; fg->shown_t = p.t;
     fg->c_idx = T;
-    fgc_stats_motion(fg, fg->arr_of[p.a & 15] + p.t * (fg->arr_of[p.b & 15] - fg->arr_of[p.a & 15]), T);
+    fgc_stats_motion(fg, p.pos, T);
     fgc_stats_picture(fg, fgc_mono_us());
     return 1;
 }
@@ -354,7 +359,7 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
     step(fg, now);
 }
 
-/* a new frame moved the timeline: queued pictures that no longer fit (another pair, t off by more than a sixteenth) are drawn again */
+/* a new frame moved the timeline: queued pictures that no longer fit (their place on the app's clock off by more than a sixteenth of the pair) are drawn again */
 static void revalidate(struct fgwin *fg, long long now)
 {
     if (!fg->nq) return;
@@ -367,7 +372,8 @@ static void revalidate(struct fgwin *fg, long long now)
         /* the next two refreshes keep their pictures while the pair holds: a dropped draw still runs on the GPU, and the new one would wait behind it
          * and miss its refresh (mp100, Endfield: late pictures 40 -> 286 / 10 s when every small shift of the timeline redrew the queue) */
         int near = q->idx < idx0 + 2;
-        if (p.a != q->a || p.b != q->b || (!near && fabs(p.t - q->t) > 0.0625)) { if (fgc_debug()) fg->st_redraw += fg->nq - i; drop_from(fg, i); return; }
+        int fits = fabs(p.pos - q->pos) <= 0.0625 * (fg->arr_of[p.b & 15] - fg->arr_of[p.a & 15]);  /* by place: the end of one pair is the start of the next */
+        if (!fits && !(near && p.a == q->a && p.b == q->b)) { if (fgc_debug()) fg->st_redraw += fg->nq - i; drop_from(fg, i); return; }
     }
 }
 

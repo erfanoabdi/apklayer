@@ -23,6 +23,7 @@ struct fgpic {
     double t;
     long long idx, ms, us;    /* refresh; submitted (ms for the hung-GPU second, us for the GPU time without a timer) */
     int first;                /* the first picture of its pair: it carries the pair's motion estimate (its time from submit to done sets the margin) */
+    double pos;               /* its place on the app's clock (between its pair's arrivals) */
 };
 
 struct fgwin {
