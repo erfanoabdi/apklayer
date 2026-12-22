@@ -131,6 +131,12 @@ export component AppWindow inherits MaterialWindow {
                     }
                 }
             }
+            // a turned phone has no room for the app bar: one line of title
+            if root.short && !(root.page == 0 && root.app-detail-open && Backend.has-current-app) : HorizontalLayout {
+                padding-left: MaterialStyleMetrics.padding_16;
+                padding-top: MaterialStyleMetrics.padding_8;
+                MaterialText { text: root.titles[root.page] + "  ·  " + Backend.instance; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; overflow: elide; }
+            }
             Rectangle {
                 height: MaterialStyleMetrics.size_4;
                 if Backend.busy : LinearProgressIndicator { width: 100%; height: 100%; indeterminate: true; }

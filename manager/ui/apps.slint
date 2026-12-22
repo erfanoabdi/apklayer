@@ -319,7 +319,8 @@ export component AppsPage {
       HorizontalLayout {  // the list and a detail of at most 840: a bigger window keeps them together in the middle
         if root.show-list : listpane := Rectangle {
             width: root.two-pane ? 360px : root.width;
-            property <bool> compact: root.height < 420px;  // a turned phone: no search field
+            property <bool> compact: root.height < 420px;  // a turned phone: the search field sits beside the chips
+            property <bool> search-in-row: self.compact && self.width >= 480px;
             property <bool> show-addons: false;
             // the body is what the chips and the search field leave; rows are 72, an add-on ~190
             property <int> per-page: max(1, Math.floor(body.height / (self.show-addons ? 190px : 72px)));
@@ -334,10 +335,24 @@ holder2 := Rectangle {
                 HorizontalLayout {
                     padding: Metrics.content-width < 360px ? 0px : MaterialStyleMetrics.padding_8;  // three chips fit a 320 dp phone
                     spacing: Metrics.content-width < 360px ? 4px : MaterialStyleMetrics.spacing_8;
-                    alignment: start;
-                    FilterChip { text: "Installed"; checked <=> Backend.show-installed; }
-                    FilterChip { text: "System"; checked <=> Backend.show-system; }
-                    FilterChip { text: "Add-ons"; checked <=> listpane.show-addons; }
+                    alignment: listpane.search-in-row && !listpane.show-addons ? stretch : start;
+                    VerticalLayout {  // the chips keep their height beside the taller search field
+                        alignment: center;
+                        HorizontalLayout {
+                            spacing: Metrics.content-width < 360px ? 4px : MaterialStyleMetrics.spacing_8;
+                            FilterChip { text: "Installed"; checked <=> Backend.show-installed; }
+                            FilterChip { text: "System"; checked <=> Backend.show-system; }
+                            FilterChip { text: "Add-ons"; checked <=> listpane.show-addons; }
+                        }
+                    }
+                    if !listpane.show-addons && listpane.search-in-row : TextField {
+                        horizontal-stretch: 1;
+                        max-height: 64px;
+                        label: "Search apps";
+                        accessible-label: "Search apps";
+                        text <=> Backend.app-query;
+                        edited => { pager.page = 0; Backend.apps-filter-changed(); }
+                    }
                 }
 
                 if !listpane.show-addons && !listpane.compact : TextField {

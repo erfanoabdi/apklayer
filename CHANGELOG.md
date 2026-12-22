@@ -8,6 +8,10 @@
 - PASS all three (bumble and numpy in a venv; gamescope through its docker weston stand-in under a headless Weston, not real gamescope).
 - evalfilter failed on 3D PSNR/SSIM at 60 % (and 65 %): the default CMAA2 pass, not FSR 1 (AA off is above bilinear). `--check` now gates FSR 1 with AA off and prints the default pipeline beside it.
 - gamescope stand-in failed with "no Wayland compositor" since 2026-12-20 (the CLI copies GAMESCOPE_WAYLAND_DISPLAY over WAYLAND_DISPLAY): the test passes the socket's full path.
+## 2026-12-22: Ubuntu Touch: clipboard with UT apps, manager landscape (click 0.5.22.17)
+- Cause: UT apps (platform plugin ubuntumirclient) use Content Hub's pasteboard over D-Bus, never the Wayland selection. `bridge/shell/lomiri_clip.c`: the shell reads it when one of its windows gets focus and writes it on an Android copy (text, HTML, image out; text in). Elsewhere the service is not on the bus.
+- Manager landscape: a title line on every tab, the search field beside the chips (>= 480 dp).
+- Phone (haydn, click built on Parallels with click.sh from this branch): System Settings pasted an Android copy and its own copy reached hello.clip; the six tabs in landscape. No test group run.
 
 ## 2026-12-22: final confirmation after the merges: car usb under sudo, test fixes
 - `sudo apklayer car usb ...` used root's home and runtime directory (status said off, on found no daemon): it now takes the invoking user's (SUDO_UID), and the socket is the user's. `car usb on` returned 0 when the daemon refused the port: it now waits for the socket and prints the log otherwise.

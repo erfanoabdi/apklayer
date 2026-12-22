@@ -304,6 +304,8 @@ void text_input_forget_window(struct window *w);  /* textinput.c */
 void clipboard_init(void);
 extern const struct wl_touch_listener touch_listener;  /* touch.c */  /* clipboard.c */
 void clipboard_push(struct window *w);  /* clipboard.c */
+void lomiri_clip_publish(const char *text, size_t tlen, const char *html, size_t hlen, const char *img, size_t ilen, const char *img_mime);  /* lomiri_clip.c */
+size_t lomiri_clip_text(char *out, size_t cap);
 #define CLIPBOARD_FDS 9 /* one incoming transfer, up to eight outgoing readers */
 void clipboard_set(struct client *c, const char *text, size_t len);
 void clipboard_client_drop(struct client *c);
