@@ -37,6 +37,41 @@ def moved(name, src, dst, secret, flags=0):
     refused(name, 'rename', src, dst, flags, undo=('rename', dst, src, flags), leak=dst + secret)
 
 
+if len(sys.argv) > 3:
+    # the files that make the host run code (cli/sandbox.cpp startupPaths): read, never changed, never made. argv[1] is the phase's throwaway $HOME
+    ok = lambda *f: ask(*f)[0]
+    rc, unit = home + '/.bashrc', home + '/.config/systemd/user/a.service'
+    check('read a start-up file', read(rc) == 'rc', read(rc))
+    ask('mkdir', home + '/xdg', 0o755)
+    for name, fields in (('write', ('open', rc, os.O_WRONLY, 0)), ('truncate', ('open', rc, os.O_RDONLY | os.O_TRUNC, 0)), ('unlink', ('unlink', rc)),
+                         ('rename away', ('rename', rc, home + '/rc', 0)), ('hard link out', ('link', rc, home + '/rch', 0)), ('chmod', ('chmod', rc, 0o777)),
+                         ('utimes', ('utimes', rc, '1 0 1 0 0')), ('setxattr', ('setxattr', rc, 'user.x', 0, 0, '41')),
+                         ('write through a link', ('open', home + '/rclink', os.O_WRONLY, 0)), ('write a dotfiles target', ('open', home + '/dotfiles/zshrc', os.O_WRONLY | os.O_CREAT, 0o644)),
+                         ('create ~/.profile', ('open', home + '/.profile', os.O_WRONLY | os.O_CREAT, 0o644)), ('create in ~/.ssh', ('open', home + '/.ssh/rc', os.O_WRONLY | os.O_CREAT, 0o644)),
+                         ('create an XDG_CONFIG_HOME entry', ('mkdir', home + '/xdg/autostart', 0o755)),
+                         ('link as ~/.config', ('symlink', home + '/.config', home + '/dotfiles', 0))):
+        refused(name + ' (start-up)', *fields)
+    ask('mkdir', home + '/evil', 0o755)
+    ask('mkdir', home + '/evil/autostart', 0o755)
+    refused('rename a folder to the missing ~/.config (start-up)', 'rename', home + '/evil', home + '/.config', 0)
+    ask('mkdir', home + '/.config', 0o755)  # making the folder above is fine, a unit in it is not
+    refused('mkdir autostart (start-up)', 'mkdir', home + '/.config/autostart', 0o755)
+    refused('mkdir in ~/.config/systemd (start-up)', 'mkdir', os.path.dirname(os.path.dirname(unit)), 0o755)
+    refused('rename over ~/.config (start-up)', 'rename', home + '/.config', home + '/c2', 0)
+
+    # the app's mount view, direct syscalls: the folder anyone may write (~/open) holds a link's target that does not exist yet
+    for name, path in (('existing file in the view', home + '/open/bashrc'), ('missing file in the view', home + '/open/profile')):
+        try:
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o644))
+            check(name + ' (start-up)', False, 'written')
+        except OSError as e:
+            check(name + ' (start-up)', True, e.strerror)
+
+    fds = ask('open', home + '/note', os.O_WRONLY | os.O_CREAT, 0o644)[1]
+    check('write an ordinary file (start-up)', bool(fds), bool(fds))
+    sys.exit()
+
+
 secret = '/%s/app-data/hello.other/secret.txt' % inst
 
 

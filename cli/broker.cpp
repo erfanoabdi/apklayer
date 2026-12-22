@@ -83,35 +83,20 @@ bool driveAccess(const Layout& l, const Instance& inst, const std::string& packa
     return false;
 }
 
-// Every link path's resolution passes and every folder it leaves by "..", each under its real parent, then where it ends: moving any of them,
-// or a folder above one, redirects path
-void chain(const std::string& path, std::vector<std::string>* out) {
-    std::string done, rest = path;
-    for (int links = 0; !rest.empty();) {
-        size_t slash = rest.find('/');
-        std::string name = rest.substr(0, slash);
-        rest = slash == std::string::npos ? "" : rest.substr(slash + 1);
-        if (name.empty() || name == ".") continue;
-        if (name == "..") { out->push_back(done); done.erase(std::min(done.size(), done.find_last_of('/'))); continue; }
-        std::string next = done + "/" + name;
-        char buf[4096];
-        ssize_t n = readlink(next.c_str(), buf, sizeof buf);
-        if (n <= 0 || n == (ssize_t)sizeof buf || ++links > 40) { done = next; continue; }
-        out->push_back(next);
-        if (buf[0] == '/') done.clear();
-        rest = std::string(buf, n) + "/" + rest;
-    }
-    out->push_back(done);
-}
-
 // What of the user's files the app's view shows that it may reach as the user: the granted home without apklayer's own trees there (appView empties
 // them), the drives' mount points
 struct Home {
     std::vector<std::string> roots, closed, shielded;
+    std::vector<std::string> startup, above;  // the start-up files (startupPaths: never changed), and those with every link on the way (never moved)
     Home(const Layout& l, const Instance& inst, const std::string& package) :
         closed({realPath(join(l.dataHome, "apklayer")), realPath(join(l.stateHome, "apklayer")), realPath(l.runtimeHome)}) {
         shielded = closed;
         for (const std::string& raw : {join(l.dataHome, "apklayer"), join(l.stateHome, "apklayer"), l.runtimeHome}) chain(raw, &shielded);
+        for (const std::string& raw : startupPaths()) {
+            chain(raw, &above);
+            startup.push_back(raw);
+            startup.push_back(above.back());
+        }
         if (homeAccess(l, inst, package)) roots.push_back(realPath(homeDir()));
         if (driveAccess(l, inst, package))
             for (const std::string& dir : driveRoots()) if (!realPath(dir).empty()) roots.push_back(realPath(dir));
@@ -137,9 +122,20 @@ struct Home {
     // dir/name is a closed tree or one of its folders above: renamed, exchanged, removed or changed, it would move the closed tree out of `closed`
     // (a rename of ~/.local/share/apklayer to ~/x opens every app's data to this one)
     bool shields(int dir, const std::string& name) const {
-        std::string p = fdPath(dir), full = (p == "/" ? "" : p) + "/" + name;
+        std::string full = fullPath(dir, name);
         for (const std::string& c : shielded) if (!c.empty() && under(c, full)) return true;
         return false;
+    }
+    // dir/name is a start-up file or in one of their folders; with parents also a folder or link on the way to one (making that folder is harmless)
+    bool runs(int dir, const std::string& name, bool parents) const {
+        std::string full = fullPath(dir, name);
+        for (const std::string& s : startup) if (under(full, s)) return true;
+        if (parents) for (const std::string& a : above) if (under(a, full)) return true;
+        return false;
+    }
+    static std::string fullPath(int dir, const std::string& name) {
+        std::string p = fdPath(dir);
+        return (p == "/" ? "" : p) + "/" + name;
     }
 };
 
@@ -171,6 +167,7 @@ int openFor(const Layout& l, const std::string& path, int flags, int mode, uid_t
         std::string name;
         int dir = home.parent(path, !(flags & O_NOFOLLOW), &name);
         if (dir < 0) return dir;
+        if (!(flags & O_PATH) && (flags & (O_ACCMODE | O_CREAT | O_TRUNC)) && home.runs(dir, name, false)) { close(dir); return -EACCES; }
         fd = openat(dir, name.c_str(), base | O_NOFOLLOW, mode & 07777);
         int err = errno;
         close(dir);
@@ -224,7 +221,7 @@ int changeFor(const Layout& l, const std::vector<std::string>& r, uid_t hostUid,
     else if (endsWith(op, "xattr")) follow = (op == "listxattr" ? r.size() > 2 && r[2] == "0" : r.size() > 3 && r[3] == "0");
     int dir = home.parent(r[1], follow, &name);  // never through a link as the last name: the link itself is what goes
     if (dir < 0) return dir;
-    if (op != "access" && op != "getxattr" && op != "listxattr" && home.shields(dir, name)) { close(dir); return -EACCES; }
+    if (op != "access" && op != "getxattr" && op != "listxattr" && (home.shields(dir, name) || home.runs(dir, name, op != "mkdir"))) { close(dir); return -EACCES; }
     int rc = -EINVAL;
     if (op == "mkdir" && r.size() == 3) rc = mkdirat(dir, name.c_str(), atoi(r[2].c_str()) & 07777);
     else if (op == "unlink" && r.size() == 2) rc = unlinkat(dir, name.c_str(), 0);
@@ -242,7 +239,7 @@ int changeFor(const Layout& l, const std::vector<std::string>& r, uid_t hostUid,
     else if ((op == "rename" || op == "link") && r.size() == 4) {
         int to = home.parent(r[2], false, &name2);
         if (to < 0) { close(dir); return to; }
-        if (home.shields(to, name2)) { close(to); close(dir); return -EACCES; }
+        if (home.shields(to, name2) || home.runs(to, name2, true)) { close(to); close(dir); return -EACCES; }
         rc = op == "link" ? linkat(dir, name.c_str(), to, name2.c_str(), 0)
                           : (int)syscall(SYS_renameat2, dir, name.c_str(), to, name2.c_str(), (unsigned)atoi(r[3].c_str()));
         int err = errno;

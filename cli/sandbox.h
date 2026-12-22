@@ -18,6 +18,12 @@ void sandboxSpawn(const Layout& layout, const Instance& instance, Spawn& spec, c
 int sandboxExec(const Layout& layout, const Instance& instance, const std::vector<std::string>& args);
 // Makes path (a file or folder the user picked) visible at the same path in process pid's mount view (an app's). False with the reason printed.
 bool grantPath(const Instance& instance, int pid, const std::string& path);
+// The files and folders that make the host run code (shell start-up files, autostart, units, ~/.ssh ...), at the default and the XDG_*_HOME places:
+// a sandboxed app with the home reads them but never changes them (Flatpak's `home:ro` and firejail's read-only startup files are the prior art)
+std::vector<std::string> startupPaths();
+// Every link path's resolution passes and every folder it leaves by "..", each under its real parent, then (last) where it ends: moving any of them,
+// or a folder above one, redirects path
+void chain(const std::string& path, std::vector<std::string>* out);
 // `apklayer home-access <package> on|off`: the app's sandbox view gets the user's whole home, read-write (the opt-in beside the picker)
 int homeAccessCommand(const Layout& layout, const Instance& instance, const std::string& package, const std::string& state);
 // The grant in the instance with this root (<dataHome>/apklayer/<n>): uninstall takes it back, as Android forgets an uninstalled app's grants

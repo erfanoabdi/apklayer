@@ -1,7 +1,7 @@
 #!/bin/bash
 # sandbox-shield.sh: hostile broker requests and print-helper calls of a sandboxed app, against throwaway data and state dirs under $t (never the real ones): apklayer's own folders and the
 # folders above them stay put (tests/vm/sandbox-shield.py), `portal helper print.py` takes stdin only, atspi.py the caller's own package only. lp is a
-# fake. STORE=1: the data dir is a link. CHAIN=1: the data dir behind two links. Group sandbox.
+# fake. Start-up files are read-only to it (a second phase with a throwaway HOME in /tmp: never the user's own). STORE=1: the data dir is a link. CHAIN=1: the data dir behind two links. Group sandbox.
 inst=${APKLAYER_INSTANCE:-default}; t=$PWD/.shield-$inst
 rm -rf "$t"; mkdir -p "$t/bin" "$t/.local/share" "$t/.local/state"
 printf '#!/bin/sh\nshift 2; { echo "lp: $1"; cat "$1"; echo; } >> %s/lp.log\n' "$t" > "$t/bin/lp"; chmod +x "$t/bin/lp"
@@ -26,7 +26,17 @@ r=PASS; a11y hello.other && a11y --auto hello.other && a11y hello.sandbox hello.
 r=PASS; ! a11y hello.sandbox && ! a11y --auto hello.sandbox || r=FAIL; echo "[shield] $r atspi.py for its own package" | tee -a "$t/a11y.log"
 bin/apklayer home-access hello.sandbox on >/dev/null
 sx python3 - "$t" "$inst" < "$repo/tests/vm/sandbox-shield.py" | tee "$t/broker.log" | grep -a '^\[shield\]\|Error'
-out=0; grep -aq '^\[shield\] PASS normal' "$t/broker.log" && ! grep -aq '^\[shield\] FAIL' "$t/broker.log" "$t/a11y.log" && grep -qs from-stdin "$t/lp.log" && ! grep -qs private-pdf "$t/lp.log" || out=1
+# start-up files: a file, a ~/.ssh, a link to a dotfiles target not there yet, and two links into a folder anyone may write; apklayerd anew with that HOME
+h=$(mktemp -d /tmp/apklayer-startup-$inst.XXXXXX); chmod 755 "$h"
+echo rc > "$h/.bashrc"; mkdir "$h/.ssh" "$h/dotfiles" "$h/open"; ln -s "$h/.bashrc" "$h/rclink"; ln -s "$h/dotfiles/zshrc" "$h/.zshrc"
+echo rc > "$h/open/bashrc"; chmod 666 "$h/open/bashrc"; chmod 777 "$h/open"; ln -s "$h/open/bashrc" "$h/.bash_login"; ln -s "$h/open/profile" "$h/.bash_logout"
+sh tests/vm/kill-instance.sh "$inst" "[a]pklayer daemon --on-demand"
+sock=$XDG_RUNTIME_DIR/apklayer/apklayerd.sock; rm -f "$sock"
+HOME=$h XDG_CONFIG_HOME=$h/xdg bin/apklayer daemon --on-demand </dev/null >"$t/daemon.log" 2>&1 & daemon=$!
+for _ in $(seq 100); do [ -S "$sock" ] && break; sleep 0.05; done  # the view binds it only when it is there
+HOME=$h XDG_CONFIG_HOME=$h/xdg sx python3 - "$h" "$inst" startup < "$repo/tests/vm/sandbox-shield.py" | tee "$t/startup.log" | grep -a '^\[shield\]\|Error'
+kill $daemon 2>/dev/null; rm -rf "$h"
+out=0; grep -aq '^\[shield\] PASS normal' "$t/broker.log" && grep -aq '^\[shield\] PASS write an ordinary' "$t/startup.log" && ! grep -aq '^\[shield\] FAIL' "$t/broker.log" "$t/startup.log" "$t/a11y.log" && grep -qs from-stdin "$t/lp.log" && ! grep -qs private-pdf "$t/lp.log" || out=1
 bin/apklayer stop >/dev/null 2>&1; sh tests/vm/kill-instance.sh "$inst" "[a]pklayer daemon --on-demand"
 rm -rf "$t"
 [ $out = 0 ] && echo "sandbox-shield: PASS" || echo "sandbox-shield: FAIL"
