@@ -1,3 +1,7 @@
+## 2026-12-22: Ubuntu Touch manager: two Hardware columns again on a turned phone (click 0.5.22.34)
+- The 816 px limit for two columns was just above the X23 turned (about 812 px): one column, 7 pages instead of 4. Now 800 px; 800x360 windows keep one column.
+- Phone (haydn, click built on Parallels with click.sh): Hardware and Settings, portrait and landscape. Xvfb (UTM): every page at 568x320 (nothing cut with the runtime present), Hardware at 900x382 and 800x360.
+
 ## 2026-12-22: Manager Hardware tab: GLES text no longer cut, crash on an early open fixed (click 0.5.22.32)
 - The ANGLE text of the Graphics card gets an estimated height; "ANGLE" on a turned phone ("Use ANGLE" was elided).
 - Opening Hardware before the providers were listed segfaulted (write into the unset hw-heights model): guarded, the binder row's height is recorded when the model appears.
