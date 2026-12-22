@@ -838,9 +838,11 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     // Coarse to fine: the starting flow, the patch search and the densification, both directions at once.
     const int top = int(levels_.size()) - 1;
     // RZ+: the camera's shift on the coarsest level (shaders/df/df_cam.comp), one group per candidate shift, into c_pad[0] of the cleanup
-    // buffer, which the picture part zeroes only after the search has read it.
+    // buffer, which nothing after the search reads.
     if (product_) {
-      dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 64, 0);
+      // apklayer patch: with the cells' counts, once for the search and the picture part (upstream filled the buffer again there with no barrier after
+      // the search's reads: a write-after-write hazard)
+      dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 64 + CleanCells() * 4, 0);
       MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kCompute, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
       Push cam;
       cam.a[0] = int32_t(levels_[size_t(top)].w); cam.a[1] = int32_t(levels_[size_t(top)].h);
@@ -912,9 +914,13 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     // the tile list nor the cleanup: the doubt marks the final pass still sets go nowhere.
     const bool cleanup = product_ || kBaseClean;
     if (cleanup) {
-      // apklayer patch: another phase of the pair keeps c_cut (byte 56), the cut test runs once a pair
-      if (!first) dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 56, 0);
-      dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), first ? 0 : 64, (first ? 64 : 0) + CleanCells() * 4, 0);
+      // apklayer patch: the pair's first picture finds it zeroed by RecordFlowPart; another phase keeps c_cut (byte 56), the cut test runs once a pair
+      if (!first) {
+        dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 56, 0);
+        dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 64, CleanCells() * 4, 0);
+      } else if (!product_) {
+        dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 64 + CleanCells() * 4, 0);
+      }
       if (product_ && !hud_runs_zeroed_) {
         dispatch_.cmd_fill_buffer(cmd, hud_runs_.buffer(), 0, VK_WHOLE_SIZE, 0);   // RZ+ HUD hold: every run starts at 0 pairs
         hud_runs_zeroed_ = true;
