@@ -37,8 +37,8 @@ using manager::summary;
 namespace {
 
 
-// a stored render-filter value as the buttons name it: FSR 1 ("sharp", also for an empty value and the removed filters nis, sgsr, lanczos, anime4k, auto) or "off"
-std::string filterName(const std::string& v) { return v == "off" || v == "neural" || v == "fast" ? v : "sharp"; }
+// a stored render-filter value as the buttons name it: "sgsr1" (also for its old name, fast), FSR 1 ("sharp", also for an empty value and the removed filters nis, sgsr, lanczos, anime4k, auto) or "off"
+std::string filterName(const std::string& v) { return v == "fast" ? "sgsr1" : v == "off" || v == "neural" || v == "sgsr1" ? v : "sharp"; }
 
 std::string field(const std::vector<std::string>& row, size_t i) { return i < row.size() ? row[i] : ""; }
 

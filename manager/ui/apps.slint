@@ -202,8 +202,8 @@ Overlay {
                         title: "Upscaling";
                         help: "Sharpens a scaled picture instead of a soft stretch (with anti-aliasing). On the next start.";
                         ChoiceRow {
-                            labels: root.tight ? ["FSR 1", "Fast", "Neural", "Off"] : ["FSR 1", "Fast", "Neural (beta)", "Off"];
-                            values: ["sharp", "fast", "neural", "off"];
+                            labels: root.tight ? ["FSR 1", "SGSR 1", "Neural", "Off"] : ["FSR 1", "SGSR 1", "Neural (beta)", "Off"];
+                            values: ["sharp", "sgsr1", "neural", "off"];
                             current: Backend.app-render-filter-setting;
                             enabled: !Backend.busy;
                             reserve: root.reserve;
