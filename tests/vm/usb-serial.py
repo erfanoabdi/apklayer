@@ -32,7 +32,7 @@ while select.select([fd], [], [], 90)[0]:
         os.write(fd, b'pong: hello serial\n'); termios.tcdrain(fd); print('far side answered', flush=True); break
 '''
 log = Path(LOGDIR)
-env = dict(ENV, APKLAYER_JOPTS='-Dapklayer.runms=60000')
+env = dict(ENV, APKLAYER_JOPTS='-Dapklayer.runms=60000 -Dapklayer.testClasses=apklayer.host.HostUsb')
 
 subprocess.run(gadget + ['up'], env=genv, check=True)
 subprocess.run(gadget + ['attach'], env=genv, check=True)

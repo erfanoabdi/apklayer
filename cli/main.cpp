@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <set>
+#include <pwd.h>
 #include <sys/prctl.h>
 #include <unistd.h>
 
@@ -156,6 +157,12 @@ int main(int argc, char** argv) {
         full.erase(std::find(full.begin(), full.end(), "--car"));
     }
     if (args[0] == "vulkan-probe") return vulkanProbe();  // internal: the host Vulkan level, no layout needed (cli/vkprobe.cpp)
+    // `sudo apklayer car usb ...`: the instance, its runtime and its hub are the invoking user's, not root's
+    if (const char* uid = getenv("SUDO_UID"); uid && geteuid() == 0 && args.size() > 1 && args[0] == "car" && args[1] == "usb")
+        if (const passwd* pw = getpwuid(atoi(uid))) {
+            setenv("HOME", pw->pw_dir, 1);
+            setenv("XDG_RUNTIME_DIR", ("/run/user/" + std::string(uid)).c_str(), 1);
+        }
     Layout layout = Layout::detect(args[0] != "setup" && args[0] != "config" && args[0] != "keymap");  // setup sets the runtime up itself, after replacing a broken one; config needs none
     // a command runs in apklayerd when it runs (its processes are then the daemon's); the internal ones and the daemon itself stay here
     bool autostart = (args.size() >= 3 && args[0] == "instance" && args[1] == "autostart")  // systemctl --user is the user's, not apklayerd's

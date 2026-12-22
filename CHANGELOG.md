@@ -1,3 +1,10 @@
+## 2026-12-22: final confirmation after the merges: car usb under sudo, test fixes
+- `sudo apklayer car usb ...` used root's home and runtime directory (status said off, on found no daemon): it now takes the invoking user's (SUDO_UID), and the socket is the user's. `car usb on` returned 0 when the daemon refused the port: it now waits for the socket and prints the log otherwise.
+- Phone (haydn, click 0.5.22.7, CLI with the SUDO_UID change from a Parallels build): `on` refused (port held), `on --take`, `status`, `off` work; gadget and usb0 restored, no reset. The wait for the socket was not run.
+- Tests: desktop-refresh (menu file names), usb-serial (`apklayer.testClasses`), threads (SKIP off x86_64), bti-thunks (skip without git history); the last three fixes: only desktop-refresh, threads, bti-thunks rerun.
+- MacBook KDE X11: `x11.py` with 12to11 and weston and `dnd.py` pass.
+- Parallels: the run filled the VM's disk (test CDS caches) and the VM hung; failures from that window are not results.
+
 ## 2026-12-22: prebuilts level with the locks (libapklayer_egl, vulkan.apklayer)
 - Local branch `halsync-prebuilts` (on `origin/prebuilts` 05997396): arm64 and x86_64 copied read-only from the server's `vendor/apklayer-wgpu` outputs (sha256 = lock rows); x86_64_v3 built.
 - Build log (server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, `APKLAYER_X86_64_V3=1`, `bash ~/los24-build-x86v3.sh ~/x86v3-halsync-targets.txt`, flock, log `~/los24-build-halsync-v3.log`, `BUILDEXIT=0`, 4:17, nothing removed): haswell libapklayer_egl.so f11e7c1c..., vulkan.apklayer.so 9a0ad61b... from `vendor/apklayer-wgpu` (HAL sources identical to `aosp/`); v3 lock rows updated.
