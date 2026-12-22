@@ -28,6 +28,10 @@ import evalmetrics as M  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 NVIDIA_MOD = '300000000606010'  # NVIDIA block-linear 2D, 16 gob
+# --check's floor under bilinear where the GPU has no ES 3.1 compute and SMAA ultra stands in for CMAA2: it blurs the already smooth (box-reduced) source.
+# Measured 3D at 60/65 %: -0.45/-0.81 dB, SSIM -0.0061/-0.0050, the same on virgl and on Intel with SMAA forced (docs/FILTER-EVAL.md)
+SMAA_FLOOR = {'psnr': 1.0, 'ssim': 0.008}
+smaa_fallback = set()  # labels of the filters that ran on it
 MARGIN = 6  # px cut from every tile's border before measuring
 GROUPS = {'text': ('text_small', 'text_large', 'text_light'), '3d': ('shaded_3d', 'foliage', 'checker_persp'), 'ui': ('ui_panel', 'icons', 'thin_lines', 'anime_flat'), 'smooth': ('gradients',)}
 
@@ -38,7 +42,7 @@ def find_exe():
     return c[-1] if c else None
 
 
-def run_filter(exe, small, W, H, sharp, env):
+def run_filter(exe, small, W, H, sharp, env, label=''):
     with tempfile.TemporaryDirectory(prefix='apklayer-evalfilter-') as tmp:
         rin, rout = os.path.join(tmp, 'in.raw'), os.path.join(tmp, 'out.raw')
         Path(rin).write_bytes(small.convert('RGBA').tobytes())
@@ -48,6 +52,7 @@ def run_filter(exe, small, W, H, sharp, env):
             if run.returncode != 5: break
         if run.returncode in (3, 4): sys.exit('SKIP the GPU cannot take the picture as a dma-buf (rc %d)' % run.returncode)
         if run.returncode != 0: sys.exit('sharpen-test failed (rc %d): %s' % (run.returncode, run.stderr.strip()))
+        if 'CMAA2 needs OpenGL ES 3.1' in run.stderr: smaa_fallback.add(label)
         return Image.frombytes('RGBA', (W, H), Path(rout).read_bytes()).convert('RGB')
 
 
@@ -133,7 +138,7 @@ def main():
     ap.add_argument('--json', help='write the numbers here')
     ap.add_argument('--compare', help='a --json file of an earlier run: print the mean differences')
     ap.add_argument('--save', help='write the corpus and every output as PNG into this directory')
-    ap.add_argument('--check', action='store_true', help='exit 1 unless the first filter beats bilinear (PSNR, SSIM) on the smooth and 3D scores at every scale')
+    ap.add_argument('--check', action='store_true', help='exit 1 unless every filter beats bilinear (PSNR, SSIM) on the smooth and 3D scores at every scale (SMAA fallback: SMAA_FLOOR below it)')
     ap.add_argument('--exe')
     a = ap.parse_args()
     exe = a.exe or find_exe()
@@ -153,7 +158,7 @@ def main():
         sw, sh = round(C.W * int(s) / 100), round(C.H * int(s) / 100)
         small = ref.resize((sw, sh), Image.BOX)
         outs = {'bilinear': small.resize((C.W, C.H), Image.BILINEAR)}
-        for label, env in filters: outs[label] = run_filter(exe, small, C.W, C.H, a.sharp, env)
+        for label, env in filters: outs[label] = run_filter(exe, small, C.W, C.H, a.sharp, env, label)
         all_res[s] = {l: measure(o, ref, tiles, stems) for l, o in outs.items()}
         if a.save:
             for l, o in outs.items(): o.save(os.path.join(a.save, '%s-%s.png' % (s, l)))
@@ -161,10 +166,10 @@ def main():
     if a.compare:
         print(compare(all_res, json.loads(Path(a.compare).read_text()), labels))
     if a.check:
-        bad = [(s, g, k) for s, per in all_res.items() for g in ('smooth', '3d') for k in ('psnr', 'ssim')
-               if mean(per[labels[1]], GROUPS[g], k) < mean(per['bilinear'], GROUPS[g], k)]
-        if bad: sys.exit('FAIL %s' % ', '.join('%s%% %s %s below bilinear' % b for b in bad))
-        print('PASS evalfilter: %s above bilinear on the smooth and 3D scores at %s%%' % (labels[1], '/'.join(all_res)))
+        bad = [(l, s, g, k) for l in labels[1:] for s, per in all_res.items() for g in ('smooth', '3d') for k in ('psnr', 'ssim')
+               if mean(per[l], GROUPS[g], k) < mean(per['bilinear'], GROUPS[g], k) - (SMAA_FLOOR[k] if l in smaa_fallback else 0)]
+        if bad: sys.exit('FAIL %s' % ', '.join('%s %s%% %s %s below the bar' % b for b in bad))
+        print('PASS evalfilter: %s against bilinear on the smooth and 3D scores at %s%% (SMAA fallback: %s)' % (', '.join(labels[1:]), '/'.join(all_res), ', '.join(sorted(smaa_fallback)) or 'none'))
     if a.json: Path(a.json).write_text(json.dumps(all_res, indent=1))
 
 
