@@ -18,5 +18,7 @@ void haliumEnvDefaults(Env& env, const Layout& layout);
 // Lomiri gives its Wayland client (the app's window) to the app (card, name, icon) and drops it when the launch ends. Sets APKLAYER_APP_SHELL (its socket).
 // Not for a package already running in the instance: its launch is handed to the running app.
 void startLomiriAppShell(const Layout& layout, const std::string& instanceId, const std::string& package);
+// Resumes that shell whenever it is stopped, for as long as this process lives: its parent's to call once this process left the launch's unit.
+void keepLomiriAppShellRunning();
 
 }  // namespace apklayer

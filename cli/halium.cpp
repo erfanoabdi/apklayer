@@ -1,6 +1,11 @@
 #include "halium.h"
 
+#include <cerrno>
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
+#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 #include "binder.h"
@@ -33,7 +38,25 @@ void startLomiriAppShell(const Layout& l, const std::string& id, const std::stri
     shell.env["APKLAYER_SHELL"] = socket;
     shell.logFile = join(inst.logs(), "shell-" + std::to_string(getpid()) + ".log");
     shell.dieWithParent = true;  // the app's card goes when its launch ends (Back, swipe-close, crash)
-    if (startShell(l, shell)) setenv("APKLAYER_APP_SHELL", socket.c_str(), 1);  // cli/run.cpp: the launch's window sink and JVM use it
+    int pid = 0;
+    if (!startShell(l, shell, &pid)) return;
+    setenv("APKLAYER_APP_SHELL", socket.c_str(), 1);  // cli/run.cpp: the launch's window sink and JVM use it
+    setenv("APKLAYER_APP_SHELL_PID", std::to_string(pid).c_str(), 1);  // keepLomiriAppShellRunning, after enterOwnUnit's re-exec
+}
+
+void keepLomiriAppShellRunning() {
+    const int pid = atoi(getenvOr("APKLAYER_APP_SHELL_PID", "").c_str());
+    unsetenv("APKLAYER_APP_SHELL_PID");
+    if (pid <= 0) return;
+    // The shell stays in the launch's unit (Lomiri's card is its window), so Lomiri SIGSTOPs it with the app. It does not resume an app it
+    // stopped while still starting (screen off during a launch): the splash stayed for good and the card took no close (2026-12-22).
+    std::thread([pid] {
+        siginfo_t si{};
+        while (waitid(P_PID, pid, &si, WSTOPPED) == 0 || errno == EINTR) {  // ECHILD: the shell ended and was reaped
+            if (si.si_pid == pid) kill(pid, SIGCONT);
+            si = {};
+        }
+    }).detach();
 }
 
 }  // namespace apklayer

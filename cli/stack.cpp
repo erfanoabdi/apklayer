@@ -201,7 +201,7 @@ bool waitForProperty(const Layout& l, const NativeEnv& ne, const char* name, con
 // clients), and the started shell reports readiness itself: it writes to APKLAYER_SHELL_READY_FD after listen() (EOF: it died first). A shell
 // that neither listens nor dies (a compositor that does not answer its roundtrips) is ended after kShellStartMs: callers fail instead of blocking.
 static const int kShellStartMs = 10000;
-bool startShell(const Layout& l, Spawn shell) {
+bool startShell(const Layout& l, Spawn shell, int* shellPid) {
     int ready[2];
     if (pipe2(ready, O_CLOEXEC) != 0) die("pipe failed");
     fcntl(ready[1], F_SETFD, 0);  // the shell inherits the write end
@@ -209,6 +209,7 @@ bool startShell(const Layout& l, Spawn shell) {
     shell.displayPath = true;  // every frame of every window
     shell.env["APKLAYER_SHELL_READY_FD"] = std::to_string(ready[1]);
     int pid = spawn(shell);
+    if (shellPid) *shellPid = pid;
     close(ready[1]);
     pollfd p{ready[0], POLLIN, 0};
     int n;

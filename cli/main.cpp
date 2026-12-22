@@ -184,6 +184,7 @@ int main(int argc, char** argv) {
     else if (what == "app-spare" && args.size() == 3) enterOwnUnit("apklayer-" + id + "-spare");
     else if (what == "hub" || what == "stack-daemon") enterOwnUnit("apklayer-" + id + (what == "hub" ? "-hub" : "-stack"), true);
     else if (what == "setup" && std::find(args.begin(), args.end(), "--check") == args.end()) enterOwnUnit("apklayer-setup");
+    keepLomiriAppShellRunning();  // the drawer launch's shell, if this is its parent
     migrateData(layout);
     Instance inst = Instance::open(layout, id);
     const std::string& cmd = args[0];

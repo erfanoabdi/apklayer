@@ -1,3 +1,8 @@
+## 2026-12-22: Ubuntu Touch: screen off while an app loads left it stuck for good
+- The drawer launch's window shell lives in Lomiri's app unit; Lomiri SIGSTOPs it at screen off and does not resume an app it stopped while still starting: splash for good, the card ignores close, the icon only returns to it. The launch's parent process now resumes its shell whenever it is stopped (`cli/halium.cpp`).
+- haydn, screen off 2, 3.5 and 5 s into an F-Droid start: before, stuck every time (shell state T); after, loads all three times.
+- Build log (server, `gsi_arm64`, `m libapklayer_vdisplay` twice, a change that was then reverted): the server installs this library from `vendor/apklayer-wgpu`, so neither build held the change; `out/target/product/generic_arm64/system/lib64/libapklayer_vdisplay.so` is now that tree's build (373cb310), the released one (578d8c91) is still in `vendor/apklayer`'s intermediates.
+
 ## 2026-12-22: Ubuntu Touch app start 8.6 s to 6.1 s (Lomiri was asked about dmabuf in every process)
 - Lomiri gives no dmabuf feedback; the CLI cached only answers, so each process of a launch ran the query again (0.56 s each). The shell now exits 3 for "nothing to give" and the CLI keeps that for the compositor's socket (`bridge/shell/feedback.c`, `cli/gpus.cpp`).
 - haydn, F-Droid from the drawer to `started MainActivity`, 3 runs each: 8.5-8.7 s before (14 display connections), 6.0-6.2 s after in runs 2-3 (9), 9.2 s in the first run after the swap (nothing cached yet). Built on the phone (CLI and shell only); no test group run.
