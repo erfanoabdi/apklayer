@@ -1,3 +1,7 @@
+## 2026-12-22: Ubuntu Touch: apps start about 2 s faster again (the CLI no longer connects to see whether the compositor listens)
+- Every `apklayer` process connected twice to the Wayland socket to choose its backend; Lomiri takes connections in turn (about 0.6 s each) and the window shell's waited. `/proc/net/unix` now answers, a connection only where the socket is not listed (`cli/nested.cpp`).
+- haydn, `lomiri-app-launch` to F-Droid's activity: 6.5 s -> 4.6 s (8 runs; 9 display connections -> 1); screenshots: its screen at 5 s, the list filled at 6 s. What is left is mostly F-Droid's own start.
+
 ## 2026-12-22: Ubuntu Touch: permission and install questions belong to the asking app, not an "Unknown app"
 - A drawer launch links its shell as `app-<package>.sock` (`cli/halium.cpp`); the hub asks there (`HubInstallDialog.forApp`: permissions, role, notification page, install and install-source questions), else on the shared shell. In a launch's shell (`APP_ID`) the dialog gets no xdg parent: Lomiri shows a child off-centre with its buttons beyond the screen (`bridge/shell/window.c`).
 - haydn: F-Droid's "Allow ... to install apps?" fills the screen; while open it is a second card named F-Droid, gone once answered. Checked with that question only. The changed classes and the shell were built on the phone.
