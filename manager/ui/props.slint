@@ -43,7 +43,7 @@ export component PropsPage {
     // rows are 72, a card ~260 (its text, choices); the intro card (~150) is left out of a short window
     property <bool> intro: root.height >= 560px;
     property <int> per-col: max(1, Math.floor(body.height / (root.rows ? 72px : root.svc ? 56px : Metrics.short ? 150px : 260px)));
-    property <int> per-page: root.per-col * (root.rows ? Metrics.cols : 1);
+    property <int> per-page: root.per-col * (root.rows ? Metrics.list-cols : 1);
     property <int> cards: root.view == "Window" ? 2 : 1;
     property <[ServiceEntry]> services: root.view == "Autofill" ? Backend.autofill-services : Backend.credential-providers;
     changed view => { pager.page = 0; }
@@ -54,6 +54,8 @@ holder := Rectangle {
         padding-right: Metrics.side(holder.width);
         VerticalLayout {
             padding: MaterialStyleMetrics.padding_16;
+            padding-top: Metrics.short ? MaterialStyleMetrics.padding_8 : MaterialStyleMetrics.padding_16;
+            padding-bottom: Metrics.short ? MaterialStyleMetrics.padding_8 : MaterialStyleMetrics.padding_16;
             spacing: MaterialStyleMetrics.spacing_8;
             ChoiceRow { labels: ["Props", "Theme", "Window", "Autofill", "Passkeys"]; current: root.view; reserve: 32px; cap: Metrics.col-width; min-cell: 80px; chosen(v) => { root.view = v; } }
             if root.rows && root.intro : TextCard {
@@ -82,7 +84,8 @@ Overlay {
                     width: parent.width;
                     height: parent.height;
                     spacing: MaterialStyleMetrics.spacing_16;
-                    for c in Metrics.cols : VerticalLayout {
+                    for c in Metrics.list-cols : VerticalLayout {
+                        width: (parent.width - (Metrics.list-cols - 1) * MaterialStyleMetrics.spacing_16) / Metrics.list-cols;
                         alignment: start;
                         for p[pi] in Backend.props : VerticalLayout { if pi >= pager.first + c * root.per-col && pi < pager.first + (c + 1) * root.per-col : Row {
                             text: p.key;
