@@ -277,12 +277,27 @@ std::vector<Step> appView(const Layout& l, const Instance& inst, const std::stri
                     break;
                 }
         for (const std::string& s : shut) steps.push_back({Step::Tmpfs, s});
+        // start-up files read-only; where one (or a folder above it) sits in a folder anyone may write, that folder, so it is not made or moved either.
+        // Writes there fail with EROFS; the broker refuses the rest (cli/broker.cpp). shortcut: a home anyone may write (0777) is bound as it is
+        for (const std::string& raw : startupPaths()) {
+            std::vector<std::string> links;
+            chain(raw, &links);
+            for (const std::string& p : {raw, links.back()}) {
+                if (!under(p, home) || p == home) continue;
+                size_t at = home.size();
+                struct stat st{};
+                while (at != std::string::npos && !(::stat(p.substr(0, at).c_str(), &st) == 0 && (st.st_mode & S_IWOTH))) at = p.find('/', at + 1);
+                std::string keep = realPath(p.substr(0, at));
+                if (exists(keep) && under(keep, home)) ro.push_back(keep);
+            }
+        }
+        std::sort(ro.begin(), ro.end());
         ro.push_back(home);
     }
     auto bindShared = [&](bool late) {
         std::string last;
         for (const std::string& r : ro)
-            if (r != home && inAll(r) == late && (last.empty() || !under(r, last))) { bind(r, r, false); last = r; }
+            if (r != home && inAll(r) == late && (last.empty() || !under(r, last))) { bind(r, r, false, !isDir(r)); last = r; }
     };
     bindShared(false);
     std::vector<Step> lateLinks;
@@ -357,6 +372,40 @@ bool homeAccess(const Layout& l, const Instance& inst, const std::string& packag
     if (property(info, "system") != "true") return false;
     for (const std::string& p : split(property(info, "permissions"), ';')) if (p == "android.permission.MANAGE_EXTERNAL_STORAGE") return true;
     return false;
+}
+
+std::vector<std::string> startupPaths() {
+    std::string home = realPath(homeDir());
+    std::vector<std::string> out;
+    for (const char* p : {".profile", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases", ".zshrc", ".zshenv", ".zprofile", ".zlogin",
+                          ".zlogout", ".pam_environment", ".xprofile", ".xsession", ".xsessionrc", ".xinitrc", ".ssh", "bin", ".local/bin"})
+        out.push_back(join(home, p));
+    for (const std::string& config : {join(home, ".config"), getenvOr("XDG_CONFIG_HOME", "")})
+        for (const char* p : {"autostart", "systemd", "environment.d", "apklayer", "plasma-workspace", "fish"})
+            if (!config.empty() && config[0] == '/') out.push_back(join(config, p));
+    for (const std::string& data : {join(home, ".local/share"), getenvOr("XDG_DATA_HOME", "")})
+        for (const char* p : {"applications", "systemd", "dbus-1"})
+            if (!data.empty() && data[0] == '/') out.push_back(join(data, p));
+    return out;
+}
+
+void chain(const std::string& path, std::vector<std::string>* out) {
+    std::string done, rest = path;
+    for (int links = 0; !rest.empty();) {
+        size_t slash = rest.find('/');
+        std::string name = rest.substr(0, slash);
+        rest = slash == std::string::npos ? "" : rest.substr(slash + 1);
+        if (name.empty() || name == ".") continue;
+        if (name == "..") { out->push_back(done); done.erase(std::min(done.size(), done.find_last_of('/'))); continue; }
+        std::string next = done + "/" + name;
+        char buf[4096];
+        ssize_t n = readlink(next.c_str(), buf, sizeof buf);
+        if (n <= 0 || n == (ssize_t)sizeof buf || ++links > 40) { done = next; continue; }
+        out->push_back(next);
+        if (buf[0] == '/') done.clear();
+        rest = std::string(buf, n) + "/" + rest;
+    }
+    out->push_back(done);
 }
 
 std::vector<std::string> driveRoots() {

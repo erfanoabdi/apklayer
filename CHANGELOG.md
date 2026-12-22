@@ -1,3 +1,7 @@
+## 2026-12-22: sandbox: apps with the home cannot change what makes the host run code
+- Shell start-up files, autostart, systemd/environment.d, `~/.ssh`, `~/.local/bin`, application and D-Bus entries etc. (`startupPaths`, cli/sandbox.cpp; docs/INSTALL.md): read-only in the app's view, and the broker refuses every write, move, link or creation there, through links and by moving a parent. Prior art: Flatpak `home:ro`, firejail's read-only startup files.
+- Parallels (throwaway HOME, stand-in for the stack: the old runtimes there do not start with this CLI): `sandbox-shield.sh`, `STORE=1`, `CHAIN=1` pass; on the old code 13 start-up checks fail. No app was run.
+
 ## 2026-12-22: Manager Hardware tab: full notes on a turned phone (click 0.5.22.35)
 - The "Not available here" list is no longer elided there; the notes column is 24 px wider and its height estimate allows for the narrow lines.
 - Phone (haydn, 0.5.22.34 click repacked with the manager built on Parallels): all four landscape pages, one portrait page. manager/tests/ui.sh passes on UTM under xvfb-run.
