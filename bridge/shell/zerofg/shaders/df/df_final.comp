@@ -258,7 +258,7 @@ void main() {
 #else
       out_words[i] = q.r | (q.g << 10) | (q.b << 20) | (3u << 30);
 #endif
-      if (doubt) atomicOr(c_words[(y / 16) * ((W + 15) / 16) + x / 16], 1u);
+      if (doubt) atomicAdd(c_words[(y / 8) * ((W + 7) / 8) + x / 8], 1u);  // apklayer patch: the doubts of each 8 x 8 cell counted (was: a flag per 16 x 16 tile)
     }
     return;
   }

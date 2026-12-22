@@ -55,11 +55,19 @@ float start_cost(bool i1b, int bx, int by, vec2 u, float T[NPX]) {
   return t.y - t.x * t.x / 32.0;
 }
 
+// apklayer patch: the level's starting flow of direction d at (x, y), read from the coarser level (pc.a.z its flow offset, pc.a.w 0 on the coarsest
+// level: zero) instead of from df_up's upsampling of it (that pass is no longer recorded): the same value, its 2 x grid cuts no bilinear cell.
+vec2 start_flow(int d, int w, int h, float x, float y) {
+  if (pc.a.w == 0) return vec2(0.0);
+  int cw = (w + 1) / 2, ch = (h + 1) / 2;
+  return 2.0 * flow_bil(pc.a.z + d * cw * ch, cw, ch, 0.5 * x, 0.5 * y);
+}
+
 // Neighbour start k: the level's flow NB or NB2 pixels beside the patch centre.
-vec2 beside(int fo, int w, int h, int x0, int y0, int k) {
+vec2 beside(int d, int w, int h, int x0, int y0, int k) {
   int r = k < 4 ? NB : NB2;
   ivec2 o = (k & 3) == 0 ? ivec2(r, 0) : (k & 3) == 1 ? ivec2(-r, 0) : (k & 3) == 2 ? ivec2(0, r) : ivec2(0, -r);
-  return flow_bil(fo, w, h, float(x0 + o.x) + 3.5, float(y0 + o.y) + 3.5);
+  return start_flow(d, w, h, float(x0 + o.x) + 3.5, float(y0 + o.y) + 3.5);
 }
 
 void main() {
@@ -75,7 +83,7 @@ void main() {
   int bx = x0 + BW * int(lane % LX), by = y0 + 2 * int(lane / LX);   // the lane's block
   bool zd = pc.c.z != 0;
   int d = DF_DIR;
-  int fo = pc.b.z + (zd ? d * w * h : 0), pb = zd ? d * nx * ny : 0;
+  int pb = zd ? d * nx * ny : 0;
   bool i0b = d != 0, i1b = !i0b;
   float T[NPX], ax[NPX], ay[NPX];
   vec4 s0 = vec4(0.0);
@@ -105,7 +113,7 @@ void main() {
   vec4 hs = sum_group(s1);
   float det = hs.x * hs.z - hs.y * hs.y;
   float cx = float(x0) + 3.5, cy = float(y0) + 3.5;
-  vec2 u0 = flow_bil(fo, w, h, cx, cy);
+  vec2 u0 = start_flow(d, w, h, cx, cy);
   // RZ+ (DF_PRODUCT_OPTS bit 5, lab cam=1, 2026-11-20): the camera's shift from df_cam.comp is a start on every level; pc.c.w the coarsest
   // level's width (0: no camera word this pair). A fast pan outruns the search's reach and RZ crossfaded A and B (Arkham 1 +1.25 dB).
   const bool cam = (DF_PRODUCT_OPTS & 32) != 0 && pc.c.w > 0 && c_pad[0] != 0u;
@@ -118,11 +126,11 @@ void main() {
     // the Xiph game bench at 15 fps 24.90 -> 24.65, at 10 fps 30.82 -> 30.56, at 30 fps 15.46 -> 15.33). The test is uniform over a patch's lanes.
     // The flow reads were its cost on the Adreno (0.4 of the picture's 3.7 ms): each lane first reads one start, and only the starts a pixel or
     // more off u0 (the others counted for nothing) are read and weighed by the whole patch. Same picture, fewer reads.
-    vec2 mine = beside(fo, w, h, x0, y0, int(lane & 7u)) - u0;
+    vec2 mine = beside(d, w, h, x0, y0, int(lane & 7u)) - u0;
     int far = int(sum_group2(vec2(lane < 8u && dot(mine, mine) >= 1.0 ? float(1 << lane) : 0.0, 0.0)).x + 0.5);
     for (int k = 0; k < 8 && (far >> k) != 0; ++k) {
       if (((far >> k) & 1) == 0) continue;
-      vec2 v = beside(fo, w, h, x0, y0, k);
+      vec2 v = beside(d, w, h, x0, y0, k);
       float c = start_cost(i1b, bx, by, v, T);
       pick = c < best ? v : pick;
       best = c < best ? c : best;

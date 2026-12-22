@@ -111,16 +111,10 @@ void main() {
   int bw = (W + 3) / 4, bh = (H + 3) / 4;
   ivec2 b = ivec2(gl_GlobalInvocationID.xy);
   if (b.x >= bw || b.y >= bh) return;
-  int tw = (W + 15) / 16, th = (H + 15) / 16;
-  ivec2 t = b / 4;
-  uint any_flag = 0u;
-  for (int y = -1; y <= 1; ++y)
-    for (int x = -1; x <= 1; ++x) {
-      ivec2 q = clamp(t + ivec2(x, y), ivec2(0), ivec2(tw - 1, th - 1));
-      any_flag |= c_words[q.y * tw + q.x];
-    }
+  // apklayer patch: only blocks with a pixel the cleanup can change: the 9 x 9 of a block's pixels lie in these 2 x 2 cells (was: any flag in the 3 x 3 tiles)
+  bool touch = df_cells_doubts((b - 1) >> 1, (ivec2(W, H) + 7) / 8) >= DF_CLEAN_LEAST;
   vec2 v = vec2(0.0);
-  bool ok = any_flag != 0u && halo_decide(min(b * 4 + 1, ivec2(W - 1, H - 1)), W, H, v);
+  bool ok = touch && halo_decide(min(b * 4 + 1, ivec2(W - 1, H - 1)), W, H, v);
   uint i = uint(b.y * bw + b.x) * 3u;
   vrs[i] = v.x;
   vrs[i + 1u] = v.y;

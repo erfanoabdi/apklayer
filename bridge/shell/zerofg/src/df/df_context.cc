@@ -119,7 +119,7 @@ struct Level {
 class DfContext final : public AlgorithmContext, public DenseFlowSource {
  public:
   explicit DfContext(const CreateInfo& create_info, uint32_t finest = kFinest, bool starts = false, bool product = false, bool retain_pyramid = false)
-      : vulkan_(create_info.vulkan), capabilities_(create_info.capabilities), backend_(create_info.backend), flow_max_width_(create_info.flow_max_width ? create_info.flow_max_width : kFlowMaxWidth), flow_iterations_(create_info.flow_iterations ? int32_t(create_info.flow_iterations) : kProductIterations), flow_coarse_stride_(create_info.flow_coarse_stride ? int32_t(std::min(create_info.flow_coarse_stride, uint32_t(kPatch))) : kStride), final_candidates_(create_info.final_candidates), finest_(finest), starts_(starts), product_(product), retain_pyramid_(retain_pyramid), frame_contexts_(std::max(1u, create_info.frame_context_count)) {}
+      : vulkan_(create_info.vulkan), capabilities_(create_info.capabilities), backend_(create_info.backend), flow_max_width_(create_info.flow_max_width ? create_info.flow_max_width : kFlowMaxWidth), flow_iterations_(create_info.flow_iterations ? int32_t(create_info.flow_iterations) : kProductIterations), flow_coarse_stride_(create_info.flow_coarse_stride ? int32_t(std::min(create_info.flow_coarse_stride, uint32_t(kPatch))) : kStride), final_candidates_(create_info.final_candidates), halo_fill_(create_info.halo_fill), finest_(finest), starts_(starts), product_(product), retain_pyramid_(retain_pyramid), frame_contexts_(std::max(1u, create_info.frame_context_count)) {}
 
   // ---- the RC6 proposal source (DenseFlowSource) ----
   Status Resize(uint32_t width, uint32_t height, VkFormat input_format) override {
@@ -354,11 +354,12 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
  private:
   uint32_t PictureW() const { return picture_w_ ? picture_w_ : width_; }
   uint32_t PictureH() const { return picture_h_ ? picture_h_ : height_; }
+  VkDeviceSize CleanCells() const { return VkDeviceSize(Groups(PictureW(), 8)) * Groups(PictureH(), 8); }  // apklayer patch: the cleanup buffer's doubt counts (df_common.glsl)
   // RC6/RC7 consume flow_buffer() as FP32, so their source contexts must
   // neither omit that store nor skip a cleanup summary its shader expects.
   // apklayer patch: without final_candidates_ (an integrated GPU) the final pass takes its light form: the flow read bilinearly instead of
-  // guided by colour (256) and the sharp colour in four taps (1024, real_sharp4 in df_final.comp).
-  int ProductOpts() const { return !product_ ? 0 : final_candidates_ ? kProductOpts : (kProductOpts & ~256) | 1024; }
+  // guided by colour (256) and the sharp colour in four taps (1024, real_sharp4 in df_final.comp). Without halo_fill_ no halo disguise (512).
+  int ProductOpts() const { return !product_ ? 0 : (final_candidates_ ? kProductOpts : (kProductOpts & ~256) | 1024) & ~(halo_fill_ ? 0 : 512); }
   // The final pass's form: the texture form, the sharp colour, the compact words, the output written here and the cleanup only around doubts.
   int FinalOpts() const { return 1 | 2 | 1024 | 2048 | (starts_ ? 64 : 0) | (product_ ? 4096 | 8192 : 0)
                                  | (final_candidates_ ? 128 : 0) | (final_candidates_ == 1 ? 256 : 0); }  // apklayer patch: final_candidates_
@@ -467,7 +468,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       status = buffer->Create(vulkan_, dispatch_, size, storage);
       if (status != Status::kSuccess) return status;
     }
-    status = clean_.Create(vulkan_, dispatch_, 64 + VkDeviceSize(Groups(PictureW(), 16)) * Groups(PictureH(), 16) * 2 * 4, storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+    status = clean_.Create(vulkan_, dispatch_, 64 + (CleanCells() + VkDeviceSize(Groups(PictureW(), 16)) * Groups(PictureH(), 16)) * 4, storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
     if (status != Status::kSuccess) return status;
     // 1.2.1: the halo disguise's decision per 4 x 4 block (v, applies), from df_halo to the cleanup.
     status = halo_.Create(vulkan_, dispatch_, (ProductOpts() & 512) != 0 ? VkDeviceSize(Groups(PictureW(), 4)) * Groups(PictureH(), 4) * 3 * 4 : 4, storage);
@@ -834,10 +835,13 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
         up.b[0] = int32_t(C.w); up.b[1] = int32_t(C.h); up.b[2] = C.flow0; up.b[3] = C.flow1;
       }
       up.c[0] = l == top ? 1 : 0;
-      Dispatch(cmd, Stage::kUp, 0, &up, sizeof(up), Groups(L.w, 8), Groups(L.h, 8));
-      ComputeBarrier(cmd);
+      if (!use_quad_) {  // apklayer patch: df_patch_q reads the coarser level itself
+        Dispatch(cmd, Stage::kUp, 0, &up, sizeof(up), Groups(L.w, 8), Groups(L.h, 8));
+        ComputeBarrier(cmd);
+      }
       Push patch;
       patch.a[0] = int32_t(L.w); patch.a[1] = int32_t(L.h);
+      patch.a[2] = up.b[2]; patch.a[3] = l < top ? 1 : 0;  // apklayer patch: the coarser level's flow (df_patch_q)
       patch.b[0] = int32_t(L.nx); patch.b[1] = int32_t(L.ny); patch.b[2] = L.flow0; patch.b[3] = kPatch;
       patch.c[0] = LevelStride(size_t(l)); patch.c[1] = product_ ? flow_iterations_ : kIterations;  /* apklayer patch: flow_iterations_ */ patch.c[2] = 1;
       if (starts_ && l <= int(finest_) + kStartLevels) {
@@ -887,14 +891,16 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     // the tile list nor the cleanup: the doubt marks the final pass still sets go nowhere.
     const bool cleanup = product_ || kBaseClean;
     if (cleanup) {
-      dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 64 + VkDeviceSize(Groups(PictureW(), 16)) * Groups(PictureH(), 16) * 4, 0);
+      // apklayer patch: another phase of the pair keeps c_cut (byte 56), the cut test runs once a pair
+      if (!first) dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), 0, 56, 0);
+      dispatch_.cmd_fill_buffer(cmd, clean_.buffer(), first ? 0 : 64, (first ? 64 : 0) + CleanCells() * 4, 0);
       if (product_ && !hud_runs_zeroed_) {
         dispatch_.cmd_fill_buffer(cmd, hud_runs_.buffer(), 0, VK_WHOLE_SIZE, 0);   // RZ+ HUD hold: every run starts at 0 pairs
         hud_runs_zeroed_ = true;
       }
       MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kCompute, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
     }
-    if (product_) {
+    if (product_ && first) {
       uint32_t level = uint32_t(levels_.size()) - 1;
       for (uint32_t k = 1; k < uint32_t(levels_.size()); ++k) {
         if (levels_[k].w <= kCutLevelWidth) {
@@ -1018,6 +1024,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   int32_t flow_iterations_ = kProductIterations;  // apklayer patch (CreateInfo::flow_iterations)
   int32_t flow_coarse_stride_ = kStride;  // apklayer patch (CreateInfo::flow_coarse_stride)
   uint32_t final_candidates_ = 0;  // apklayer patch (CreateInfo::final_candidates)
+  bool halo_fill_ = true;  // apklayer patch (CreateInfo::halo_fill)
   uint32_t finest_ = kFinest;  // the finest solved level (RC6 proposals: 2)
   bool starts_ = false;        // the search's other starts and the agreement test: RC5 and RC7
   uint32_t picture_w_ = 0, picture_h_ = 0;  // the picture's size when it is not the flow's Reals' size (RC7)

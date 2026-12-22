@@ -278,6 +278,10 @@ static int device_make(zfg *z, VkPhysicalDevice pd, const zfg_buf *probe)
     // same). On a dedicated GPU only until measured on an integrated one: at the same share mp100's Vega 8 would go from ~1.7 to ~2.5 ms of its 3.3
     ci.final_candidates = z->discrete ? 1 : 0;
     if (const char *fe = getenv("APKLAYER_FRAMEGEN_ZFG_CAND")) ci.final_candidates = (uint32_t)atoi(fe);  // 0 off (upstream's), 1 light, 2 full: a test knob
+    // The halo disguise costs 0.2-0.3 ms a 1280x720 picture on the Adreno 732 and brings nothing in the footage bench (base/g4/g6 15.333/24.053/30.183
+    // with it, 15.327/24.041/30.170 without): dedicated GPUs only
+    ci.halo_fill = z->discrete;
+    if (const char *fe = getenv("APKLAYER_FRAMEGEN_ZFG_HALO")) ci.halo_fill = atoi(fe) != 0;  // a test knob
     if (const char *fe = getenv("APKLAYER_FRAMEGEN_ZFG_FLOW")) {  // "width,steps[,coarse patch step]" (0: upstream's), e.g. 640,6 or 480,6,6: a test knob
         unsigned fw = 0, fi = 0, fs = 0;
         if (sscanf(fe, "%u,%u,%u", &fw, &fi, &fs) >= 1) { ci.flow_max_width = fw; ci.flow_iterations = fi; ci.flow_coarse_stride = fs; }

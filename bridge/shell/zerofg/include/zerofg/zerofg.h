@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
-// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations, flow_coarse_stride and final_candidates (docs/PATCHES.md).
+// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations, flow_coarse_stride, final_candidates and halo_fill (docs/PATCHES.md).
 #pragma once
 
 #include <cstdint>
@@ -141,6 +141,8 @@ struct CreateInfo {
   // neighbours 12 px away and zero), 2 the full one (8 and 16 px, and zero).
   // apklayer sets 1 (Xiph game footage at 15 fps 24.05 -> 23.68).
   uint32_t final_candidates = 0;
+  // apklayer patch: ReallyZero's occlusion halo disguise (df_halo and its fill in the cleanup; upstream 1.2.1: always on). Off: the box blur there.
+  bool halo_fill = true;
 };
 
 // CreateInfo::zero_options (slimming, 2026-11-18; lab docs/ZERO_SLIM_2026-11.md).
