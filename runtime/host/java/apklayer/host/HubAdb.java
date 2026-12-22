@@ -32,6 +32,7 @@ final class HubAdb {
 
     static void settings(int callerPid, PrintWriter out, String[] args) {
         if (!HubDirectory.sameUser(callerPid)) { out.println("ERROR: a caller of another user"); return; }
+        long identity = android.os.Binder.clearCallingIdentity();  // adb's shell may write; SettingsProvider refused the CLI's uid
         try {
             if (args.length < 3) { out.println("ERROR: usage: settings get|put|delete|list <global|secure|system> [key [value]]"); return; }
             ContentResolver cr = RuntimeEnvironment.getApplication().getContentResolver();
@@ -43,8 +44,13 @@ final class HubAdb {
                 default -> null;
             };
             if (uri == null) { out.println("ERROR: unknown namespace " + space); return; }
-            if (verb.equals("list")) {  // Robolectric's settings store (no provider process): its static maps of the namespace
+            if (verb.equals("list")) {  // the SettingsProvider's rows; without one, Robolectric's settings store: its static maps of the namespace
                 java.util.TreeMap<String, String> all = new java.util.TreeMap<>();
+                try {  // `call` is what Settings.* use: the authority is not resolvable for a query here
+                    android.os.Bundle rows = cr.call(uri, "LIST_" + space, null, null);
+                    java.util.List<String> lines = rows == null ? null : rows.getStringArrayList("result_settings_list");
+                    if (lines != null) for (String line : lines) all.put(line.substring(0, line.indexOf('=')), line.substring(line.indexOf('=') + 1));
+                } catch (IllegalArgumentException noProvider) {}
                 try { stores(space, map -> collect(all, map)); } catch (ReflectiveOperationException failure) { out.println("ERROR: " + failure); return; }
                 all.forEach((k, v) -> out.println(k + "=" + v));
                 return;
@@ -68,5 +74,6 @@ final class HubAdb {
                 default -> out.println("ERROR: unknown verb " + verb);
             }
         } catch (RuntimeException failure) { out.println("ERROR: " + failure); }
+        finally { android.os.Binder.restoreCallingIdentity(identity); }
     }
 }

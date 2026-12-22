@@ -2,6 +2,7 @@
 # acediff: hello-acediff under the translator (x86_64 hosts) prints the same "[acediff]" lines as real arm64 (tests/apps/hello-acediff/real-arm64.txt; regenerate with compare.sh's build on real hardware).
 # Prints the differing lines; fails if there are any (or no DONE line). Not for arm64 hosts: the app is then native and the file the same.
 set -eu
+[ "$(uname -m)" = x86_64 ] || { echo "SKIP acediff: x86_64 hosts only"; exit 1; }
 out=$(mktemp)
 trap 'rm -f "$out"; bin/apklayer stop >/dev/null 2>&1 || true' EXIT
 APKLAYER_JOPTS=-Dapklayer.runms=60000 bin/apklayer run hello.acediff > "$out" 2>&1 || true
