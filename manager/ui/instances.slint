@@ -51,7 +51,8 @@ Overlay {
                                 icon: inst.binder ? AppIcons.layers : AppIcons.admin;
                                 selected: inst.id == Backend.instance;
                                 clicked => { Backend.select-instance(inst.id); }
-                                if inst.id == Backend.instance : Tag { text: "Selected"; strong: true; }
+                                // a narrow cell has the highlight only: the chip cut the state text
+                                if inst.id == Backend.instance && holder.width / Metrics.list-cols >= 480px : Tag { text: "Selected"; strong: true; }
                                 if !inst.binder : IconButton { icon: AppIcons.admin; tooltip: "Set up binder devices"; clicked => { Backend.setup-binder(inst.id); } }
                                 // centred at M3's track size: in the row's layout directly it stretches to the row's height (a big circle)
                                 if inst.binder : VerticalLayout {

@@ -68,13 +68,14 @@ static bool hybris_open(const char *p, void *ra)
     if (!p || p[0] != '/') return false;
     /* apklayer patch (perf4 paths): the caller's verdict kept per thread by its return address (a dladdr per /system call took the loader's lock and walked
      * every loaded object: 2 us of a 3 us stat); a code address keeps its library while it is loaded, and libhybris is never unloaded */
-    static __thread struct { void *ra; bool hybris; } seen[4];
+    /* 3, not 4: gcc 15 aligns a 64-byte array to 64, the whole TLS segment with it, and the bionic slots (bionic_tls.c) then start at tp+64, not tp+16 */
+    static __thread struct { void *ra; bool hybris; } seen[3];
     static __thread unsigned next;
     for (size_t k = 0; k < sizeof roots / sizeof *roots; k++) {
         if (strncmp(p, roots[k], strlen(roots[k]))) continue;
-        for (int j = 0; j < 4; j++) if (seen[j].ra == ra) return seen[j].hybris;
+        for (int j = 0; j < 3; j++) if (seen[j].ra == ra) return seen[j].hybris;
         bool hybris = dladdr(ra, &i) && i.dli_fname && strstr(i.dli_fname, "libhybris");
-        seen[next & 3].ra = ra; seen[next & 3].hybris = hybris; next++;
+        seen[next % 3].ra = ra; seen[next % 3].hybris = hybris; next++;
         return hybris;
     }
     return false;

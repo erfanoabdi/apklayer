@@ -1,3 +1,10 @@
+## 2026-12-22: Ubuntu Touch manager: all tabs checked in both orientations (click 0.5.22.23)
+- A "PreInstrument: ..." row in the app list after a click update: the CLI sets the runtime up inside `list`, and the script's Java wrote to stdout. setup-runtime.sh now sends everything to stderr.
+- gcc 15 builds (UTM, Ubuntu 25.10+): the preload's TLS segment got alignment 64, so bionic's slots sat at tp+64 ("[bionic-tls]" warnings, group adb failed). paths_preload.c keeps its array at 8.
+- A turned phone: Device in two columns; Settings "Data" without the intro card; an app page's name no longer cut. Instances: no "Selected" chip in a narrow cell (it cut the state text).
+- Phone (haydn, release click built on Parallels with click.sh): every tab and an app page, portrait and landscape.
+- UTM: ui.sh (under xvfb-run) and groups car-mode, window-geometry, fullscreen, portal, adb, clipboard-rich, padnav pass.
+
 ## 2026-12-22: Ubuntu Touch manager landscape: the stale bottom row, two columns
 - Cause of the strip: at Lomiri's scale 2.625 Slint's px -> dp -> px turns 1017 into 1016.99994 and paints 1016 rows; the last one kept the portrait frame. The manager takes the next scale up that keeps both sides (main.cpp, window-size).
 - A turned phone: two columns in the apps, instances and properties lists, tighter padding and pager: 6 apps a page (was 2).

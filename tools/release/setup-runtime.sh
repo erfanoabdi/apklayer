@@ -3,6 +3,7 @@
 # The deb has no Android half (meson -Dandroid_runtime=false, docs/RELEASES.md): the unpacked Android runtime bundle becomes the native dir with
 # the package's half linked in, the package's JNI shim and its libcore overlay classes (dalvik/system and com/android/org/conscrypt, as runtime/meson.build's framework-patched.jar) put into the framework jars, and the framework instrumented once.
 set -eu
+exec 1>&2  # the CLI runs this inside any command (`list`): nothing here may reach its stdout
 # half as named (not resolved): the click's is under its <app>/current link, so the links below outlive an update (cli/layout.cpp selfPath)
 native="$(realpath "$1")" half="$(cd "$2" && pwd)" share="$(cd "$(dirname "$0")/.." && pwd)"
 # a wrong half (a CLI built for another layout resolved it to /) would link every entry of it into the runtime

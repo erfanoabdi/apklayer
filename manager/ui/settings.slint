@@ -65,7 +65,7 @@ holder := Rectangle {
             spacing: MaterialStyleMetrics.spacing_8;
             ChoiceRow { labels: ["Data", "Options"]; current: root.view; reserve: 32px; cap: Metrics.col-width; chosen(v) => { root.view = v; } }
             body := PageBody { }
-            pager := PagerBar { count: root.data ? 2 : Backend.config.length; per-page: root.per-page; }
+            pager := PagerBar { count: root.data ? (Metrics.short ? 1 : 2) : Backend.config.length; per-page: root.per-page; }
         }
     }
 Overlay {
@@ -80,7 +80,7 @@ Overlay {
                     VerticalLayout {
                         spacing: MaterialStyleMetrics.spacing_8;
                         alignment: start;
-                        if pager.first == 0 : FilledCard {
+                        if pager.first == 0 && !Metrics.short : FilledCard {  // little height: the help goes, as in Options
                             VerticalLayout {
                                 padding: MaterialStyleMetrics.padding_16;
                                 MaterialText {
@@ -91,7 +91,7 @@ Overlay {
                                 }
                             }
                         }
-                        if pager.first + root.per-page > 1 : FilledCard {
+                        if Metrics.short || pager.first + root.per-page > 1 : FilledCard {
                             VerticalLayout {
                                 padding: MaterialStyleMetrics.padding_16;
                                 spacing: MaterialStyleMetrics.spacing_8;
