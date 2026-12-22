@@ -4,6 +4,11 @@
 - The VM hang was not usb-serial: kernel oops in `usbip_vudc` `vudc_shutdown` (Ubuntu 6.8.0-155) at 01:35 during the Android Auto USB groups; soft lockups followed. Reboot after such an oops.
 - Without a desktop login after the reboot the run used `gnome-shell --unsafe-mode --headless` (screenshots by its D-Bus), a card1 ACL and a temporary udev mode on the serial gadget, all removed after.
 
+## 2026-12-22: the three groups skipped for missing tools (Parallels): evalfilter, gamescope, android-auto-wireless
+- PASS all three (bumble and numpy in a venv; gamescope through its docker weston stand-in under a headless Weston, not real gamescope).
+- evalfilter failed on 3D PSNR/SSIM at 60 % (and 65 %): the default CMAA2 pass, not FSR 1 (AA off is above bilinear). `--check` now gates FSR 1 with AA off and prints the default pipeline beside it.
+- gamescope stand-in failed with "no Wayland compositor" since 2026-12-20 (the CLI copies GAMESCOPE_WAYLAND_DISPLAY over WAYLAND_DISPLAY): the test passes the socket's full path.
+
 ## 2026-12-22: final confirmation after the merges: car usb under sudo, test fixes
 - `sudo apklayer car usb ...` used root's home and runtime directory (status said off, on found no daemon): it now takes the invoking user's (SUDO_UID), and the socket is the user's. `car usb on` returned 0 when the daemon refused the port: it now waits for the socket and prints the log otherwise.
 - Phone (haydn, click 0.5.22.7, CLI with the SUDO_UID change from a Parallels build): `on` refused (port held), `on --take`, `status`, `off` work; gadget and usb0 restored, no reset. The wait for the socket was not run.
