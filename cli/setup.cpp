@@ -45,6 +45,31 @@ void progress(double p) {
 }
 std::string readText(const std::string& path) { return readFile(path).value_or(""); }
 
+// `apklayer install <args>` in a process of its own, its output kept in the instance's setup.log: "" when it worked (or a newer version is
+// there), else its last line and the log's path, so a failed step says why on the screen (a die() in this process would end setup unsaid)
+std::string installLogged(const Layout& layout, const Instance& instance, const std::vector<std::string>& args) {
+    const std::string log = join(instance.logs(), "setup.log");
+    makeDirs(instance.logs());
+    const size_t before = readText(log).size();
+    Spawn s;
+    s.argv = {layout.cliBinary(), "--instance", instance.id, "install"};
+    s.argv.insert(s.argv.end(), args.begin(), args.end());
+    s.env = currentEnv();
+    s.logFile = log;
+    const int rc = runAndWait(s);
+    if (rc == 0 || rc == kInstallDowngrade) return "";
+    std::string said, last;  // apklayer's own word when it has one, else whatever came last (a JVM's or a tool's)
+    const std::string all = readText(log);
+    for (const std::string& line : split(all.substr(std::min(before, all.size())), '\n')) {
+        if (line.rfind("apklayer: ", 0) == 0) said = line.substr(10);
+        if (!trim(line).empty()) last = trim(line);
+    }
+    std::string why = !said.empty() ? said : !last.empty() ? last : "no message";
+    if (rc > 128) why += " (ended by signal " + std::to_string(rc - 128) + ")";
+    for (char& c : why) if (c == '\t') c = ' ';
+    return why + ". Log: " + log;
+}
+
 // the providers step's line: every domain is automatic unless chosen (cli/providers.cpp); on a Halium device, which are the device's own
 std::string providersDetail(const Layout& layout, const Instance& instance) {
     std::string device;
@@ -121,8 +146,9 @@ std::string installFromIndex(const Layout& layout, const Instance& inst, const s
         step(id, "running", "Downloading " + pkg);
         if (std::string e = manager::fetch(apk.url, apk.sha256, file, progress); !e.empty()) return e;
         step(id, "running", "Installing " + pkg);
-        installApp(layout, inst, {file});
+        std::string e = installLogged(layout, inst, {file});
         unlink(file.c_str());
+        if (!e.empty()) return e;
     }
     return "";
 }
@@ -254,15 +280,16 @@ int setupCommand(const Layout& layout, const Instance& instance, const std::vect
     const std::string record = join(layout.dataHome, "apklayer/system-apps.sha256");
     SystemApps apps = systemApps(join(root, "current/system-apps"), record);
     std::set<std::string> failed;
+    std::string why;  // the first failure's reason
     for (size_t i = 0; i < apps.changed.size(); i++) {
         const std::string& f = apps.changed[i].first;
         step("system-apps", "running", "Installing " + f + " (" + std::to_string(i + 1) + " of " + std::to_string(apps.changed.size()) + ")");
         progress(static_cast<double>(i) / apps.changed.size());
-        Spawn s;
-        s.argv = {layout.cliBinary(), "--instance", instance.id, "install", "--system", join(root, "current/system-apps/" + f)};
-        s.env = currentEnv();
-        int rc = runAndWait(s);
-        if (rc != 0 && rc != kInstallDowngrade) failed.insert(f);  // a downgrade: the user installed a newer one, theirs stays
+        // a downgrade is no failure: the user installed a newer one, theirs stays
+        if (std::string e = installLogged(layout, instance, {"--system", join(root, "current/system-apps/" + f)}); !e.empty()) {
+            failed.insert(f);
+            if (why.empty()) why = e;
+        }
     }
     std::string text, names;  // a failed APK is left out: tried again at the next setup
     for (const auto& [f, sum] : apps.all) {
@@ -272,7 +299,7 @@ int setupCommand(const Layout& layout, const Instance& instance, const std::vect
     makeDirs(dirName(record));
     writeFile(record, text);
     // the WebView provider's switch (Chromium's sandbox off) is the instance's own file, written at launch (cli/run.cpp): nothing for root
-    step("system-apps", failed.empty() ? "done" : "failed", !failed.empty() ? names : apps.changed.empty() ? "Installed" : std::to_string(apps.changed.size()) + " installed");
+    step("system-apps", failed.empty() ? "done" : "failed", !failed.empty() ? (failed.size() > 2 ? std::to_string(failed.size()) + " of " + std::to_string(apps.changed.size()) + " apps" : names) + ": " + why : apps.changed.empty() ? "Installed" : std::to_string(apps.changed.size()) + " installed");
     if (failed.empty() && first) {
         writeFile(marker, "1\n");
         // a phone: the instance always on (its stack and hub up from login, the spare ready), so no launch waits for them (~10 s of a cold start

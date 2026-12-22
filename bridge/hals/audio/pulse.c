@@ -1,8 +1,11 @@
 /* apklayer/audio.h over PulseAudio (libpulse-simple), for hosts that run PulseAudio and no PipeWire daemon (Ubuntu Touch, Halium phones).
  * Same contract as audio.c/capture.c: playback blocks in write (the server's buffer paces the HAL worker, kept at ~100 ms), the output
  * clock is frames written minus the server's reported latency; capture is a thread filling a ring of the last half second.
+ * The record stream connects at the first read, not at open: Android opens every input once at boot, and on Ubuntu Touch a record stream asks
+ * the user for the microphone (a prompt during setup, and a PulseAudio that aborts when the stream is gone before it is answered).
  * The audio domain's "pulse" backend (libapklayer-audio-pulse.so, probe.c): the exported functions are the same as the PipeWire one's. */
 #include <apklayer/audio.h>
+#include <apklayer/sound_server.h>
 #include <errno.h>
 #include <pthread.h>
 #include <pulse/error.h>
@@ -105,7 +108,9 @@ struct apklayer_capture {
     size_t cap, head, fill;  /* bytes */
     uint32_t stride;
     uint64_t read_frames;
-    bool stop, paused;
+    bool stop, paused, started, failed;
+    pa_sample_spec spec;
+    char *target;
 };
 
 static void *capture_thread(void *opaque) {
@@ -113,7 +118,16 @@ static void *capture_thread(void *opaque) {
     size_t chunk = 1024 * c->stride;
     uint8_t *buffer = malloc(chunk);
     int error = 0;
-    while (buffer && !c->stop) {
+    pa_buffer_attr attr = {.maxlength = (uint32_t)-1, .tlength = (uint32_t)-1, .prebuf = (uint32_t)-1, .minreq = (uint32_t)-1, .fragsize = 1024 * c->stride};
+    c->s = pa_simple_new(NULL, "apklayer", PA_STREAM_RECORD, c->target, "capture", &c->spec, NULL, &attr, &error);  /* waits for the user's answer */
+    if (!c->s) {
+        fprintf(stderr, "audio pulse: capture open: %s\n", pa_strerror(error));
+        pthread_mutex_lock(&c->lock);
+        c->failed = true;
+        pthread_cond_broadcast(&c->cond);
+        pthread_mutex_unlock(&c->lock);
+    }
+    while (buffer && c->s && !c->stop) {
         if (pa_simple_read(c->s, buffer, chunk, &error) < 0) break;
         pthread_mutex_lock(&c->lock);
         if (!c->paused) {
@@ -133,20 +147,18 @@ static void *capture_thread(void *opaque) {
 int apklayer_capture_open(const struct apklayer_audio_config *config, struct apklayer_capture **out) {
     if (!config || !out || !config->rate || !config->channels || config->channels > 32) return -EINVAL;
     *out = NULL;
-    pa_sample_spec ss = spec_of(config);
+    if (!apklayer_pulse_answers()) return -EIO;  /* no server: the HAL's silent input, as before */
     uint32_t stride = stride_of(config);
-    pa_buffer_attr attr = {.maxlength = (uint32_t)-1, .tlength = (uint32_t)-1, .prebuf = (uint32_t)-1, .minreq = (uint32_t)-1, .fragsize = 1024 * stride};
-    int error = 0;
-    pa_simple *s = pa_simple_new(NULL, "apklayer", PA_STREAM_RECORD, config->target, "capture", &ss, NULL, &attr, &error);
-    if (!s) { fprintf(stderr, "audio pulse: capture open: %s\n", pa_strerror(error)); return -EIO; }
     struct apklayer_capture *c = calloc(1, sizeof *c);
-    if (!c) { pa_simple_free(s); return -ENOMEM; }
-    c->s = s; c->stride = stride;
+    if (!c) return -ENOMEM;
+    c->stride = stride;
+    c->spec = spec_of(config);
+    c->target = config->target ? strdup(config->target) : NULL;
     c->cap = (config->rate / 2 + 1024) * stride;
     c->ring = malloc(c->cap);
     pthread_mutex_init(&c->lock, NULL);
     pthread_cond_init(&c->cond, NULL);
-    if (!c->ring || pthread_create(&c->thread, NULL, capture_thread, c)) { free(c->ring); pa_simple_free(s); free(c); return -ENOMEM; }
+    if (!c->ring) { free(c->target); free(c); return -ENOMEM; }
     *out = c;
     return 0;
 }
@@ -160,6 +172,8 @@ ssize_t apklayer_capture_read(struct apklayer_capture *c, void *pcm, size_t fram
     end.tv_nsec = (long)(t % 1000000000ull);
     size_t want = frames * c->stride, done = 0;
     pthread_mutex_lock(&c->lock);
+    if (!c->started && !c->paused) c->started = !pthread_create(&c->thread, NULL, capture_thread, c);
+    if (!c->started && !c->paused) c->failed = true;
     while (done < want) {
         if (c->fill) {
             size_t n = want - done < c->fill ? want - done : c->fill, first = c->cap - c->head < n ? c->cap - c->head : n;
@@ -168,11 +182,13 @@ ssize_t apklayer_capture_read(struct apklayer_capture *c, void *pcm, size_t fram
             c->head = (c->head + n) % c->cap; c->fill -= n; done += n;
             continue;
         }
+        if (c->failed) break;
         if (pthread_cond_timedwait(&c->cond, &c->lock, &end)) break;
     }
     c->read_frames += done / c->stride;
+    bool failed = c->failed;
     pthread_mutex_unlock(&c->lock);
-    return done ? (ssize_t)(done / c->stride) : -EAGAIN;
+    return done ? (ssize_t)(done / c->stride) : failed ? -EIO : -EAGAIN;
 }
 
 int apklayer_capture_position(struct apklayer_capture *c, struct apklayer_audio_position *out) {
@@ -188,8 +204,9 @@ int apklayer_capture_flush(struct apklayer_capture *c) { if (!c) return -EINVAL;
 void apklayer_capture_close(struct apklayer_capture *c) {
     if (!c) return;
     c->stop = true;
-    pthread_join(c->thread, NULL);  /* the reader returns within a fragment (the server keeps delivering) */
-    pa_simple_free(c->s);
+    if (c->started) pthread_join(c->thread, NULL);  /* the reader returns within a fragment (the server keeps delivering) */
+    if (c->s) pa_simple_free(c->s);
+    free(c->target);
     free(c->ring);
     free(c);
 }

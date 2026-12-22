@@ -1,6 +1,10 @@
 ## 2026-12-22: released v0.5.23 (runtime 0.5.23, prebuilts c145027e)
 - GitHub release with 42 files, releases.json updated; dry runs first caught the stale Nix pin and the Sailfish build.
 
+## 2026-12-22: setup failures say why; no microphone prompt at startup (Ubuntu Touch)
+- A failed setup step showed only APK file names (System apps) or nothing (F-Droid: an error ended setup inside its own process). Both now run `apklayer install` with its output in the instance's `setup.log` (kept out of the stack's log rotation); the step carries the last error and the manager shows it in full. Checked on x86 with one system APK corrupted.
+- The PulseAudio backend connected a record stream when Android opened its inputs at boot: Ubuntu Touch asked "Apklayer wants to record audio" during setup, and its PulseAudio aborted on the unanswered request. The stream now connects at the first read (checked with `pactl`; not yet on a phone).
+
 ## 2026-12-22: PR #17 merged: the Bluetooth helper is the hub's only
 - A sandboxed app could run `portal helper bluez.py` and skip the Bluetooth permission check; apklayerd now refuses it, and drops stale `APKLAYER_PEER_*` variables. Fixed on merge: the PR used C++20 `erase_if` (did not compile), and an apklayerd's own stale variables were not dropped.
 - MacBook (private X server): sandbox-shield (plain, `STORE=1`, `CHAIN=1`), `sandbox.sh` and `bluetooth.sh` pass.

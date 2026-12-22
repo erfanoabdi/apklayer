@@ -431,8 +431,8 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
         // they pile up, one file per launch (hundreds in the owner's default instance in a day)
         if ((f.rfind("vdisplay-", 0) == 0 || f.rfind("shell-", 0) == 0) && f.size() > 6 && f.substr(f.size() - 6) == ".log.1") unlink(join(inst.logs(), f).c_str());
     for (const std::string& f : listDir(inst.logs()))
-        // the previous stack's logs become <name>.log.1: a service that crashed (and ended that stack) keeps its reason; stack.log is this daemon's own stderr, already open
-        if (f.size() > 4 && f.substr(f.size() - 4) == ".log" && f != "stack.log") rename(join(inst.logs(), f).c_str(), join(inst.logs(), f + ".1").c_str());
+        // the previous stack's logs become <name>.log.1: a service that crashed (and ended that stack) keeps its reason; stack.log is this daemon's own stderr, already open; setup.log a setup's, which starts stacks while writing it
+        if (f.size() > 4 && f.substr(f.size() - 4) == ".log" && f != "stack.log" && f != "setup.log") rename(join(inst.logs(), f).c_str(), join(inst.logs(), f + ".1").c_str());
 
 
     // a fresh property store per stack (ro.* is write-once); ensureStack already made it when a client waits on the ready property

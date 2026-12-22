@@ -50,6 +50,10 @@ export component FirstRunPage {
                     }
                 }
                 // outside the card: a wrapped text inside it does not grow the card (its height is measured unwrapped)
+                // a failed step's whole reason (its row has room for one line)
+                if Backend.setup-failure != "" : VerticalLayout {
+                    MaterialText { wrap: word-wrap; style: MaterialTypography.body_medium; color: MaterialPalette.error; text: Backend.setup-failure; }
+                }
                 if Backend.setup-steps.length > 0 && Backend.setup-steps[0].state != "Done" : VerticalLayout {
                     spacing: MaterialStyleMetrics.spacing_8;
                     MaterialText {

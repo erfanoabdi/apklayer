@@ -41,6 +41,7 @@ export global Backend {
     in property <bool> setup-running;
     in property <bool> setup-done;
     in property <float> setup-progress;    // of the running step: 0..1, negative while its size is unknown
+    in property <string> setup-failure;  // what a failed step said, in full
     callback setup-start(string, bool);  // Google's services ("microg", "gapps" or ""), with F-Droid
     callback setup-finish();
     // the Apps page's add-ons: the first run's optional apps at any time (`apklayer setup --microg|--gapps|--fdroid`, uninstall to remove)

@@ -199,6 +199,13 @@ void Setup::runSetup(Cli cli, std::string google, bool fdroid) {
     if (fdroid) flags.push_back("--fdroid");
     int status = runCliSetup(cli, flags, [&](const std::string& id, const std::string& state, const std::string& detail) {
         if (id == "webview") return;  // no row of its own
+        if (state == "failed") post([this, id, detail] {
+            auto& b = ui_->global<Backend>();
+            std::string all(b.get_setup_failure());
+            for (size_t i = 0; i < steps_->row_count(); i++)
+                if (auto row = steps_->row_data(i); row && std::string(row->id) == id) all += (all.empty() ? "" : "\n\n") + std::string(row->title) + " failed: " + detail;
+            b.set_setup_failure(slint::SharedString(all));
+        });
         stepLater(id == "providers" ? "instance" : id, state == "done" || state == "skipped" ? "Done" : state == "failed" ? "Failed" : "", state == "failed" ? sentence(detail) : detail, state == "running");
     }, progress);
     post([this, ok = status == 0] { auto& b = ui_->global<Backend>(); b.set_setup_running(false); b.set_setup_done(ok); refresh_(); });
@@ -215,6 +222,7 @@ void Setup::wire() {
         if (google == "gapps") steps_->push_back(SetupStep{"gapps", "Google Play", "Play services and Play Store (LiteGapps)", "", false});
         if (fdroid) steps_->push_back(SetupStep{"fdroid", "F-Droid", "From f-droid.org", "", false});
         b.set_setup_running(true);
+        b.set_setup_failure("");
         std::thread([this, cli = cli_, google, fdroid] { runSetup(cli, google, fdroid); }).detach();
     });
     b.on_setup_finish([this] {
