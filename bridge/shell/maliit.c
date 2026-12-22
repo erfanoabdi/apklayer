@@ -53,6 +53,7 @@ static int32_t qt_to_android(int32_t key)
     }
 }
 
+static char *composing;  /* the keyboard's current preedit */
 static struct window *area_win;  /* the slide-in's latest height waits for area_tick in this window */
 static int area_h, area_armed;
 
@@ -119,10 +120,13 @@ static void method_call(GDBusConnection *c, const gchar *sender, const gchar *pa
         int before = len > 0 && start < 0 ? -start : 0, after = len > 0 && start + len > 0 ? start + len : 0;
         if (before > len) before = len;
         text_input_send(mwin, before, after, text, "");
+        g_clear_pointer(&composing, g_free);
     } else if (!strcmp(method, "updatePreedit")) {
         const gchar *text;
         g_variant_get(p, "(&sa(iii)iii)", &text, NULL, NULL, NULL, NULL);
         text_input_send(mwin, 0, 0, "", text);
+        g_free(composing);
+        composing = g_strdup(text);
     } else if (!strcmp(method, "keyEvent")) {
         gint32 type, key, mods, count;
         const gchar *text;
@@ -235,6 +239,16 @@ void maliit_enable(struct window *w, int enable)
     if (!enable) { mwin = NULL; if (area_win == w) area_win = NULL; }  /* 4: the field keeps focus, its next showSoftInput (2) sends its state again */
     hidden = enable == 4;
     if (debug_input) fprintf(stderr, "[shell] host keyboard %s\n", show ? "shown" : enable ? "hidden, field kept" : "hidden");
+}
+
+/* the compositor put another app up: the keyboard goes, and nothing it still sends reaches the field (its hide clears the composing word) */
+void maliit_away(struct window *w)
+{
+    if (mwin != w) return;
+    if (composing && *composing) text_input_send(w, 0, 0, composing, "");  /* kept, or the next word typed replaces it */
+    g_clear_pointer(&composing, g_free);
+    maliit_enable(w, 4);
+    mwin = NULL;
 }
 
 void maliit_surrounding(struct window *w, int cur, int anc, const char *text, size_t len)

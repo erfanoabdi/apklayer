@@ -696,6 +696,8 @@ bool writePng(const std::string& path, const slint::SharedPixelBuffer<slint::Rgb
 static void lomiriScale() {
     const char* grid = getenv("GRID_UNIT_PX");
     double scale = grid ? atof(grid) / 8 : 0;
+    // the GL renderer (libhybris EGL on Halium) draws no frame after a turn of the phone and the window stays at its old size; SLINT_BACKEND wins
+    if (grid) setenv("SLINT_BACKEND", "winit-software", 0);
     if (getenv("SLINT_SCALE_FACTOR") || scale <= 1) return;
     char text[32];
     snprintf(text, sizeof text, "%.3f", scale);

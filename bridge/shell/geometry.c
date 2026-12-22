@@ -220,6 +220,7 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t cw, int32_t c
     if (activated) w->minimized = w->suspend_min = 0;
     suspend_state(w, suspended, activated);
     if (active_changed && debug_input) fprintf(stderr, "[shell] \"%s\" %s\n", w->title, activated ? "activated" : "deactivated");
+    if (active_changed && !activated && !text_mgr) maliit_away(w);  /* Lomiri: or the keyboard stays and types into us unseen */
     if (w->configured && (active_changed || was_min != w->minimized)) send_state(w);
 }
 static void top_bounds(void *d, struct xdg_toplevel *t, int32_t bw, int32_t bh)
