@@ -4,6 +4,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <poll.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -27,10 +28,24 @@ void haliumEnvDefaults(Env& env, const Layout& layout) {
     if (exists(socket)) env["PULSE_SERVER"] = "unix:" + socket;
 }
 
+// Lomiri runs the program again only once it holds no card of the app, so an earlier drawer launch (one with its own shell) that still runs then
+// was just closed and is ending, which took 2.4 s on haydn. Handed over to it, the new launch exited and both were gone (2026-12-22).
+static bool closedLaunchEnded(const Layout& l, const std::string& launcher) {
+    if (!exists(join(l.runtimeHome, "apklayer/shell-" + launcher + ".sock"))) return false;  // started otherwise (hub, terminal): Lomiri has no card of it
+    int fd = pidfdOpen(atoi(launcher.c_str()));
+    if (fd < 0) return false;
+    pollfd p{fd, POLLIN, 0};
+    int n;
+    while ((n = poll(&p, 1, 10000)) < 0 && errno == EINTR) {}
+    close(fd);
+    return n > 0;
+}
+
 void startLomiriAppShell(const Layout& l, const std::string& id, const std::string& package) {
     if (getenvOr("APP_ID", "").empty() || !getenvOr("APKLAYER_APP_SHELL", "").empty() || currentUnit().rfind("lomiri-app-launch--", 0) != 0) return;
     Instance inst = Instance::open(l, id);
-    if (!package.empty() && !windowLaunch(l, inst, package).empty()) return;  // a running app: `run` hands the launch to it (cli/run.cpp relaunch), a new shell would only idle
+    // a running app: `run` hands the launch to it (cli/run.cpp relaunch), a new shell would only idle
+    if (std::string running = package.empty() ? "" : windowLaunch(l, inst, package); !running.empty() && !closedLaunchEnded(l, running)) return;
     std::string socket = join(l.runtimeHome, "apklayer/shell-" + std::to_string(getpid()) + ".sock");  // the pid stays through enterOwnUnit
     makeDirs(dirName(socket));
     Spawn shell;

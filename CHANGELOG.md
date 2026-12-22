@@ -1,3 +1,7 @@
+## 2026-12-22: Ubuntu Touch: closing an app and opening it again at once left nothing running
+- The closed launch takes about 2.4 s to end (closed while loading). A new drawer launch found its record, handed itself to it (`activate ... no such window`) and exited; then the old one ended. It now waits for the earlier drawer launch to end and starts normally (`cli/halium.cpp`).
+- haydn, `lomiri-app-launch`, Alt+F4 1-5 s into the start, reopened 0.1-0.3 s later: 11 of 11 end with the app running (before: the first such try left nothing).
+
 ## 2026-12-22: Ubuntu Touch: screen off while an app loads left it stuck for good
 - The drawer launch's window shell lives in Lomiri's app unit; Lomiri SIGSTOPs it at screen off and does not resume an app it stopped while still starting: splash for good, the card ignores close, the icon only returns to it. The launch's parent process now resumes its shell whenever it is stopped (`cli/halium.cpp`).
 - haydn, screen off 2, 3.5 and 5 s into an F-Droid start: before, stuck every time (shell state T); after, loads all three times.
