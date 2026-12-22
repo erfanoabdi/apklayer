@@ -338,9 +338,9 @@ static int device_make(zfg *z, VkPhysicalDevice pd, const zfg_buf *probe)
     // back part of the quality: Adreno 732 3.73 -> 2.83 ms GPU a picture; the game footage 15.33 -> 15.44, 24.05 -> 24.21, 30.18 -> 30.40 (30, 15, 10 fps)
     if (!z->discrete) { ci.flow_max_width = 480; ci.flow_coarse_stride = 6; }
     // Where ZeroFG's two warped samples disagree, the neighbours' midpoint motions compete (the light form: 4 at 12 px and zero; at 15 fps 24.05 -> 23.68,
-    // sharper): +0.12 ms a 1280x720 picture on the RTX 5060 Ti (0.16 -> 0.28; the full form (2) more for about the same), 2.1 -> 2.9 on mp100's Vega 8. Off:
-    // in the hybrid (the dedicated-GPU default) they are worth 0.2-0.4 % of the score
-    ci.final_candidates = 0;
+    // sharper): +0.12 ms a 1280x720 picture on the RTX 5060 Ti (0.16 -> 0.28; the full form (2) more for about the same), 2.1 -> 2.9 on mp100's Vega 8. Off
+    // for ReallyZero: in the hybrid (the dedicated-GPU default) they are worth 0.2-0.4 % of the score. On for Zero, the quality choice, on a dedicated GPU
+    ci.final_candidates = z->discrete && z->mode == 0 ? 1 : 0;
     if (const char *fe = getenv("APKLAYER_FRAMEGEN_ZFG_CAND")) ci.final_candidates = (uint32_t)atoi(fe);  // 0 off (upstream's), 1 light, 2 full: a test knob
     // The halo disguise costs 0.2-0.3 ms a 1280x720 picture on the Adreno 732 and brings nothing in the footage bench (base/g4/g6 15.333/24.053/30.183
     // with it, 15.327/24.041/30.170 without): dedicated GPUs only
