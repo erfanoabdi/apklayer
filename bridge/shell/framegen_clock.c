@@ -8,7 +8,13 @@
 #include <time.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
+#if __has_include(<linux/sync_file.h>)
 #include <linux/sync_file.h>
+#else  /* Sailfish's kernel headers lack it: the kernel's interface (4.7), as in that header; a kernel without it fails the ioctl and the fence is watched */
+struct sync_fence_info { char obj_name[32], driver_name[32]; int32_t status; uint32_t flags; uint64_t timestamp_ns; };
+struct sync_file_info { char name[32]; int32_t status; uint32_t flags, num_fences, pad; uint64_t sync_fence_info; };
+#define SYNC_IOC_FILE_INFO _IOWR('>', 4, struct sync_file_info)
+#endif
 #include "framegen_int.h"
 
 #ifdef HAVE_SHARPEN
