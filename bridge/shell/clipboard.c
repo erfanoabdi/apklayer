@@ -150,7 +150,20 @@ static int start_stage(int st)
 
 void clipboard_push(struct window *w)
 {
-    if (!w || !cur_offer || incoming.drop) return;  /* a drop is being read: pushed after it */
+    if (!w || incoming.drop) return;  /* a drop is being read: pushed after it */
+    static char hub[MAX_CLIP];
+    size_t hl = lomiri_clip_text(hub, sizeof hub);
+    if (hl) {  /* copied in a Lomiri app: newer than any selection Mir still has */
+        struct client *c = W_TARGET(w);
+        cancel_read();
+        if (c->fd >= 0 && (!c->last_clipboard || c->last_clipboard_len != hl || memcmp(c->last_clipboard, hub, hl))) {
+            send_bytes(c, MSG_CLIPBOARD, hub, hl);
+            remember(c, hub, hl);
+            c->last_rich_sig = 0;
+        }
+        return;
+    }
+    if (!cur_offer) return;
     struct offer_info *info = wl_data_offer_get_user_data(cur_offer);
     if (!info || !(info->text || info->html || info->image || info->uris)) return;
     cancel_read();
@@ -460,6 +473,7 @@ void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, si
     struct source_clip *src = (data_dev && data_mgr && (tlen || html || img || uris)) ? calloc(1, sizeof *src) : NULL;
     if (html || img || uris) c->last_rich_sig = sig;  /* suppress an echo to the source JVM only */
     else { c->last_rich_sig = 0; if (tlen) remember(c, text, tlen); }
+    lomiri_clip_publish(text, tlen, html, n[1], img, n[2], img_mime);
     if (!src || (old && old->sig == sig)) {
         free(src); free(text); free(html); free(img); free(uris);
         if (files_dir) clip_rmdir(files_dir);
