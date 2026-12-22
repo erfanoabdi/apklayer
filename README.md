@@ -31,7 +31,7 @@ apklayer-shell ──> one Wayland window per app                               
 | Package | For |
 |---|---|
 | deb (noble, trixie, resolute; arm64, amd64) | Ubuntu, Debian |
-| RPM (Fedora 43, 44, 45; x86_64, aarch64) | Fedora |
+| RPM (Fedora 44, 45, Rawhide; x86_64, aarch64) | Fedora |
 | `.pkg.tar.zst` (x86_64) | Arch Linux |
 | click | Ubuntu Touch 24.04 phones (no root, survives OTA updates) |
 | RPM (aarch64) | Sailfish OS phones |

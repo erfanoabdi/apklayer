@@ -111,32 +111,6 @@ std::string compositorModifiers(const Layout& l) {
     return mods;
 }
 
-bool compositorIntegrated(const Layout& l) {
-    // true when the machine has no dedicated GPU (every Vulkan device integrated): the shell's APKLAYER_SHELL_QUERY=devtype on --compositor-gpu
-    // (feedback.c). The cheap upscaler (SGSR 1, render-filter fast) is the default there, FSR 1 otherwise (cli/run.cpp). Cached per compositor like
-    // the modifiers; a failed or old-shell query (empty, or a word we do not know) is not cached and reads as not-integrated, so FSR 1 keeps
-    std::string key = compositorKey(l);
-    if (key.empty()) return false;
-    std::string cache = join(l.runtimeHome, "apklayer-compositor-devtype");
-    if (auto cached = readFile(cache)) {
-        std::vector<std::string> lines = split(*cached, '\n');
-        if (lines.size() >= 2 && lines[0] == key) return trim(lines[1]) == "integrated";
-    }
-    std::string dt;
-    if (isExecutable(l.shellBinary())) {
-        Spawn q;
-        q.argv = {l.shellBinary(), "--compositor-gpu"};
-        q.env = currentEnv();
-        q.env["APKLAYER_SHELL_QUERY"] = "devtype";
-        q.dieWithParent = true;
-        int status = 0;
-        dt = trim(runCapture(q, &status));
-        if (status != 0 || (dt != "integrated" && dt != "discrete" && dt != "other")) dt.clear();
-    }
-    if (!dt.empty()) writeFile(cache, key + "\n" + dt + "\n");
-    return dt == "integrated";
-}
-
 std::vector<Gpu> listGpus(const Layout& l) {
     std::vector<Gpu> gpus;
     std::string compositor = compositorDevice(l);

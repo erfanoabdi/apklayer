@@ -107,9 +107,9 @@ static GLuint compile(GLenum type, const char *src)
     return s;
 }
 
-static GLuint program(const char *fs)
+static GLuint program_vs(const char *vs, const char *fs)
 {
-    GLuint v = compile(GL_VERTEX_SHADER, VS), f = compile(GL_FRAGMENT_SHADER, fs), p = 0;
+    GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs), p = 0;
     if (v && f) {
         p = glCreateProgram();
         glAttachShader(p, v);
@@ -124,6 +124,8 @@ static GLuint program(const char *fs)
     if (f) glDeleteShader(f);
     return p;
 }
+
+static GLuint program(const char *fs) { return program_vs(VS, fs); }
 
 /* EASU / RCAS with their 16 bit math (mediump, sharpen_fsr.h) or, hp, the same in highp (APKLAYER_SHARPEN_FP16=0); 2d: reading a plain 2D texture (the external-image
  * extension line dropped and the sampler type changed) */
@@ -235,6 +237,38 @@ static void bind_external(struct sharpen *s, GLuint tex, EGLImage image)
     s->image_target(GL_TEXTURE_EXTERNAL_OES, (GLeglImageOES)image);
 }
 
+/* the bound framebuffer's old picture is not needed: a tiling GPU (Adreno, Mali) need not load it before a pass that draws every pixel */
+void sh_discard(struct sharpen *s)
+{
+    static const GLenum c0 = GL_COLOR_ATTACHMENT0;
+    if (s->discard) s->discard(GL_FRAMEBUFFER, 1, &c0);
+}
+
+/* render-sharpness (RCAS's 0..1: off 0, low 0.5, medium 0.87, high 1) as SGSR 1's EdgeSharpness 1..2: medium is the reference's default 2.0, its most */
+float sh_sgsr_sharpness(float v) { v /= 0.87f; return 1.0f + (v < 0 ? 0 : v > 1 ? 1 : v); }
+
+/* binds app buffer buf for SGSR 1 and returns the program that reads it: textureGather where the image can be a plain 2D texture (not a modifier the
+ * driver takes as external only), else the external one */
+GLuint sh_fast_bind(struct sharpen *s, int buf)
+{
+    if (s->fast31_prog && !s->in[buf].tex2d && !s->in[buf].no2d) {
+        while (glGetError() != GL_NO_ERROR) {}
+        glGenTextures(1, &s->in[buf].tex2d);
+        glBindTexture(GL_TEXTURE_2D, s->in[buf].tex2d);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        s->image_target(GL_TEXTURE_2D, (GLeglImageOES)s->in[buf].image);
+        if (glGetError() != GL_NO_ERROR) { glDeleteTextures(1, &s->in[buf].tex2d); s->in[buf].tex2d = 0; s->in[buf].no2d = 1; }
+        static int said;
+        if (!said++) fprintf(stderr, "[sharpen] SGSR 1 reads the app's buffer %s\n", s->in[buf].tex2d ? "with textureGather" : "as an external image (point fetches)");
+    }
+    if (s->fast31_prog && s->in[buf].tex2d) { glBindTexture(GL_TEXTURE_2D, s->in[buf].tex2d); return s->fast31_prog; }
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, s->in[buf].tex);
+    return s->fast_prog;
+}
+
 /* The slow part (device probe with a sample buffer, context, shaders), callable from a helper thread; the context is left unbound, the next call
  * on any thread binds it. */
 int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, const int *fds, const uint32_t *strides, const uint32_t *offsets, uint64_t mod)
@@ -268,6 +302,9 @@ int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, con
         s->zcas_prog = program(FS_ZCAS);  /* 0 if it does not build: ZeroFG's picture goes into the slot unsharpened */
 #endif
         s->fast_prog = program(FS_FAST);  /* 0 if it does not build: FSR 1 runs */
+        { const char *v = (const char *)glGetString(GL_VERSION), *g = getenv("APKLAYER_SHARPEN_GATHER"); int ma = 0, mi = 0;  /* APKLAYER_SHARPEN_GATHER=0: FS_FAST only (a test knob) */
+          if (v && sscanf(v, "OpenGL ES %d.%d", &ma, &mi) == 2 && ma * 10 + mi >= 31 && !(g && !strcmp(g, "0"))) s->fast31_prog = program_vs(VS_FAST31, FS_FAST31);
+          s->discard = ma >= 3 ? (void *)eglGetProcAddress("glInvalidateFramebuffer") : strstr((const char *)glGetString(GL_EXTENSIONS), "GL_EXT_discard_framebuffer") ? (void *)eglGetProcAddress("glDiscardFramebufferEXT") : NULL; }
         s->fast2d_prog = program_2d(FS_FAST);  /* the same on frame generation's picture at the game's size (sharpen_fg.c) */
         s->mix_prog = program(FS_MIX);  /* framegen's blends; 0 if one does not build, framegen_impl just declines then */
         s->mix2d_prog = program(FS_MIX2D);
@@ -316,6 +353,7 @@ static void forget_impl(struct sharpen *s, int buf)
 #endif
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
     glDeleteTextures(1, &s->in[buf].tex);
+    if (s->in[buf].tex2d) glDeleteTextures(1, &s->in[buf].tex2d);
     s->destroy_image(s->dpy, s->in[buf].image);
     memset(&s->in[buf], 0, sizeof s->in[buf]);
 }
@@ -783,13 +821,13 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
         glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
         glViewport(0, 0, ow, oh);
         glDisable(GL_BLEND);
-        glUseProgram(s->fast_prog);
+        sh_discard(s);
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_EXTERNAL_OES, s->in[buf].tex);
-        glUniform1i(glGetUniformLocation(s->fast_prog, "tex"), 0);
-        glUniform2f(glGetUniformLocation(s->fast_prog, "src"), (float)s->in[buf].w, (float)s->in[buf].h);
-        glUniform2f(glGetUniformLocation(s->fast_prog, "px"), 1.0f / (float)ow, 1.0f / (float)oh);
-        glUniform1f(glGetUniformLocation(s->fast_prog, "sharp"), sharpness < 0 ? 0 : sharpness > 1 ? 1 : sharpness);
+        GLuint fp = sh_fast_bind(s, buf);
+        glUseProgram(fp);
+        glUniform1i(glGetUniformLocation(fp, "tex"), 0);
+        glUniform2f(glGetUniformLocation(fp, "src"), (float)s->in[buf].w, (float)s->in[buf].h);
+        glUniform1f(glGetUniformLocation(fp, "sharp"), sh_sgsr_sharpness(sharpness));
         glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);

@@ -76,9 +76,10 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
      * 2236x936: 0.69 ms of GPU a picture against 0.31), off on an integrated one (our pass alone takes ~3 ms on mp100's Vega 8, its budget is 3.3) */
     float hyb = s->zfg_hybw;
     if (hyb < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_HYBRID"); hyb = e && *e ? (float)atof(e) : zfg_discrete(s->zfg) ? 0.5f : 0.0f; hyb = hyb < 0 ? 0 : hyb > 1 ? 1 : hyb; s->zfg_hybw = hyb; }
-    static float amt_env = -2;  /* APKLAYER_FRAMEGEN_ZFG_SHARP; default 0.6 alone, 0.5 with the hybrid (whose average is sharper: the same 0.95-0.96 of the real frames' detail) */
+    static float amt_env = -2;  /* APKLAYER_FRAMEGEN_ZFG_SHARP=0..1: CAS on the generated picture. Default 0, none (owner, 2026-12-22): without the hybrid the pass is skipped and ZeroFG
+                                  * draws into the slot itself. 0.6 (0.5 with the hybrid) was the default before: 0.95-0.98 of the real frames' detail */
     if (amt_env < -1) { const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_SHARP"); amt_env = e && *e ? (float)atof(e) : -1; }
-    float amt = amt_env >= 0 ? (amt_env > 1 ? 1 : amt_env) : hyb > 0 ? 0.5f : 0.6f;
+    float amt = amt_env > 0 ? (amt_env > 1 ? 1 : amt_env) : 0.0f;
     int cas = (amt > 0 || hyb > 0) && s->zcas_prog && s->create_sync && s->wait_sync && za.w == zb.w && za.h == zb.h;
     if (cas && (!s->zmid.bo || s->zmid.w != za.w || s->zmid.h != za.h)) {
         if (sh_slot_make(s, &s->zmid, za.w, za.h) < 0) { sh_slot_free(s, &s->zmid); cas = 0; }
@@ -297,12 +298,13 @@ int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int ow
  * is an app buffer (external) or gmid (2D), sampled as the filter samples the app's buffer (bilinear, clamped): the same pixels as filtering a frame. */
 static void up_pass(struct sharpen *s, int kind, GLenum tgt, GLuint tex, int sw, int sh, struct slot *o, int ow, int oh, float sharp)
 {
-    GLuint prog = kind == 1 ? (tgt == GL_TEXTURE_2D ? s->fast2d_prog : s->fast_prog) : (tgt == GL_TEXTURE_2D ? s->up2d_prog : s->up_prog);
+    GLuint prog = kind == 1 ? (tgt == GL_TEXTURE_2D ? (s->fast31_prog ? s->fast31_prog : s->fast2d_prog) : s->fast_prog) : (tgt == GL_TEXTURE_2D ? s->up2d_prog : s->up_prog);
     glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
     glDisable(GL_BLEND);
     glBindFramebuffer(GL_FRAMEBUFFER, kind == 1 ? o->fbo : sh_mid_ensure(s, ow, oh));
+    sh_discard(s);
     glViewport(0, 0, ow, oh);
     glUseProgram(prog);
     glActiveTexture(GL_TEXTURE0);
@@ -315,7 +317,7 @@ static void up_pass(struct sharpen *s, int kind, GLenum tgt, GLuint tex, int sw,
     }
     glUniform1i(glGetUniformLocation(prog, "tex"), 0);
     glUniform2f(glGetUniformLocation(prog, "src"), (float)sw, (float)sh);
-    if (kind == 1) glUniform1f(glGetUniformLocation(prog, "sharp"), sharp);
+    if (kind == 1) glUniform1f(glGetUniformLocation(prog, "sharp"), sh_sgsr_sharpness(sharp));
     else glUniform1f(glGetUniformLocation(prog, "down"), 0.0f);
     sh_draw();
     if (kind == 1) return;
@@ -353,7 +355,8 @@ static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int
     sharp = sharp < 0 ? 0 : sharp > 1 ? 1 : sharp;
     if (a == b || t <= 0.0f || t >= 1.0f) {  /* a real frame: the filter on the app's buffer itself, as the filter alone draws it */
         gt_begin(&s->up_time);
-        up_pass(s, kind, GL_TEXTURE_EXTERNAL_OES, s->in[t <= 0.0f && a != b ? a : b].tex, gw, gh, o, ow, oh, sharp);
+        int buf = t <= 0.0f && a != b ? a : b, plain = kind == 1 && sh_fast_bind(s, buf) != s->fast_prog;
+        up_pass(s, kind, plain ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES, plain ? s->in[buf].tex2d : s->in[buf].tex, gw, gh, o, ow, oh, sharp);
         gt_end(&s->up_time);
     } else {
         if ((!s->gmid.bo || s->gmid.w != gw || s->gmid.h != gh) && (sh_slot_free(s, &s->gmid), sh_slot_make(s, &s->gmid, gw, gh) < 0)) { sh_slot_free(s, &s->gmid); return -1; }
