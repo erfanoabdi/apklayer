@@ -86,6 +86,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - arm32 apps on x86_64 (docs/ARM32.md): JNI, GL, Vulkan, sound, codec, camera, touch, keyboard and Back work (group arm32-input, Intel and AMD), NativeActivity and host name lookup too (runtime 0.5.19, in the prebuilts, not released yet: 0.5.18 lacks them); open: gamepads, large video.
 - Two builds on one machine delete each other's AOT cache, and it is not made again (CHANGELOG 2026-12-15).
 - Ubuntu Touch manager: after a turn the last pixel row can keep the old frame (Slint paints 1016 of 1017 px at scale 2.625; a resize nudge broke the start maximized).
+- Ubuntu Touch manager: the first launch after a click install can come up unmaximized (1024x720 dp, wider than the screen); the next launch is right.
 - The manager's text fields have no system clipboard on Lomiri (nor GNOME): Slint 1.18 uses wl-clipboard-rs, which needs a data-control protocol.
 - Ubuntu Touch: HTML and images copied in a UT app reach Android apps as text only.
 - Ubuntu Touch: the manager says "No apps installed" while the list loads.
