@@ -42,7 +42,8 @@ else:
   comp = subprocess.Popen(DOCKER + ['exec', '-u', str(UID), '-e', 'XDG_RUNTIME_DIR=' + RT, '-e', 'WAYLAND_DISPLAY=wayland-0', 'gm-gamescope', 'weston', '--backend=wayland',
                                   '--renderer=pixman', '--socket=' + SOCKET, '--width=%d' % W, '--height=%d' % H, '--shell=kiosk', '--no-config'],
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-env = dict(instance.ENV, WAYLAND_DISPLAY=RT + '/' + SOCKET, GAMESCOPE_WAYLAND_DISPLAY=SOCKET, XDG_SESSION_TYPE='wayland')
+# absolute: the CLI copies GAMESCOPE_WAYLAND_DISPLAY over WAYLAND_DISPLAY, and the instance's XDG_RUNTIME_DIR is not the one with the socket
+env = dict(instance.ENV, WAYLAND_DISPLAY=RT + '/' + SOCKET, GAMESCOPE_WAYLAND_DISPLAY=RT + '/' + SOCKET, XDG_SESSION_TYPE='wayland')
 env['APKLAYER_JOPTS'] = '-Dapklayer.runms=25000'
 log = instance.STATE / 'shell.log'
 log.unlink(missing_ok=True)
