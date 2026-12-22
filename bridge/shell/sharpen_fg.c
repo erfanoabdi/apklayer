@@ -298,12 +298,13 @@ int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int ow
  * is an app buffer (external) or gmid (2D), sampled as the filter samples the app's buffer (bilinear, clamped): the same pixels as filtering a frame. */
 static void up_pass(struct sharpen *s, int kind, GLenum tgt, GLuint tex, int sw, int sh, struct slot *o, int ow, int oh, float sharp)
 {
-    GLuint prog = kind == 1 ? (tgt == GL_TEXTURE_2D ? s->fast2d_prog : s->fast_prog) : (tgt == GL_TEXTURE_2D ? s->up2d_prog : s->up_prog);
+    GLuint prog = kind == 1 ? (tgt == GL_TEXTURE_2D ? (s->fast31_prog ? s->fast31_prog : s->fast2d_prog) : s->fast_prog) : (tgt == GL_TEXTURE_2D ? s->up2d_prog : s->up_prog);
     glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
     glDisable(GL_BLEND);
     glBindFramebuffer(GL_FRAMEBUFFER, kind == 1 ? o->fbo : sh_mid_ensure(s, ow, oh));
+    sh_discard(s);
     glViewport(0, 0, ow, oh);
     glUseProgram(prog);
     glActiveTexture(GL_TEXTURE0);
@@ -354,7 +355,8 @@ static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int
     sharp = sharp < 0 ? 0 : sharp > 1 ? 1 : sharp;
     if (a == b || t <= 0.0f || t >= 1.0f) {  /* a real frame: the filter on the app's buffer itself, as the filter alone draws it */
         gt_begin(&s->up_time);
-        up_pass(s, kind, GL_TEXTURE_EXTERNAL_OES, s->in[t <= 0.0f && a != b ? a : b].tex, gw, gh, o, ow, oh, sharp);
+        int buf = t <= 0.0f && a != b ? a : b, plain = kind == 1 && sh_fast_bind(s, buf) != s->fast_prog;
+        up_pass(s, kind, plain ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES, plain ? s->in[buf].tex2d : s->in[buf].tex, gw, gh, o, ow, oh, sharp);
         gt_end(&s->up_time);
     } else {
         if ((!s->gmid.bo || s->gmid.w != gw || s->gmid.h != gh) && (sh_slot_free(s, &s->gmid), sh_slot_make(s, &s->gmid, gw, gh) < 0)) { sh_slot_free(s, &s->gmid); return -1; }

@@ -45,7 +45,7 @@ struct sharpen {
     PFNEGLCREATESYNCKHRPROC create_sync;      /* native fences: wait for the GPU asleep in poll(), glFinish spins a CPU core on NVIDIA */
     PFNEGLDESTROYSYNCKHRPROC destroy_sync;
     PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_fence;
-    struct { EGLImage image; GLuint tex; int w, h; uint32_t fourcc; } in[BUFS];
+    struct { EGLImage image; GLuint tex; int w, h; uint32_t fourcc; GLuint tex2d; int no2d; } in[BUFS];  /* tex2d: the image as a plain 2D texture (sh_fast_bind), no2d: refused */
 #ifdef HAVE_SHARPEN_ZFG
     struct zfg_buf zin[BUFS];                     /* the app buffers as ZeroFG imports them (one plane; fd -1: none) */
     struct zfg *zfg; int zfg_tried, zfg_fail;     /* frame generation by ZeroFG (sharpen_zfg.h); NULL: our motion pass */
@@ -104,6 +104,8 @@ struct sharpen {
     int pend_timed, pend_fresh, pend_iw, pend_ih, pend_ow, pend_oh;
     /* frame generation at the game's size (sharpen_fg.c, framegen_up_render_async; apklayer patch) */
     struct slot gmid;                             /* the picture at the app buffers' size, before the filter upscales it into the output slot */
+    GLuint fast31_prog;                           /* FS_FAST31: the same with textureGather (ES 3.1, a GL_TEXTURE_2D); 0: the two above and below */
+    void (*discard)(GLenum, GLsizei, const GLenum *);  /* glDiscardFramebufferEXT / glInvalidateFramebuffer, or NULL (sh_discard) */
     GLuint fast2d_prog;                           /* FS_FAST reading a GL_TEXTURE_2D (gmid) */
     struct gtimer up_time;                        /* the upscale pass's GPU time (framegen_gpu_us adds it to the picture's) */
     int fg_chain;                                 /* a framegen draw into gmid is upscaled after it: ZeroFG waits for GL's work on gmid before it writes it */
@@ -111,6 +113,8 @@ struct sharpen {
 
 /* sharpen.c's helpers, for sharpen_fg.c (the context current) */
 GLuint sh_program(const char *fs);                                 /* a fragment shader on the fullscreen triangle; 0 if it does not build */
+void sh_discard(struct sharpen *s);
+GLuint sh_fast_bind(struct sharpen *s, int buf);
 GLuint sh_program_2d(const char *fs);                              /* the same, its samplerExternalOES made sampler2D */
 GLuint sh_rt_ensure(struct rt *r, int w, int h);                   /* a w x h RGBA8 render target (0: failed) */
 GLuint sh_mid_ensure(struct sharpen *s, int ow, int oh);           /* EASU's output picture (s->mid_tex) */
