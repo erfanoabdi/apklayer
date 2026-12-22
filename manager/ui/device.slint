@@ -32,6 +32,7 @@ export component DevicePage {
 
     // rows are 72 (the card's own padding 16); the room is what the body gets, in as many columns as the window has
     property <int> per-col: max(1, Math.floor((body.height - 16px) / 72px));
+    property <int> cols: max(Metrics.cols, Metrics.list-cols);  // a turned phone: two
 holder := Rectangle {
     HorizontalLayout {
         padding-left: Metrics.side(holder.width);
@@ -40,7 +41,7 @@ holder := Rectangle {
             padding: MaterialStyleMetrics.padding_16;
             spacing: MaterialStyleMetrics.spacing_8;
             body := PageBody { }
-            pager := PagerBar { count: Backend.status.length; per-page: root.per-col * Metrics.cols; }
+            pager := PagerBar { count: Backend.status.length; per-page: root.per-col * root.cols; }
         }
     }
 Overlay {
@@ -51,7 +52,9 @@ Overlay {
                     width: parent.width;
                     height: parent.height;
                     spacing: MaterialStyleMetrics.spacing_16;
-                    for c in Metrics.cols : VerticalLayout {
+                    for c in root.cols : VerticalLayout {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
                         alignment: start;
                         if pager.first + c * root.per-col < Backend.status.length : OutlinedCard {
                             VerticalLayout {
