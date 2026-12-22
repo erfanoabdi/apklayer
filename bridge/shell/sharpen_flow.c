@@ -34,6 +34,8 @@
  * carries, and translucent text pixels that no motion explains as well as standing still; the picture takes the layer there and on its ring: the
  * plain blend plus the moving world's share of the pixel (1 - alpha, from a - b against the world's own change) moved along the motion.
  * The two samples are bilinear, or sharp (sflow_draw's sharp: Catmull-Rom, clamped, bilinear on hard thin edges) where the GPU budget allows.
+ * Light (sflow_draw's sharp < 0, the half averaged with ZeroFG's picture): bilinear samples, no step 8 and no occlusion fill: the average hides what
+ * they gain, and the sharpening after it gives back the detail the bilinear samples lose.
  * A brightness change between a and b (a flash, a fade) is measured once per pair (FS_GAIN, ignored within 2 %): costs, smoothing weights, the
  * mask and the picture's misses compare a * k with b. */
 #include "sharpen_flow.h"
@@ -165,7 +167,7 @@ static int pyramid(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), 
 
 #define NP 6  /* field passes after REFINE1: 3 propagation, 2 smoothing (6 then 4 texels apart), the edge snap */
 /* the motion field of the pair (a, b) (frame numbers ida, idb): its cache entry, or -1 */
-static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long ida, long long idb, int ow, int oh)
+static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long ida, long long idb, int ow, int oh, int light)
 {
     int w[4], h[4];
     w[0] = (ow + 3) / 4; h[0] = (oh + 3) / 4;
@@ -181,7 +183,7 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
     int pa = pyramid(f, rt_ensure, ext, a, ida, w, h, -1);
     int pb = pa < 0 ? -1 : pyramid(f, rt_ensure, ext, b, idb, w, h, pa);
     if (pb < 0) return -1;
-    struct rt *la = f->py[pa].l, *lb = f->py[pb].l;
+    struct rt *la = f->py[pa].l, *lb = f->py[pb].l, *fin = light ? &f->c[k].mv : &f->tmv, *oth = light ? &f->tmv : &f->c[k].mv;  /* fin: the field the passes end in (light: the pair's own, no FS_VERIFY after it) */
     if (!rt_ensure(&f->c[k].gk, 1, 1)) return -1;
     pass(f->gain, f->c[k].gk.fbo, 1, 1); bind(f->gain, "la", 0, GL_TEXTURE_2D, la[3].tex); bind(f->gain, "lb", 1, GL_TEXTURE_2D, lb[3].tex); tri();
     GLuint gk = f->c[k].gk.tex;
@@ -200,10 +202,10 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
     pass(f->gfin, f->c[k].gmv.fbo, 3, 1); bind(f->gfin, "gm", 0, GL_TEXTURE_2D, f->gm.tex); bind(f->gfin, "gp", 1, GL_TEXTURE_2D, f->gp[0].tex);
     bind(f->gfin, "ga", 2, GL_TEXTURE_2D, f->gp[1].tex); glUniform2f(glGetUniformLocation(f->gfin, "opx"), 1.0f / (float)ow, 1.0f / (float)oh); tri();
     refine(f->refine, &la[2], &lb[2], &f->mv32, &f->c[k].gmv, &f->mv16, gk);
-    refine(f->refine1, &la[1], &lb[1], &f->mv16, &f->c[k].gmv, NP % 2 ? &f->c[k].mv : &f->tmv, gk);
-    for (int it = 0; it < NP; it++) {  /* propagation, smoothing, the edge snap: ping-pong field / tmv, ending in tmv for FS_VERIFY */
+    refine(f->refine1, &la[1], &lb[1], &f->mv16, &f->c[k].gmv, NP % 2 ? oth : fin, gk);
+    for (int it = 0; it < NP; it++) {  /* propagation, smoothing, the edge snap: ping-pong, ending in fin */
         int last = (NP - 1 - it) % 2 == 0;
-        struct rt *src = last ? &f->c[k].mv : &f->tmv, *dst = last ? &f->tmv : &f->c[k].mv;
+        struct rt *src = last ? oth : fin, *dst = last ? fin : oth;
         GLuint pp = it == 2 ? f->propsub : it >= 5 ? f->snap : it > 2 ? f->smooth : f->prop;  /* pass 2 (the last propagation) also fits the sub-texel position, 3 and 4 smooth, 5 snaps edges */
         pass(pp, dst->fbo, w[1], h[1]);
         bind(pp, "la", 0, GL_TEXTURE_2D, la[1].tex); bind(pp, "lb", 1, GL_TEXTURE_2D, lb[1].tex); bind(pp, "mv", 2, GL_TEXTURE_2D, src->tex); bind(pp, "gmv", 5, GL_TEXTURE_2D, f->c[k].gmv.tex); bind(pp, "gk", 6, GL_TEXTURE_2D, gk);
@@ -212,20 +214,25 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
         tri();
     }
     GLenum target = ext ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
-    GLuint vp = f->verify[ext ? 1 : 0];
-    pass(vp, f->c[k].mv.fbo, w[1], h[1]);
-    bind(vp, "texA", 0, target, a); bind(vp, "texB", 1, target, b); bind(vp, "mv", 2, GL_TEXTURE_2D, f->tmv.tex); bind(vp, "gmv", 3, GL_TEXTURE_2D, f->c[k].gmv.tex); bind(vp, "gk", 4, GL_TEXTURE_2D, gk);
-    glUniform2f(glGetUniformLocation(vp, "opx"), 1.0f / (float)ow, 1.0f / (float)oh); tri();
+    if (!light) {
+        GLuint vp = f->verify[ext ? 1 : 0];
+        pass(vp, f->c[k].mv.fbo, w[1], h[1]);
+        bind(vp, "texA", 0, target, a); bind(vp, "texB", 1, target, b); bind(vp, "mv", 2, GL_TEXTURE_2D, f->tmv.tex); bind(vp, "gmv", 3, GL_TEXTURE_2D, f->c[k].gmv.tex); bind(vp, "gk", 4, GL_TEXTURE_2D, gk);
+        glUniform2f(glGetUniformLocation(vp, "opx"), 1.0f / (float)ow, 1.0f / (float)oh); tri();
+    }
     if (!rt_ensure(&f->c[k].gf, 3, 1)) return -1;
     pass(f->gfit, f->c[k].gf.fbo, 3, 1); bind(f->gfit, "mv", 0, GL_TEXTURE_2D, f->c[k].mv.tex); bind(f->gfit, "gmv", 1, GL_TEXTURE_2D, f->c[k].gmv.tex);
     glUniform2f(glGetUniformLocation(f->gfit, "cpx"), 1.0f / (float)w[1], 1.0f / (float)h[1]); glUniform2f(glGetUniformLocation(f->gfit, "opx"), 1.0f / (float)ow, 1.0f / (float)oh); tri();
-    pass(f->occ, f->c[k].oc.fbo, w[1], h[1]);  /* the occlusion fill, from the final field */
-    bind(f->occ, "mv", 2, GL_TEXTURE_2D, f->c[k].mv.tex);
-    bind(f->occ, "gmv", 5, GL_TEXTURE_2D, f->c[k].gf.tex); bind(f->occ, "gk", 6, GL_TEXTURE_2D, gk); bind(f->occ, "la", 0, GL_TEXTURE_2D, la[0].tex); bind(f->occ, "lb", 1, GL_TEXTURE_2D, lb[0].tex); tri();
+    if (light) { glBindFramebuffer(GL_FRAMEBUFFER, f->c[k].oc.fbo); glClearColor(0, 0, 0, 0); glClear(GL_COLOR_BUFFER_BIT); }  /* side 0: no occlusion */
+    else {
+        pass(f->occ, f->c[k].oc.fbo, w[1], h[1]);  /* the occlusion fill, from the final field */
+        bind(f->occ, "mv", 2, GL_TEXTURE_2D, f->c[k].mv.tex);
+        bind(f->occ, "gmv", 5, GL_TEXTURE_2D, f->c[k].gf.tex); bind(f->occ, "gk", 6, GL_TEXTURE_2D, gk); bind(f->occ, "la", 0, GL_TEXTURE_2D, la[0].tex); bind(f->occ, "lb", 1, GL_TEXTURE_2D, lb[0].tex); tri();
+    }
     if (!mask_ensure(&f->c[k].sm, ow, oh) || !mask_ensure(&f->sm0, ow, oh)) return -1;
     GLuint mp = f->smask[ext ? 1 : 0];
     pass(mp, f->sm0.fbo, ow, oh);
-    bind(mp, "texA", 0, target, a); bind(mp, "texB", 1, target, b); bind(mp, "mv", 2, GL_TEXTURE_2D, f->tmv.tex); bind(mp, "gmv", 3, GL_TEXTURE_2D, f->c[k].gf.tex); bind(mp, "gk", 4, GL_TEXTURE_2D, gk);
+    bind(mp, "texA", 0, target, a); bind(mp, "texB", 1, target, b); bind(mp, "mv", 2, GL_TEXTURE_2D, fin->tex); bind(mp, "gmv", 3, GL_TEXTURE_2D, f->c[k].gf.tex); bind(mp, "gk", 4, GL_TEXTURE_2D, gk);
     glUniform2f(glGetUniformLocation(mp, "msz"), (float)f->c[k].mv.w, (float)f->c[k].mv.h);
     tri();
     GLuint fp = f->sfill[ext ? 1 : 0];  /* the mask's holes filled */
@@ -256,9 +263,9 @@ int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int 
                int sharp, int ow, int oh, GLuint fbo)
 {
     if (!f || ida < 0 || idb < 0 || ida == idb) return -1;
-    int k = field(f, rt_ensure, ext, a, b, ida, idb, ow, oh);
+    int k = field(f, rt_ensure, ext, a, b, ida, idb, ow, oh, sharp < 0);
     if (k < 0) return -1;
-    GLuint ip = sharp && f->interp_cr[ext ? 1 : 0] ? f->interp_cr[ext ? 1 : 0] : f->interp[ext ? 1 : 0];
+    GLuint ip = sharp > 0 && f->interp_cr[ext ? 1 : 0] ? f->interp_cr[ext ? 1 : 0] : f->interp[ext ? 1 : 0];
     GLenum target = ext ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glViewport(0, 0, ow, oh);

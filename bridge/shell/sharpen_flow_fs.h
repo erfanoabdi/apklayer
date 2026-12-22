@@ -127,10 +127,13 @@ static const char *FS_GFIT =
     "precision highp float;\n"
     "uniform sampler2D mv; uniform sampler2D gmv; uniform vec2 cpx; uniform vec2 opx; varying vec2 uv;\n"
     ENC GLOB
-    "void main() { vec2 hw = 0.5 / opx, T = gt(1.0 / 6.0) / opx; float s = gt(0.5).x * 2.0, r = dec(texture2D(gmv, vec2(5.0 / 6.0, 0.5)).xy) * 2.0 * opx.x / opx.y, th = 12.0;\n"
+    "vec2 g0, a0; float ry0;\n"  /* the model, read once: glob()'s reads per sample were half of the pass */
+    "vec2 gl0(vec2 p) { vec2 q = p - 0.5; return g0 + vec2(a0.x * q.x - a0.y * q.y, ry0 * q.x + a0.x * q.y); }\n"
+    "void main() { g0 = gt(1.0 / 6.0); a0 = gt(0.5) * 2.0; ry0 = dec(texture2D(gmv, vec2(5.0 / 6.0, 0.5)).xy) * 2.0;\n"
+    "  vec2 hw = 0.5 / opx, T = g0 / opx; float s = a0.x, r = ry0 * opx.x / opx.y, th = 12.0;\n"
     "  for (int it = 0; it < 5; it++) { float sw = 0.0, sqq = 0.0, sqd = 0.0, spd = 0.0; vec2 sq = vec2(0.0), sd = vec2(0.0);\n"
     "    for (int y = 0; y < 12; y++) for (int x = 0; x < 16; x++) { vec2 p = 0.08 + 0.84 * (vec2(float(x), float(y)) + 0.5) / vec2(16.0, 12.0); p = (floor(p / cpx) + 0.5) * cpx;\n"
-    "      vec4 e = texture2D(mv, p); vec2 d = vec2(dec(e.xy), dec(e.zw)) / opx, q = p / opx - hw, m = it == 0 ? globat(p) / opx : T + s * q + r * vec2(-q.y, q.x);\n"
+    "      vec4 e = texture2D(mv, p); vec2 d = vec2(dec(e.xy), dec(e.zw)) / opx, q = p / opx - hw, m = it == 0 ? gl0(p) / opx : T + s * q + r * vec2(-q.y, q.x);\n"
     "      if (length(d - m) < th) { sw += 1.0; sq += q; sd += d; sqq += dot(q, q); sqd += dot(q, d); spd += dot(vec2(-q.y, q.x), d); } }\n"
     "    th = it == 0 ? 3.0 : it == 1 ? 1.5 : it == 2 ? 1.0 : 0.6;\n"
     "    if (sw < 16.0) continue;\n"  /* too few agree: keep the model */
@@ -139,7 +142,7 @@ static const char *FS_GFIT =
     "  float no = 0.0, nn = 0.0;\n"  /* the grid search's model stays where it explains as much of the field (within a pixel) */
     "  for (int y = 0; y < 12; y++) for (int x = 0; x < 16; x++) { vec2 p = 0.08 + 0.84 * (vec2(float(x), float(y)) + 0.5) / vec2(16.0, 12.0); p = (floor(p / cpx) + 0.5) * cpx;\n"
     "    vec4 e = texture2D(mv, p); vec2 d = vec2(dec(e.xy), dec(e.zw)) / opx, q = p / opx - hw;\n"
-    "    no += length(d - globat(p) / opx) < 1.0 ? 1.0 : 0.0; nn += length(d - T - s * q - r * vec2(-q.y, q.x)) < 1.0 ? 1.0 : 0.0; }\n"
+    "    no += length(d - gl0(p) / opx) < 1.0 ? 1.0 : 0.0; nn += length(d - T - s * q - r * vec2(-q.y, q.x)) < 1.0 ? 1.0 : 0.0; }\n"
     "  if (no >= nn) { gl_FragColor = texture2D(gmv, vec2((floor(uv.x * 3.0) + 0.5) / 3.0, 0.5)); return; }\n"
     "  vec2 g = T * opx; if (length(T) < 0.25) g = vec2(0.0);\n"
     "  if (abs(s) < 0.0005 && abs(r) < 0.0005) { s = 0.0; r = 0.0; }\n"
@@ -336,7 +339,7 @@ static const char *FS_SFILL =
     "  if (m < 0.5) { float kg = 1.0 + 8.0 * dec(texture2D(gk, vec2(0.5)).xy);\n"
     "    float e = dot(abs(kg * texture2D(texA, uv).rgb - texture2D(texB, uv).rgb), vec3(0.299, 0.587, 0.114));\n"
     "    if (e < FE) { vec2 hx = vec2(px.x, 0.0), hy = vec2(0.0, px.y);\n"
-    "      float f = max(min(side(hx), side(-hx)), min(side(hy), side(-hy)));\n"
+    "      float f = side(hx), v = side(hy); if (f > 0.3) f = min(f, side(-hx)); if (v > 0.3) v = min(v, side(-hy)); f = max(f, v);\n"  /* a side of 0.3 or less fills nothing: the other one is not read */
     "      m = max(m, smoothstep(0.3, 0.7, f) * (1.0 - smoothstep(0.5 * FE, FE, e))); } }\n"
     "  gl_FragColor = vec4(m, m, m, 1.0); }\n";
 

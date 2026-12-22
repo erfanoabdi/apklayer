@@ -133,14 +133,14 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
         if (!s->in[a].tex || !s->in[b].tex || (da = zfg_stage(s, a, s->fg_ida, s->in[a].w, s->in[a].h, &za)) < 0 || (db = zfg_stage(s, b, s->fg_idb, s->in[b].w, s->in[b].h, &zb)) < 0) return -1;
         gl = da || db;  /* a copy made for an earlier picture: that one's submission waited for it */
     }
-    /* APKLAYER_FRAMEGEN_HYBRID: the weight of our motion pass's picture averaged into ZeroFG's (0 off). Default 0.5 on a dedicated GPU (RTX 5060 Ti at
-     * 2236x936: 0.69 ms of GPU a picture against 0.31), off on an integrated one (our pass alone takes ~3 ms on mp100's Vega 8, its budget is 3.3) */
+    /* APKLAYER_FRAMEGEN_HYBRID: the weight of our motion pass's picture averaged into ZeroFG's (0 off). Default 0.5 on a dedicated GPU, our
+     * pass in its light form (sharpen_flow.c), off on an integrated one (our pass alone takes ~3 ms on mp100's Vega 8, its budget is 3.3) */
     float hyb = s->zfg_hybw;
     if (hyb < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_HYBRID"); hyb = e && *e ? (float)atof(e) : zfg_discrete(s->zfg) ? 0.5f : 0.0f; hyb = hyb < 0 ? 0 : hyb > 1 ? 1 : hyb; s->zfg_hybw = hyb; }
-    static float amt_env = -2;  /* APKLAYER_FRAMEGEN_ZFG_SHARP; default 0.6 alone (0.7 on an integrated GPU, whose light final pass and coarser
-                                * motion field are softer: detail 0.92 -> 0.96), 0.5 with the hybrid (whose average is sharper: the same 0.95-0.96 of the real frames' detail) */
+    static float amt_env = -2;  /* APKLAYER_FRAMEGEN_ZFG_SHARP; default 0.6 alone (0.7 on an integrated GPU, whose light final pass and coarser motion field
+                                * are softer: detail 0.92 -> 0.96), 0.75 with the hybrid (its light half is bilinear: this gives the detail back) */
     if (amt_env < -1) { const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_SHARP"); amt_env = e && *e ? (float)atof(e) : -1; }
-    float amt = amt_env >= 0 ? (amt_env > 1 ? 1 : amt_env) : hyb > 0 ? 0.5f : zfg_discrete(s->zfg) ? 0.6f : 0.7f;
+    float amt = amt_env >= 0 ? (amt_env > 1 ? 1 : amt_env) : hyb > 0 ? 0.75f : zfg_discrete(s->zfg) ? 0.6f : 0.7f;
     int cas = (amt > 0 || hyb > 0) && s->zcas_prog && s->create_sync && s->wait_sync && za.w == zb.w && za.h == zb.h;
     int direct = cas && hyb <= 0 && zfg_sharpens(s->zfg, &zo);  /* apklayer patch: ZeroFG sharpens into the slot itself: no zmid, no blit, no GL pass */
     if (direct) cas = 0;
@@ -167,11 +167,10 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
     s->zfg_fail = 0;
     int ours = 0;  /* the hybrid's other half, drawn by GL while ZeroFG's Vulkan work runs */
     if (cas && hyb > 0 && flow_ensure(s) && ((s->omid.bo && s->omid.w == o->w && s->omid.h == o->h) || (sh_slot_free(s, &s->omid), sh_slot_make(s, &s->omid, o->w, o->h) == 0))) {
-        int sharp = s->fg_sharp && (src_slots || (s->in[a].w == o->w && s->in[a].h == o->h && s->in[b].w == o->w && s->in[b].h == o->h));
         static float ag = -1;
         if (ag < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ANTIGHOST"); ag = e && *e ? (float)atof(e) : 1.0f; ag = ag < 0 ? 0 : ag > 1 ? 1 : ag; }
         gt_begin(&s->fg_time);
-        ours = sflow_draw(s->flow, sh_rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ag, sharp,
+        ours = sflow_draw(s->flow, sh_rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ag, -1,  /* light */
                           o->w, o->h, s->omid.fbo) == 0;
         gt_end(&s->fg_time);  /* the GL timer holds our pass alone (not the wait for ZeroFG below): framegen_gpu_us adds it to ZeroFG's time */
         s->zfg_hyb = 1;

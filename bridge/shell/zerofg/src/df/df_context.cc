@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
-// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations, flow_coarse_stride, final_candidates and halo_fill, the densification's weight exponent, a record's descriptors and discards batched, no memory for what the texture form never touches, Release (docs/PATCHES.md).
+// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations, flow_coarse_stride, final_candidates, halo_fill and final_light, the densification's weight exponent, a record's descriptors and discards batched, no memory for what the texture form never touches, Release (docs/PATCHES.md).
 // ReallyZero (Mode::kReallyZero), the dense flow: RC5 seed 2 from the ZeroFG laboratory, the Eco form of its `df` profile
 // (testbed/src/core/df_runner.cc on the algorithm repository), written from the published algorithms (DIS, Kroeger et al. 2016; the Super SloMo
 // midpoint flow) and the laboratory's own cleanup:
@@ -119,7 +119,7 @@ struct Level {
 class DfContext final : public AlgorithmContext, public DenseFlowSource {
  public:
   explicit DfContext(const CreateInfo& create_info, uint32_t finest = kFinest, bool starts = false, bool product = false, bool retain_pyramid = false)
-      : vulkan_(create_info.vulkan), capabilities_(create_info.capabilities), backend_(create_info.backend), flow_max_width_(create_info.flow_max_width ? create_info.flow_max_width : kFlowMaxWidth), flow_iterations_(create_info.flow_iterations ? int32_t(create_info.flow_iterations) : kProductIterations), flow_coarse_stride_(create_info.flow_coarse_stride ? int32_t(std::min(create_info.flow_coarse_stride, uint32_t(kPatch))) : kStride), final_candidates_(create_info.final_candidates), halo_fill_(create_info.halo_fill), finest_(finest), starts_(starts), product_(product), retain_pyramid_(retain_pyramid), frame_contexts_(std::max(1u, create_info.frame_context_count)) {}
+      : vulkan_(create_info.vulkan), capabilities_(create_info.capabilities), backend_(create_info.backend), flow_max_width_(create_info.flow_max_width ? create_info.flow_max_width : kFlowMaxWidth), flow_iterations_(create_info.flow_iterations ? int32_t(create_info.flow_iterations) : kProductIterations), flow_coarse_stride_(create_info.flow_coarse_stride ? int32_t(std::min(create_info.flow_coarse_stride, uint32_t(kPatch))) : kStride), final_candidates_(create_info.final_candidates), halo_fill_(create_info.halo_fill), final_light_(create_info.final_light), finest_(finest), starts_(starts), product_(product), retain_pyramid_(retain_pyramid), frame_contexts_(std::max(1u, create_info.frame_context_count)) {}
 
   // ---- the RC6 proposal source (DenseFlowSource) ----
   Status Resize(uint32_t width, uint32_t height, VkFormat input_format) override {
@@ -364,9 +364,9 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   VkDeviceSize CleanCells() const { return VkDeviceSize(Groups(PictureW(), 8)) * Groups(PictureH(), 8); }  // apklayer patch: the cleanup buffer's doubt counts (df_common.glsl)
   // RC6/RC7 consume flow_buffer() as FP32, so their source contexts must
   // neither omit that store nor skip a cleanup summary its shader expects.
-  // apklayer patch: without final_candidates_ (an integrated GPU) the final pass takes its light form: the flow read bilinearly instead of
+  // apklayer patch: with final_light_ (integrated GPUs) the final pass takes its light form: the flow read bilinearly instead of
   // guided by colour (256) and the sharp colour in four taps (1024, real_sharp4 in df_final.comp). Without halo_fill_ no halo disguise (512).
-  int ProductOpts() const { return !product_ ? 0 : (final_candidates_ ? kProductOpts : (kProductOpts & ~256) | 1024) & ~(halo_fill_ ? 0 : 512); }
+  int ProductOpts() const { return !product_ ? 0 : (final_light_ ? (kProductOpts & ~256) | 1024 : kProductOpts) & ~(halo_fill_ ? 0 : 512); }
   // The final pass's form: the texture form, the sharp colour, the compact words, the output written here and the cleanup only around doubts.
   int FinalOpts() const { return 1 | 2 | 1024 | 2048 | (starts_ ? 64 : 0) | (product_ ? 4096 | 8192 : 0)
                                  | (final_candidates_ ? 128 : 0) | (final_candidates_ == 1 ? 256 : 0); }  // apklayer patch: final_candidates_
@@ -1064,6 +1064,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   int32_t flow_iterations_ = kProductIterations;  // apklayer patch (CreateInfo::flow_iterations)
   int32_t flow_coarse_stride_ = kStride;  // apklayer patch (CreateInfo::flow_coarse_stride)
   uint32_t final_candidates_ = 0;  // apklayer patch (CreateInfo::final_candidates)
+  bool final_light_ = false;  // apklayer patch (CreateInfo::final_light)
   bool halo_fill_ = true;  // apklayer patch (CreateInfo::halo_fill)
   uint32_t finest_ = kFinest;  // the finest solved level (RC6 proposals: 2)
   bool starts_ = false;        // the search's other starts and the agreement test: RC5 and RC7
