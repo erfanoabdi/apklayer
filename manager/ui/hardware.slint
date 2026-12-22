@@ -25,16 +25,18 @@ component OptionField {
 }
 
 component GlesSettingsRow {
+    in property <length> text-w: 300px;  // as DomainNotes: a layout measures the wrapped text as one line, so its height is estimated (14 px text)
     VerticalLayout {
         spacing: MaterialStyleMetrics.spacing_8;
         HorizontalLayout {
             spacing: MaterialStyleMetrics.spacing_16;
             MaterialText {
                 horizontal-stretch: 1;
-                text: Metrics.short ? "Use ANGLE" : Metrics.cramped ? "ANGLE for GLES (next start)" : "GLES: Automatic prefers ANGLE on NVIDIA. Switch on to prefer ANGLE on any GPU, or off for native GLES. ANGLE uses its OpenGL ES backend when Vulkan is off or unavailable. Applies at the next instance start.";
+                text: Metrics.short ? "ANGLE" : Metrics.cramped ? "ANGLE for GLES (next start)" : "GLES: Automatic prefers ANGLE on NVIDIA. Switch on to prefer ANGLE on any GPU, or off for native GLES. ANGLE uses its OpenGL ES backend when Vulkan is off or unavailable. Applies at the next instance start.";
                 style: MaterialTypography.body_medium;
                 color: MaterialPalette.on_surface_variant;
                 wrap: word-wrap;
+                height: Math.ceil(self.text.character-count * 7.7px / max(root.text-w - 68px, 100px)) * 20px;
             }
             VerticalLayout {
                 alignment: start;
@@ -197,7 +199,7 @@ component DomainNotes {
                 overflow: Metrics.cramped && !Metrics.short ? TextOverflow.elide : TextOverflow.clip;  // little room: the first lines only
                 height: Metrics.cramped && !Metrics.short ? 52px : root.high(self.text, 1);
             }
-            if root.domain.name == "graphics" : GlesSettingsRow { }
+            if root.domain.name == "graphics" : GlesSettingsRow { text-w: root.text-w; }
             for o in root.domain.backends[root.chosen].options : OptionField { option: o; domain: root.domain.name; backend: root.chosen; }
     }
 }
@@ -263,8 +265,11 @@ Overlay {
                             y: root.at(0).y;
                             width: root.col-w;
                             visible: root.at(0).page == root.index;
-                            init => { Backend.hw-heights[0] = self.preferred-height; }
-                            changed preferred-height => { Backend.hw-heights[0] = self.preferred-height; }
+                            // no model before the providers are listed: writing into it segfaults
+                            init => { if (Backend.hw-heights.length > 0) { Backend.hw-heights[0] = self.preferred-height; } }
+                            changed preferred-height => { if (Backend.hw-heights.length > 0) { Backend.hw-heights[0] = self.preferred-height; } }
+                            property <int> rows: Backend.hw-heights.length;  // the providers listed after this row was made
+                            changed rows => { if (self.rows > 0) { Backend.hw-heights[0] = self.preferred-height; } }
                         }
                         for d[i] in Backend.hardware : card := DomainCard {
                             domain: d;

@@ -1,3 +1,8 @@
+## 2026-12-22: Manager Hardware tab: GLES text no longer cut, crash on an early open fixed (click 0.5.22.32)
+- The ANGLE text of the Graphics card gets an estimated height; "ANGLE" on a turned phone ("Use ANGLE" was elided).
+- Opening Hardware before the providers were listed segfaulted (write into the unset hw-heights model): guarded, the binder row's height is recorded when the model appears.
+- Phone (haydn): portrait and landscape screenshots, early open alive. manager/tests/ui.sh passes on Parallels under xvfb-run.
+
 ## 2026-12-22: Ubuntu Touch manager: Hardware tab in two columns on a turned phone (click 0.5.22.27)
 - Two cards a page (4 pages, was 7); short labels there ("Test", "Use ANGLE", the backend without "Backend:"), no icons. Portrait unchanged.
 - Phone (haydn, clean click built on Parallels with click.sh, includes the gcc 15 TLS fix): every Hardware page in both orientations, app list, hello.input launched. manager/tests/ui.sh passes on Parallels under xvfb-run.
