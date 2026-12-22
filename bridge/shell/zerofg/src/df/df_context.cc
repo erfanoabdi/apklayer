@@ -356,7 +356,9 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   uint32_t PictureH() const { return picture_h_ ? picture_h_ : height_; }
   // RC6/RC7 consume flow_buffer() as FP32, so their source contexts must
   // neither omit that store nor skip a cleanup summary its shader expects.
-  int ProductOpts() const { return product_ ? kProductOpts : 0; }
+  // apklayer patch: without final_candidates_ (an integrated GPU) the final pass takes its light form: the flow read bilinearly instead of
+  // guided by colour (256) and the sharp colour in four taps (1024, real_sharp4 in df_final.comp).
+  int ProductOpts() const { return !product_ ? 0 : final_candidates_ ? kProductOpts : (kProductOpts & ~256) | 1024; }
   // The final pass's form: the texture form, the sharp colour, the compact words, the output written here and the cleanup only around doubts.
   int FinalOpts() const { return 1 | 2 | 1024 | 2048 | (starts_ ? 64 : 0) | (product_ ? 4096 | 8192 : 0)
                                  | (final_candidates_ ? 128 : 0) | (final_candidates_ == 1 ? 256 : 0); }  // apklayer patch: final_candidates_
