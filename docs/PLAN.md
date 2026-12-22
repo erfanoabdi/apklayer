@@ -12,6 +12,10 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
+- Ubuntu Touch: screen off while an app loads: it stays on its splash for good (`HWUI: dequeueBuffer failed, error = -110`), haydn 2026-12-22.
+- Ubuntu Touch: a hub dialog (permission, install) is its own "Unknown app" card in the switcher; show it in the asking app's shell.
+- Ubuntu Touch: dead black cards in the switcher, F-Droid then does not open; seen after closing and reopening at once and after a launch with the screen off. Once in two tries, cause not found.
+- Ubuntu Touch: app start still 6 s (hub and app-spare start in each launch; 9 display connections).
 - Drag and drop: desktop -> app works; hover feedback (DRAG_LOCATION before the drop) and app -> desktop drags are not done.
 - X11: 150 % untried on a real 150 % desktop; a hub dialog's owner app is guessed (HubInstallDialog should name it), untried in mobile style.
 - X11: PRIMARY not bridged.
