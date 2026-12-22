@@ -1,6 +1,12 @@
 ## 2026-12-22: released v0.5.23 (runtime 0.5.23, prebuilts c145027e)
 - GitHub release with 42 files, releases.json updated; dry runs first caught the stale Nix pin and the Sailfish build.
 
+## 2026-12-22: SGSR 1 a third lighter, and named so in the manager
+- `bridge/shell/sharpen_fast.h`: every texel is read once (9 fetches in flat areas, 17 on edges; before 14 and 26: the four nearest were read again by the edge kernel, half of the up/down reads were thrown away), colours and weights mediump. Adreno 732 tablet (Turnip 26.3.2), 1280x720 -> 2560x1440, wall ms a frame, median of 9 interleaved runs of 120 frames: 4.03 -> 2.71 (-33 %).
+- Same picture: on the Adreno at most 40 of 8.3 M channel values differ by more than 2 levels (3 game frames, 960x540 -> 1920x1080); on the RTX 5060 Ti the scores against the real 1080p frames of 6 games are equal (SSIM 0.9286 / 0.8960 at 65 / 50 %). `SHARPEN_FG_UP=1` passes on both.
+- Tried, not taken: the reference's bilinear base instead of Catmull-Rom 2.28 ms, sharpness 0.576 -> 0.539 (65 %) and 0.691 -> 0.624 (50 %, aliased input); skipping nearly flat pixels brought nothing.
+- Manager: the button "Fast" is "SGSR 1" and stores `sgsr1`; `fast` is still read as it, and a stored `sgsr1` no longer shows as FSR 1.
+
 ## 2026-12-22: PR #17 merged: the Bluetooth helper is the hub's only
 - A sandboxed app could run `portal helper bluez.py` and skip the Bluetooth permission check; apklayerd now refuses it, and drops stale `APKLAYER_PEER_*` variables. Fixed on merge: the PR used C++20 `erase_if` (did not compile), and an apklayerd's own stale variables were not dropped.
 - MacBook (private X server): sandbox-shield (plain, `STORE=1`, `CHAIN=1`), `sandbox.sh` and `bluetooth.sh` pass.
