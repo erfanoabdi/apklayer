@@ -210,7 +210,9 @@ void window_create(struct client *c, int id, int width, int height, const char *
         char app_id[300];
         snprintf(app_id, sizeof app_id, "%s%s", prefix ? prefix : "", package);
         xdg_toplevel_set_app_id(w->toplevel, app_id);
-        if (owner) xdg_toplevel_set_parent(w->toplevel, owner->toplevel);  /* a dialog of that app's window, not a task of its own */
+        /* a dialog of that app's window, not a task of its own. Not in a Lomiri launch's shell (APP_ID): Lomiri shows a child off-centre, its buttons
+         * beyond the screen (haydn 2026-12-22); as a plain window of the app's process it fills the screen over the app */
+        if (owner && !getenv("APP_ID")) xdg_toplevel_set_parent(w->toplevel, owner->toplevel);
     } else wlshell_create(w, label, package);
     window_geometry_init(w);
     decoration_create(w);  /* asked before the first commit: its configure comes with the first one */

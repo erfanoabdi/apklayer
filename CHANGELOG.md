@@ -1,3 +1,7 @@
+## 2026-12-22: Ubuntu Touch: permission and install questions belong to the asking app, not an "Unknown app"
+- A drawer launch links its shell as `app-<package>.sock` (`cli/halium.cpp`); the hub asks there (`HubInstallDialog.forApp`: permissions, role, notification page, install and install-source questions), else on the shared shell. In a launch's shell (`APP_ID`) the dialog gets no xdg parent: Lomiri shows a child off-centre with its buttons beyond the screen (`bridge/shell/window.c`).
+- haydn: F-Droid's "Allow ... to install apps?" fills the screen; while open it is a second card named F-Droid, gone once answered. Checked with that question only. The changed classes and the shell were built on the phone.
+
 ## 2026-12-22: Ubuntu Touch: closing an app and opening it again at once left nothing running
 - The closed launch takes about 2.4 s to end (closed while loading). A new drawer launch found its record, handed itself to it (`activate ... no such window`) and exited; then the old one ended. It now waits for the earlier drawer launch to end and starts normally (`cli/halium.cpp`).
 - haydn, `lomiri-app-launch`, Alt+F4 1-5 s into the start, reopened 0.1-0.3 s later: 11 of 11 end with the app running (before: the first such try left nothing).

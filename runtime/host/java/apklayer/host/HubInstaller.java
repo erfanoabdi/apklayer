@@ -182,7 +182,7 @@ final class HubInstaller {
         String verb = request.kind == Kind.UNINSTALL ? "Uninstall" : update ? "Update" : "Install";
         String body = request.kind == Kind.UNINSTALL ? "Remove " + request.label + " (" + request.pkg + ") and its data?"
                 : (update ? "An update of " : "") + request.label + " (" + request.pkg + ")" + (update ? "" : " will be installed") + ", requested by " + labelOf(request.installer, request.installer) + ".";
-        if (!HubInstallDialog.ask(verb + " " + request.label + "?", body, verb, "Cancel")) { abort(request); return; }
+        if (!HubInstallDialog.forApp(request.installer, () -> HubInstallDialog.ask(verb + " " + request.label + "?", body, verb, "Cancel"))) { abort(request); return; }
         switch (request.kind) {
             case INSTALL -> install(request);
             case UNINSTALL -> remove(request);
@@ -202,7 +202,7 @@ final class HubInstaller {
     private boolean allowSource(String installer) {
         if (allowed(installer)) return true;
         String label = labelOf(installer, installer);
-        if (!HubInstallDialog.ask("Allow " + label + " to install apps?", label + " (" + installer + ") will be able to install and update apps after asking you each time.", "Allow", "Cancel")) return false;
+        if (!HubInstallDialog.forApp(installer, () -> HubInstallDialog.ask("Allow " + label + " to install apps?", label + " (" + installer + ") will be able to install and update apps after asking you each time.", "Allow", "Cancel"))) return false;
         try { Files.writeString(sources, installer + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND); }
         catch (IOException failure) { System.out.println("[apklayer-hub] cannot keep the install source " + installer + ": " + failure); }
         return true;

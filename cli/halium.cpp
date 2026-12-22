@@ -56,6 +56,11 @@ void startLomiriAppShell(const Layout& l, const std::string& id, const std::stri
     int pid = 0;
     if (!startShell(l, shell, &pid)) return;
     setenv("APKLAYER_APP_SHELL", socket.c_str(), 1);  // cli/run.cpp: the launch's window sink and JVM use it
+    if (!package.empty()) {  // the hub's dialogs about this app belong on this shell, over its window (HubInstallDialog.connect)
+        std::string link = join(l.runtimeHome, "apklayer/app-" + package + ".sock");
+        unlink(link.c_str());
+        if (symlink(socket.c_str(), link.c_str()) != 0) perror("apklayer: cannot link the app's shell");
+    }
     setenv("APKLAYER_APP_SHELL_PID", std::to_string(pid).c_str(), 1);  // keepLomiriAppShellRunning, after enterOwnUnit's re-exec
 }
 

@@ -32,7 +32,25 @@ final class HubInstallDialog {
     private static final int HEADING = 0xFF1C1B1F, BODY = 0xFF49454F, ACCENT = 0xFF6750A4;
     private static int windows;
 
+    private static final ThreadLocal<String> APP = new ThreadLocal<>();  // the app the thread's question is about (forApp)
+
     private HubInstallDialog() {}
+
+    /** Asks on {@code pkg}'s behalf: a Lomiri drawer launch holds its window in a shell of its own, and only there is the question a dialog of it. */
+    static <T> T forApp(String pkg, java.util.function.Supplier<T> question) {
+        APP.set(pkg);
+        try { return question.get(); } finally { APP.remove(); }
+    }
+
+    /** That app's own shell (cli/halium.cpp links it under the package) when it listens, else the instance's; null: no shell. */
+    private static SocketChannel connect(String runtime) {
+        for (String name : new String[] {APP.get() == null ? null : "app-" + APP.get() + ".sock", "shell.sock"}) {
+            if (name == null || !Files.exists(Path.of(runtime, "apklayer", name))) continue;
+            try { return SocketChannel.open(UnixDomainSocketAddress.of(Path.of(runtime, "apklayer", name))); }
+            catch (IOException closed) { /* its launch ended */ }
+        }
+        return null;
+    }
 
     /** One drawn layout: its size (buffer pixels), its pixels and the boxes {x, y, w, h}: the radio rows first, then the buttons. */
     private record Layout(int w, int h, int[] pixels, int[][] boxes) {}
@@ -80,10 +98,11 @@ final class HubInstallDialog {
     private static int run(Q q, StringBuilder secret) {
         String heading = q.heading;
         int last = q.buttons.length - 1;
-        String socket = System.getenv("XDG_RUNTIME_DIR") == null ? null : System.getenv("XDG_RUNTIME_DIR") + "/apklayer/shell.sock";
-        if (socket == null || !Files.exists(Path.of(socket))) { System.out.println("[apklayer-hub] no shell to ask \"" + heading + "\": refused"); return last; }
+        String runtime = System.getenv("XDG_RUNTIME_DIR");
+        SocketChannel connected = runtime == null ? null : connect(runtime);
+        if (connected == null) { System.out.println("[apklayer-hub] no shell to ask \"" + heading + "\": refused"); return last; }
         Path shm = Path.of(System.getenv("XDG_RUNTIME_DIR"), "apklayer", "installer-" + ProcessHandle.current().pid() + "-" + (++windows) + ".shm");
-        try (SocketChannel channel = SocketChannel.open(UnixDomainSocketAddress.of(socket)); RandomAccessFile file = new RandomAccessFile(shm.toFile(), "rw")) {
+        try (SocketChannel channel = connected; RandomAccessFile file = new RandomAccessFile(shm.toFile(), "rw")) {
             OPEN.put(Thread.currentThread(), channel);
             byte[] name = CLIENT.getBytes(StandardCharsets.UTF_8);
             send(channel, HELLO, buf(4 + name.length).putInt((int) ProcessHandle.current().pid()).put(name));
