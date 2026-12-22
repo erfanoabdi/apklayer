@@ -232,7 +232,7 @@ export component HardwarePage {
     in-out property <int> index;
     property <length> gap: MaterialStyleMetrics.spacing_16;
     // two on a turned phone only where each card still has room for its two halves side by side
-    property <int> cols: Metrics.short && body.width < 816px ? 1 : Metrics.list-cols;
+    property <int> cols: Metrics.short && body.width < 800px ? 1 : Metrics.list-cols;  // the Volla X23 turned has 812 px
     property <length> col-w: (body.width - 16px - (root.cols - 1) * root.gap) / root.cols;
     // what the cards may take: a window with less than this per page cuts their long texts short (Metrics.cramped)
     function cramp() { Metrics.cramped = Metrics.short || body.height < 460px; }
