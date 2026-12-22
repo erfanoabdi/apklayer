@@ -8,7 +8,7 @@ Open work: `docs/PLAN.md` "Click, Flatpak, packaging, releases"; the release pla
 | Piece | Made by | For |
 |---|---|---|
 | `apklayer_X.Y.Z-1~<codename>1_<arch>.deb` (uploaded with `.` for `~`) | `debian/` through `tools/release/build-deb.sh` | one OS release (noble, trixie, resolute) and CPU (arm64; amd64 experimental) |
-| `apklayer-X.Y.Z-1.fc<N>.<cpu>.rpm`, `apklayer-devel-...` | `rpm/fedora/apklayer.spec` through `tools/release/fedora-rpm.sh` | Fedora 43, 44, 45 (x86_64, aarch64), section "The Fedora RPMs" |
+| `apklayer-X.Y.Z-1.fc<N>.<cpu>.rpm`, `apklayer-devel-...` | `rpm/fedora/apklayer.spec` through `tools/release/fedora-rpm.sh` | Fedora 44, 45, Rawhide (x86_64, aarch64), section "The Fedora RPMs" |
 | `apklayer-X.Y.Z-1-x86_64.pkg.tar.zst` | `arch/PKGBUILD` through `tools/release/arch-pkg.sh` | Arch Linux (x86_64), section "The Arch package" |
 | `apklayer.erfanoabdi_X.Y.Z_arm64.click` | `tools/release/click.sh` (the noble arm64 deb's tree and a JDK image) | Ubuntu Touch 24.04 (arm64), section "The click" |
 | `apklayer-runtime-<cpu>-<R>.tar.zst` + `.sha256` | `tools/release/runtime-bundle.sh <prebuilts> <cpu> <out>` | every Linux of that CPU (`<cpu>`: `arm64`, `x86_64`, the prebuilts' names) |
@@ -70,7 +70,7 @@ updater knows debs only. No aarch64 build yet (Arch Linux ARM has no official co
 
 ## The Fedora RPMs
 
-`rpm/fedora/apklayer.spec` is debian/rules' build for Fedora 43, 44 and 45 (x86_64, aarch64; 43 is past its end of life, 2026-12-02), kept apart
+`rpm/fedora/apklayer.spec` is debian/rules' build for Fedora 44, 45 and Rawhide (x86_64, aarch64; 43 dropped at its end of life; Rawhide's RPMs are `fc46` until 46 branches), kept apart
 from Sailfish OS's `rpm/apklayer.spec` so `diff rpm/apklayer.spec rpm/fedora/apklayer.spec` shows what differs. `tools/release/fedora-rpm.sh <version>
 <prebuilts> <out>` builds it as root in `registry.fedoraproject.org/fedora:<N>` (dnf builddep, `git archive` of HEAD as Source0, rpmbuild); the
 release job `fedora` (`.github/workflows/fedora.yml`, also runnable by hand for test RPMs) builds the six, installs each in its container and runs
@@ -78,7 +78,7 @@ release job `fedora` (`.github/workflows/fedora.yml`, also runnable by hand for 
 
 | | Sailfish OS (`rpm/apklayer.spec`) | Fedora (`rpm/fedora/apklayer.spec`) |
 |---|---|---|
-| CPUs, Release | aarch64; `1` | x86_64 and aarch64; `1%{?dist}` (`fc43`...) |
+| CPUs, Release | aarch64; `1` | x86_64 and aarch64; `1%{?dist}` (`fc44`...) |
 | Build root | the Platform SDK's SailfishOS-5.0.0.62 target as a docker image (rpm/Dockerfile) | Fedora's own container |
 | JDK 25 | `temurin-25-jdk`, built by us (rpm/temurin-25-jdk.spec) | Fedora's `java-25-openjdk-devel` (`/usr/lib/jvm/java-25-openjdk`) |
 | libmd, libbsd, libunwind | built by us (rpm/*.spec) | Fedora's |

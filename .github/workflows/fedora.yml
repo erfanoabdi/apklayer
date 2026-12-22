@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        release: [43, 44, 45]  # 43 is past its end of life (2026-12-02); built while its repositories answer
+        release: [44, 45, rawhide]  # rawhide: fc46 for now, its packages move daily (fail-fast is off: it fails alone)
         cpu:
           - {arch: x86_64, runner: ubuntu-24.04}
           - {arch: aarch64, runner: ubuntu-24.04-arm}

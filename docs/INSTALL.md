@@ -276,7 +276,7 @@ apklayer-manager or run `apklayer setup` (section "Installed package: first run"
 
 ## Fedora
 
-Fedora 43, 44, 45 (x86_64, aarch64): `sudo dnf install ./apklayer-X.Y.Z-1.fc<N>.<cpu>.rpm` from the release (it pulls `java-25-openjdk-devel` and
+Fedora 44, 45 and Rawhide (`fc46`) (x86_64, aarch64): `sudo dnf install ./apklayer-X.Y.Z-1.fc<N>.<cpu>.rpm` from the release (it pulls `java-25-openjdk-devel` and
 the libraries), then open apklayer-manager or run `apklayer setup`. Built by `tools/release/fedora-rpm.sh` (docs/RELEASES.md "The Fedora RPMs").
 
 ## SteamOS (Steam Deck)

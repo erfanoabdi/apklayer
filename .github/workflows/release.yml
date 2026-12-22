@@ -148,7 +148,7 @@ jobs:
       prebuilts: ${{ needs.guard.outputs.prebuilts }}
 
   fedora:
-    # the Fedora RPMs (43, 44, 45 x x86_64, aarch64; .github/workflows/fedora.yml); new: a failed build does not hold the release back
+    # the Fedora RPMs (44, 45, rawhide x x86_64, aarch64; .github/workflows/fedora.yml); new: a failed build does not hold the release back
     needs: guard
     uses: ./.github/workflows/fedora.yml
     with:
@@ -179,7 +179,7 @@ jobs:
         env: {GH_TOKEN: '${{ github.token }}'}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "apklayer ${VERSION#v}" --verify-tag \
-            --notes "Install: download the deb for your OS and CPU, \`sudo apt install ./apklayer_*.deb\`, then open apklayer-manager. Arch Linux (x86_64): \`sudo pacman -U apklayer-*-x86_64.pkg.tar.zst\`. Fedora 43, 44, 45 (x86_64, aarch64): \`sudo dnf install ./apklayer-${VERSION#v}-1.fc<release>.<cpu>.rpm\` (apklayer-devel-*.fc*.rpm: the plugin headers). Flatpak: \`flatpak install --user apklayer-*-<cpu>.flatpak\` (docs/INSTALL.md \"Flatpak\"). apklayer-dev_*.deb: the headers for out-of-tree hardware plugins (docs/PLUGINS.md). Sailfish OS 5 (aarch64): the *.aarch64.rpm files, \`devel-su pkcon install-local\` them (docs/HALIUM.md). Ubuntu Touch 24.04 (arm64): apklayer.erfanoabdi_*_arm64.click (docs/HALIUM.md \"Ubuntu Touch: the click\"; no root). SHA256SUMS lists every file."
+            --notes "Install: download the deb for your OS and CPU, \`sudo apt install ./apklayer_*.deb\`, then open apklayer-manager. Arch Linux (x86_64): \`sudo pacman -U apklayer-*-x86_64.pkg.tar.zst\`. Fedora 44, 45, Rawhide (fc46; x86_64, aarch64): \`sudo dnf install ./apklayer-${VERSION#v}-1.fc<release>.<cpu>.rpm\` (apklayer-devel-*.fc*.rpm: the plugin headers). Flatpak: \`flatpak install --user apklayer-*-<cpu>.flatpak\` (docs/INSTALL.md \"Flatpak\"). apklayer-dev_*.deb: the headers for out-of-tree hardware plugins (docs/PLUGINS.md). Sailfish OS 5 (aarch64): the *.aarch64.rpm files, \`devel-su pkcon install-local\` them (docs/HALIUM.md). Ubuntu Touch 24.04 (arm64): apklayer.erfanoabdi_*_arm64.click (docs/HALIUM.md \"Ubuntu Touch: the click\"; no root). SHA256SUMS lists every file."
       - name: Publish releases.json
         if: github.event_name == 'push'
         working-directory: pages
