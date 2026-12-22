@@ -312,7 +312,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
             if (!shOwn.empty() || !shS.empty()) ne.env["APKLAYER_RENDER_SHARPNESS"] = nj.env["APKLAYER_RENDER_SHARPNESS"] = shOwn.empty() ? shS : shOwn;
             { std::string fg = fgOwn.empty() ? fgS : fgOwn; if (!fg.empty() && fg != "off") ne.env["APKLAYER_FRAMEGEN"] = nj.env["APKLAYER_FRAMEGEN"] = fg; }
             if (chosen == "sgsr1") chosen = "fast";  // sgsr1 is the user-facing name of the one-pass SGSR 1 filter; the HAL's APKLAYER_RENDER_FILTER value stays "fast" (display.c, bit 19), and "fast" keeps working as the old name
-            if (chosen.empty()) chosen = compositorIntegrated(l) ? "fast" : "sharp";  // default: SGSR 1 (one pass) with no dedicated GPU, FSR 1 (four) otherwise
+            if (chosen.empty()) chosen = "off";  // default: no upscaling and no sharpening, the compositor stretches a scaled window (owner, 2026-12-22)
             else if (chosen != "off" && chosen != "neural" && chosen != "fast") chosen = "sharp";  // the removed filters (nis, sgsr, lanczos, anime4k, auto) read as FSR 1
             ne.env["APKLAYER_RENDER_FILTER"] = nj.env["APKLAYER_RENDER_FILTER"] = chosen;
             {  // the render scale's minimum is 30 for every filter (FSR 1, neural, off)

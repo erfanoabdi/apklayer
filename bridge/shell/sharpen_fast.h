@@ -1,20 +1,20 @@
 /* The cheap render filter (`render-filter fast`, apklayer patch): ONE pass from the app's buffer into the output dmabuf, no intermediate picture, no
- * anti-aliasing and no temporal pass (sharpen.c, render_impl). For weak GPUs (integrated: the default there, cli/gpus.cpp) where FSR 1's chain (EASU,
+ * anti-aliasing and no temporal pass (sharpen.c, render_impl). For weak GPUs, where FSR 1's chain (EASU,
  * RCAS, CMAA2, the temporal pass) costs the game frames (AMD Vega 8 at Endfield's 1088x680 -> 1663x1039: FSR 1 ~4.5 ms vs one pass ~0.8 ms, CHANGELOG
  * 2026-12-12). Frame generation upscales its in-between picture with the same shader read as a GL_TEXTURE_2D (fast2d_prog, program_2d; sharpen_fg.c),
  * so it is a peer of FSR 1's EASU+RCAS upscale (sharpen_fg.c kind 2) on the frame-generation path too.
  *
  * FS_FAST is Snapdragon Game Super Resolution 1 (Qualcomm, BSD-3-Clause, sgsr1_shader_mobile.frag, RGBA mode) ported to GLES2: the reference's
  * textureGather is point fetches of the same texels (external images have no gather), the fastLanczos2 edge-directed kernel (lz/wy) is the reference's,
- * edgeSharpness follows render-sharpness (1 + sharp: 2.0 = the reference's at high, 1.0 none). The base is a Catmull-Rom in five bilinear taps, the result
+ * edgeSharpness follows render-sharpness (1 + sharp: 2.0 = the reference's at high, 1.0 none). The base is the reference's bilinear, the result
  * is clamped into the range of the four nearest texels so it cannot ring, and the edge vote is a soft gate (smoothstep, not the reference's hard
  * threshold) so a pixel does not flip between the two paths from frame to frame. Sharper than the shimmer-faded variant before it, with the crawl SGSR's
  * kernel shows on an aliased game's foliage one-to-one.
  *
- * Each texel is read once (2026-12-22): t0..t3 are the four nearest (the clamp, the bilinear the edge test uses, and the kernel's inner four), an edge adds
- * the kernel's outer eight. 9 fetches in flat areas and 17 on edges; it was 14 and 26 (the inner four twice, half of the up/down reads unused). Colours and
- * weights are mediump, texel positions stay highp. Adreno 732, 1280x720 -> 2560x1440: 4.03 -> 2.71 ms, the same picture. A bilinear base (the
- * reference's own) would take 2.28 ms, but costs 6-10 % of the sharpness: not taken. */
+ * Each texel is read once (2026-12-22): t0..t3 are the four nearest (the bilinear base, the clamp and the kernel's inner four), an edge adds the kernel's
+ * outer eight: 4 fetches in flat areas and 12 on edges (14 and 26 before, with a Catmull-Rom base). Colours and weights are mediump, texel positions stay
+ * highp. Adreno 732, 1280x720 -> 2560x1440: 4.03 -> 2.28 ms. The Catmull-Rom base on the same fetches (17 on edges) took 2.71 ms and is 6-10 % sharper:
+ * the owner chose the faster one. */
 #ifndef APKLAYER_SHARPEN_FAST_H
 #define APKLAYER_SHARPEN_FAST_H
 static const char *FS_FAST =
@@ -55,11 +55,6 @@ static const char *FS_FAST =
     "    mediump float fy = clamp((1.0 + sharp) * a.y / a.x, mn, mx);\n"
     "    dl = clamp(fy - cw, -sharp * 23.0 / 255.0, sharp * 23.0 / 255.0) * gate;  /* sharp 1.0 = the reference at high */\n"
     "  }\n"
-    "  /* the base, flat or edge: Catmull-Rom */\n"
-    "  mediump vec2 f2 = f * f, w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f2 * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f2 * (-0.5 + 0.5 * f), w12 = w1 + w2;\n"
-    "  vec2 a5 = q - inv, b5 = r + inv, m5 = q + w2 / w12 * inv;\n"
-    "  mediump float k0 = w12.x * w0.y, k1 = w0.x * w12.y, k2 = w12.x * w12.y, k3 = w3.x * w12.y, k4 = w12.x * w3.y;\n"
-    "  color = (texture2D(tex, vec2(m5.x, a5.y)).rgb * k0 + texture2D(tex, vec2(a5.x, m5.y)).rgb * k1 + texture2D(tex, m5).rgb * k2 + texture2D(tex, vec2(b5.x, m5.y)).rgb * k3 + texture2D(tex, vec2(m5.x, b5.y)).rgb * k4) / (k0 + k1 + k2 + k3 + k4);\n"
     "  color = clamp(color + dl, lo, hi);\n"
     "  gl_FragColor = vec4(color, 1.0);\n"
     "}\n";

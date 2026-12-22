@@ -202,8 +202,8 @@ Overlay {
                         title: "Upscaling";
                         help: "Sharpens a scaled picture instead of a soft stretch (with anti-aliasing). On the next start.";
                         ChoiceRow {
-                            labels: root.tight ? ["FSR 1", "SGSR 1", "Neural", "Off"] : ["FSR 1", "SGSR 1", "Neural (beta)", "Off"];
-                            values: ["sharp", "sgsr1", "neural", "off"];
+                            labels: root.tight ? ["Off", "FSR 1", "SGSR 1", "Neural"] : ["Off", "FSR 1", "SGSR 1", "Neural (beta)"];
+                            values: ["off", "sharp", "sgsr1", "neural"];
                             current: Backend.app-render-filter-setting;
                             enabled: !Backend.busy;
                             reserve: root.reserve;
@@ -217,7 +217,7 @@ Overlay {
                             labels: root.tight ? ["Mid", "Off", "Low", "High"] : ["Medium", "Off", "Low", "High"];
                             values: ["", "off", "low", "high"];
                             current: Backend.app-render-sharpness-setting;
-                            enabled: !Backend.busy;
+                            enabled: !Backend.busy && Backend.app-render-filter-setting != "off";
                             reserve: root.reserve;
                             cap: 1201px;
                             min-cell: root.tight ? 64px : 104px;
@@ -232,7 +232,7 @@ Overlay {
                             labels: root.tight ? ["Mid", "Off", "Low", "High"] : ["Medium", "Off", "Low", "High"];
                             values: ["", "off", "low", "high"];
                             current: Backend.app-render-sharpness-setting;
-                            enabled: !Backend.busy;
+                            enabled: !Backend.busy && Backend.app-render-filter-setting != "off";
                             reserve: root.reserve;
                             cap: 1201px;
                             min-cell: root.tight ? 64px : 104px;

@@ -23,9 +23,6 @@ std::vector<Gpu> listGpus(const Layout& layout);
 // cached per compositor socket in $XDG_RUNTIME_DIR/apklayer-compositor-modifiers; "" when unknown (not cached). The graphics HAL gives a
 // GPU-render buffer that may reach the compositor a tiled modifier from these (bridge/hals/graphics/modifiers.c).
 std::string compositorModifiers(const Layout& layout);
-// true when the machine has no dedicated GPU (every Vulkan device is integrated): the default render-filter is SGSR 1 (fast, one pass) there rather than
-// FSR 1 (cli/run.cpp). The shell's APKLAYER_SHELL_QUERY=devtype on --compositor-gpu (feedback.c), cached per compositor; a failed query reads as false.
-bool compositorIntegrated(const Layout& layout);
 // The instance's GPU: APKLAYER_GPU, else <instance root>/gpu, else the compositor's, else a real GPU, else a software (cardOnly) device, else the first.
 // nullptr: no DRM device at all.
 const Gpu* instanceGpu(const std::vector<Gpu>& gpus, const Instance& instance);

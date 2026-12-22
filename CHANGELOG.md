@@ -1,10 +1,10 @@
 ## 2026-12-22: released v0.5.23 (runtime 0.5.23, prebuilts c145027e)
 - GitHub release with 42 files, releases.json updated; dry runs first caught the stale Nix pin and the Sailfish build.
 
-## 2026-12-22: SGSR 1 a third lighter, and named so in the manager
-- `bridge/shell/sharpen_fast.h`: every texel is read once (9 fetches in flat areas, 17 on edges; before 14 and 26: the four nearest were read again by the edge kernel, half of the up/down reads were thrown away), colours and weights mediump. Adreno 732 tablet (Turnip 26.3.2), 1280x720 -> 2560x1440, wall ms a frame, median of 9 interleaved runs of 120 frames: 4.03 -> 2.71 (-33 %).
-- Same picture: on the Adreno at most 40 of 8.3 M channel values differ by more than 2 levels (3 game frames, 960x540 -> 1920x1080); on the RTX 5060 Ti the scores against the real 1080p frames of 6 games are equal (SSIM 0.9286 / 0.8960 at 65 / 50 %). `SHARPEN_FG_UP=1` passes on both.
-- Tried, not taken: the reference's bilinear base instead of Catmull-Rom 2.28 ms, sharpness 0.576 -> 0.539 (65 %) and 0.691 -> 0.624 (50 %, aliased input); skipping nearly flat pixels brought nothing.
+## 2026-12-22: no upscaling or sharpening by default; SGSR 1 nearly twice as fast, and named so in the manager
+- Default (owner): an unset `render-filter` is `off` on every machine (before: SGSR 1 without a dedicated GPU, FSR 1 with one): the compositor stretches a window drawn at a render scale. A stored setting stays as it is. The manager shows Off first and greys the sharpness out while it is off; with a filter on, the level is still medium unless set. Removed with it: `compositorIntegrated` (cli/gpus.cpp) and the shell's `APKLAYER_SHELL_QUERY=devtype`, used only for that default. Frame generation is separate and keeps the light sharpening of its own pictures.
+- SGSR 1 (`bridge/shell/sharpen_fast.h`): every texel is read once, mediump colours, and the reference's bilinear base instead of Catmull-Rom (owner: the faster one): 4 fetches in flat areas, 12 on edges; before 14 and 26. Adreno 732 tablet (Turnip 26.3.2), 1280x720 -> 2560x1440, wall ms a frame, median of 9 interleaved runs of 120 frames: 4.03 -> 2.28 (-43 %); with the Catmull-Rom base 2.71 and the same picture as before.
+- What the bilinear base costs against the real 1080p frames of 6 games (sharpness 0.5; before -> now): smooth input at 65 % SSIM 0.9286 -> 0.9239, detail 0.576 -> 0.539; aliased input at 50 % SSIM 0.8226 -> 0.8245, detail 0.691 -> 0.624.
 - Manager: the button "Fast" is "SGSR 1" and stores `sgsr1`; `fast` is still read as it, and a stored `sgsr1` no longer shows as FSR 1.
 
 ## 2026-12-22: PR #17 merged: the Bluetooth helper is the hub's only
