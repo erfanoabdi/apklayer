@@ -36,9 +36,13 @@ static int carUsb(const Layout& l, const Instance& inst, const std::vector<std::
         else die(usage);
     }
     auth();
+    unlink(sock.c_str());
+    unlink(log.c_str());  // an earlier `sudo apklayer` left a root-owned one the next plain run cannot write
     std::string daemon = join(l.native, "bin/apklayer-aoa");
     // root's shell writes its own pid, then becomes the daemon (exec); setsid keeps it past this command
-    std::string cmd = sudo + "setsid sh -c 'echo $$ > " + pidfile + "; exec " + daemon + " --socket " + sock + " --owner " + std::to_string(getuid()) + extra + "' >" + log + " 2>&1 </dev/null &";
+    std::string cmd = sudo + "setsid sh -c 'echo $$ > " + pidfile + "; exec " + daemon + " --socket " + sock + " --owner " + (geteuid() == 0 ? getenvOr("SUDO_UID", "0") : std::to_string(getuid())) + extra + "' >" + log + " 2>&1 </dev/null & "
+                      // the daemon's socket appears once it has the port: a refusal (port held, no UDC) is this command's error, not only the log's
+                      "for i in $(seq 50); do [ -S " + sock + " ] && exit 0; sleep 0.1; done; cat " + log + " >&2; exit 1";
     return system(cmd.c_str()) == 0 ? 0 : 1;
 }
 

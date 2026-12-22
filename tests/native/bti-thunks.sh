@@ -5,6 +5,7 @@
 set -eu
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 [ "$(uname -m)" = aarch64 ] && command -v qemu-aarch64 >/dev/null && command -v gcc >/dev/null || { echo "skip: needs an aarch64 host with qemu-user (apt install qemu-user) and gcc"; exit 0; }
+git -C "$repo" rev-parse -q --verify "${BTI_OLD_REF:-1a9ce90d^}^{commit}" >/dev/null 2>&1 || { echo "skip: the control needs the git history (a pushed tree copy has none)"; exit 0; }
 w=$(mktemp -d /tmp/apklayer-bti-XXXXXX)
 trap 'rm -rf "$w"' EXIT
 cf="-O1 -mbranch-protection=standard -Wl,-z,force-bti"
