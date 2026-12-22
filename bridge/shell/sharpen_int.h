@@ -96,6 +96,8 @@ struct sharpen {
     int aa_off, aa_smaa;                          /* APKLAYER_SHARPEN_AA=off|smaa: test knobs (FSR 1 alone; SMAA ultra where CMAA2 would run), not settings */
     int fp32;                                     /* the passes in highp, bit 0 EASU, bit 1 RCAS: APKLAYER_SHARPEN_FP16=0 both, =easu / =rcas only that one in 16 bit (A/B) */
     struct slot out[SLOTS];
+    uint32_t trimmed;                             /* slots whose buffer was freed (sharpen_trimmed): their wl_buffers go too */
+    int peak, peak0, picks;                       /* output slots held at once, at most, in this stretch of picks and the one before (slots_trim) */
     int nobuf_w, nobuf_h;                         /* the output size no buffer could be made for (pick_slot does not try it again) */
     int last;
     uint64_t accept[64];
@@ -118,6 +120,7 @@ GLuint sh_mid_ensure(struct sharpen *s, int ow, int oh);           /* EASU's out
 int sh_pick_slot(struct sharpen *s, int ow, int oh, int *fresh);   /* a free output slot made at ow x oh; -2 all held, -1 no buffer */
 int sh_slot_make(struct sharpen *s, struct slot *o, int w, int h); /* a dmabuf of a modifier the compositor takes, imported as a GL target */
 void sh_slot_free(struct sharpen *s, struct slot *o);
+void sh_slot_trim(struct sharpen *s, int i);                       /* free output slot i gives its buffer back (sharpen_trimmed tells the window) */
 void sh_gpu_end(struct sharpen *s);                                /* waited for, or (s->async) a native fence in s->fence */
 void sh_draw(void);                                                /* the fullscreen triangle */
 

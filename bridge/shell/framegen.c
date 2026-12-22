@@ -382,6 +382,15 @@ static void release_all(struct fgwin *fg, int buf)
     fg->shown = 0;
 }
 
+/* the GPU memory goes back (framegen_release): idle for FG_IDLE_FREE_MS, or off for this window; the next frame's draw makes it again */
+static void free_mem(struct fgwin *fg, int off)
+{
+    if (!fg->s || fg->freed > off) return;
+    if (framegen_release(fg->s, off) < 0) { fg->arr_ms = now_ms(); return; }  /* the neural pass runs: later */
+    sharpen_win_trim(fg->w);
+    fg->freed = off + 1;
+}
+
 static int want_n(const struct window *w)
 {
     int n = framegen_n();
@@ -412,10 +421,9 @@ int fgwin_set(const struct window *w) { return want_n(w) >= 2; }  /* the setting
 static struct fgwin *get_fg(struct window *w, int slots, int keep)
 {
     int n = want_n(w);
-    if (n < 2) return NULL;
     struct fgwin *fg = w->fg;
-    if (fg_global_off || (fg && fg->dead)) {
-        if (fg) release_all(fg, fg->slots ? -1 : keep);
+    if (n < 2 || fg_global_off || (fg && fg->dead)) {  /* off (also switched off while it ran: the pictures it held go back) */
+        if (fg) { release_all(fg, fg->slots ? -1 : keep); free_mem(fg, 1); }
         return NULL;
     }
     if (!fg) {
@@ -438,6 +446,8 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
 static void arrive(struct fgwin *fg, int id, int pair_ok)
 {
     long long now = fgc_mono_us();
+    fg->arr_ms = now_ms();
+    fg->freed = 0;
     fgc_track(fg, now);
     if (fgc_debug()) fg->st_app++;
     if (fg->pp >= 0 && fg->pp != id) drop_app(fg, fg->pp);
@@ -545,6 +555,16 @@ void fgwin_poll(struct window *w)
         if (T < fg->q[0].idx) T = fg->q[0].idx;            /* late: shown at the next refresh, whatever its number */
         if (commit_due(fg, T)) plan(fg, now);
     }
+    if (fgwin_idle_ms(w) == 0) free_mem(fg, 0);
+}
+
+/* ms until an idle window's memory goes back (the main loop's timeout), -1: not idle, or done */
+int fgwin_idle_ms(const struct window *w)
+{
+    const struct fgwin *fg = w->fg;
+    if (!fg || !fg->s || fg->freed || fg->nq || fg->nz || fg->cb || fg->cycle_ms) return -1;
+    long long left = fg->arr_ms + FG_IDLE_FREE_MS - now_ms();
+    return left > 0 ? (int)left : 0;
 }
 
 int fgwin_busy(struct window *w) { return w->fg && (w->fg->nq || w->fg->nz || w->fg->cycle_ms != 0); }
@@ -567,5 +587,6 @@ int fgwin_upscales(const struct window *w) { (void)w; return 0; }
 void fgwin_forget(struct window *w, int buf) { (void)w; (void)buf; }
 void fgwin_poll(struct window *w) { (void)w; }
 int fgwin_busy(struct window *w) { (void)w; return 0; }
+int fgwin_idle_ms(const struct window *w) { (void)w; return -1; }
 void fgwin_destroy(struct window *w) { (void)w; }
 #endif

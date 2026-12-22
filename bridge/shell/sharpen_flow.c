@@ -48,9 +48,9 @@ struct sflow {
     struct { long long id; struct rt l[4]; int used; } py[3];  /* luma pyramids (1/4, 1/8, 1/16, 1/32) of the last frames, by the caller's frame number: a
                                                              * frame is the b of one pair and the a of the next, so each is built once */
     int tick;
-    struct rt mv32, mv16, tmv;                             /* the coarse fields, the propagation's other target */
+    struct rt mv32, mv16, tmv, sm0;                        /* the coarse fields, the propagation's other target, the static mask before its fill */
     struct rt gm, gc[2], gcl[2], gp[2];                    /* the global model's steps: the 1/32 mode, cost grids, column minima, grid minima */
-    struct { long long a, b; struct rt mv, sm, sm0, gk, gmv, gf, oc; int ok; } c[2];  /* the last two pairs: field, static mask (and before the fill), brightness gain, global model */
+    struct { long long a, b; struct rt mv, sm, gk, gmv, gf, oc; int ok; } c[2];  /* the last two pairs: field, static mask, brightness gain, global model */
     int next;
 };
 
@@ -222,20 +222,34 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
     pass(f->occ, f->c[k].oc.fbo, w[1], h[1]);  /* the occlusion fill, from the final field */
     bind(f->occ, "mv", 2, GL_TEXTURE_2D, f->c[k].mv.tex);
     bind(f->occ, "gmv", 5, GL_TEXTURE_2D, f->c[k].gf.tex); bind(f->occ, "gk", 6, GL_TEXTURE_2D, gk); bind(f->occ, "la", 0, GL_TEXTURE_2D, la[0].tex); bind(f->occ, "lb", 1, GL_TEXTURE_2D, lb[0].tex); tri();
-    if (!mask_ensure(&f->c[k].sm, ow, oh) || !mask_ensure(&f->c[k].sm0, ow, oh)) return -1;
+    if (!mask_ensure(&f->c[k].sm, ow, oh) || !mask_ensure(&f->sm0, ow, oh)) return -1;
     GLuint mp = f->smask[ext ? 1 : 0];
-    pass(mp, f->c[k].sm0.fbo, ow, oh);
+    pass(mp, f->sm0.fbo, ow, oh);
     bind(mp, "texA", 0, target, a); bind(mp, "texB", 1, target, b); bind(mp, "mv", 2, GL_TEXTURE_2D, f->tmv.tex); bind(mp, "gmv", 3, GL_TEXTURE_2D, f->c[k].gf.tex); bind(mp, "gk", 4, GL_TEXTURE_2D, gk);
     glUniform2f(glGetUniformLocation(mp, "msz"), (float)f->c[k].mv.w, (float)f->c[k].mv.h);
     tri();
     GLuint fp = f->sfill[ext ? 1 : 0];  /* the mask's holes filled */
     pass(fp, f->c[k].sm.fbo, ow, oh);
-    bind(fp, "texA", 0, target, a); bind(fp, "texB", 1, target, b); bind(fp, "sm", 2, GL_TEXTURE_2D, f->c[k].sm0.tex); bind(fp, "gk", 4, GL_TEXTURE_2D, gk);
+    bind(fp, "texA", 0, target, a); bind(fp, "texB", 1, target, b); bind(fp, "sm", 2, GL_TEXTURE_2D, f->sm0.tex); bind(fp, "gk", 4, GL_TEXTURE_2D, gk);
     tri();
     glActiveTexture(GL_TEXTURE0);
     f->c[k].a = ida; f->c[k].b = idb;
     f->c[k].ok = 1;
     return k;
+}
+
+void sflow_trim(struct sflow *f)
+{
+    if (!f) return;
+    struct rt *r[] = { &f->mv32, &f->mv16, &f->tmv, &f->sm0, &f->c[0].mv, &f->c[0].oc, &f->c[0].sm, &f->c[1].mv, &f->c[1].oc, &f->c[1].sm };
+    for (unsigned i = 0; i < sizeof r / sizeof *r + 12; i++) {
+        struct rt *t = i < sizeof r / sizeof *r ? r[i] : &f->py[(i - sizeof r / sizeof *r) / 4].l[(i - sizeof r / sizeof *r) % 4];
+        if (t->fbo) glDeleteFramebuffers(1, &t->fbo);
+        if (t->tex) glDeleteTextures(1, &t->tex);
+        memset(t, 0, sizeof *t);
+    }
+    f->c[0].ok = f->c[1].ok = 0;
+    for (int i = 0; i < 3; i++) f->py[i].id = -1;
 }
 
 int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long ida, long long idb, float t, float ag,

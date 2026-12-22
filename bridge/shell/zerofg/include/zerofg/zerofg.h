@@ -178,6 +178,10 @@ class Interpolator {
                 VkFormat input_format,
                 VkFormat output_format);
 
+  // apklayer patch: frees the working resources (every submission done) until
+  // the next Resize; Interpolate fails meanwhile.
+  void Release();
+
   // Records commands that generate a temporal frame between previous and
   // current.
   //

@@ -478,15 +478,32 @@ extern "C" double zfg_gpu_us(struct zfg *z)
 extern "C" const char *zfg_name(struct zfg *z) { return z && !z->running ? z->name : ""; }
 extern "C" int zfg_discrete(struct zfg *z) { return z && !z->running ? z->discrete : 0; }
 
+static void mid_free(zfg *z)
+{
+    if (z->midview) z->vkDestroyImageView(z->dev, z->midview, nullptr);
+    if (z->mid) z->vkDestroyImage(z->dev, z->mid, nullptr);
+    if (z->midmem) z->vkFreeMemory(z->dev, z->midmem, nullptr);
+    z->midview = VK_NULL_HANDLE; z->mid = VK_NULL_HANDLE; z->midmem = VK_NULL_HANDLE; z->zw = z->zh = 0;
+}
+
+extern "C" void zfg_release(struct zfg *z)
+{
+    if (!z) return;
+    job_end(z);
+    if (!z->zi || !z->mid) return;
+    z->jw = z->jh = 0;  // zfg_ready sizes the engine again
+    z->vkQueueWaitIdle(z->q);
+    for (Ctx &c : z->c) ctx_wait(z, &c);
+    mid_free(z);
+    z->zi->Release();
+}
+
 static int size_engine(zfg *z, int w, int h, VkFormat fmt)
 {
     if (z->zi && z->zw == w && z->zh == h && z->zfmt == fmt && z->mid) return 0;
     z->vkQueueWaitIdle(z->q);
     for (Ctx &c : z->c) ctx_wait(z, &c);
-    if (z->midview) z->vkDestroyImageView(z->dev, z->midview, nullptr);
-    if (z->mid) z->vkDestroyImage(z->dev, z->mid, nullptr);
-    if (z->midmem) z->vkFreeMemory(z->dev, z->midmem, nullptr);
-    z->midview = VK_NULL_HANDLE; z->mid = VK_NULL_HANDLE; z->midmem = VK_NULL_HANDLE; z->zw = z->zh = 0;
+    mid_free(z);
     if (z->zi->Resize((uint32_t)w, (uint32_t)h, fmt, VK_FORMAT_A2B10G10R10_UNORM_PACK32) != zerofg::Status::kSuccess) return -1;
     VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32; ci.extent = { (uint32_t)w, (uint32_t)h, 1 }; ci.mipLevels = 1; ci.arrayLayers = 1;

@@ -315,6 +315,9 @@ static void forget_impl(struct sharpen *s, int buf)
     s->zst_id[buf] = -2;
 #endif
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
+#ifdef HAVE_SHARPEN_ZFG
+    if (s->zst[buf].bo) sh_slot_free(s, &s->zst[buf]);  /* its staging copy: a window's fewer or smaller buffers kept the old ones */
+#endif
     glDeleteTextures(1, &s->in[buf].tex);
     s->destroy_image(s->dpy, s->in[buf].image);
     memset(&s->in[buf], 0, sizeof s->in[buf]);
@@ -679,6 +682,36 @@ static int render_snap_impl(struct sharpen *s, int snap, int ow, int oh, float s
     return neural_frame(s, snap, &s->out[k], k, ow, oh, sharp, slot);
 }
 
+static void slot_trim(struct sharpen *s, int i)
+{
+    slot_free(s, &s->out[i]);
+    __atomic_or_fetch(&s->trimmed, 1u << i, __ATOMIC_RELAXED);
+}
+
+/* apklayer patch: the ring gives back what the window no longer needs: every 512 picks the free slots of another size, and those beyond one more than were
+ * held at once in the last two stretches (a depth of 9 at 20 fps, then 2 at 60: up to 27 MB a slot at 2136x3200). Called with slot k just picked */
+static void slots_trim(struct sharpen *s, int k, int ow, int oh)
+{
+    int held = 1, made = 0;
+    for (int i = 0; i < SLOTS; i++) { held += s->out[i].busy && i != k; made += s->out[i].bo && s->out[i].w == ow && s->out[i].h == oh; }
+    if (held > s->peak) s->peak = held;
+    if (++s->picks < 512) return;
+    int keep = (s->peak > s->peak0 ? s->peak : s->peak0) + 1;
+    s->peak0 = s->peak; s->peak = held; s->picks = 0;
+    for (;;) {
+        int f = -1;
+        for (int i = 0; i < SLOTS; i++) {
+            struct slot *o = &s->out[i];
+            if (o->busy || !o->bo || i == k) continue;
+            if (o->w == ow && o->h == oh ? made <= keep : s->tick - o->used < 512) continue;
+            if (f < 0 || o->used < s->out[f].used) f = i;
+        }
+        if (f < 0) return;
+        if (s->out[f].w == ow && s->out[f].h == oh) made--;
+        slot_trim(s, f);
+    }
+}
+
 /* the least recently used free output slot, its dmabuf made for ow x oh; -2: all are with the compositor, -1: no buffer could be made */
 static int pick_slot(struct sharpen *s, int ow, int oh, int *fresh)
 {
@@ -691,6 +724,9 @@ static int pick_slot(struct sharpen *s, int ow, int oh, int *fresh)
     for (int i = 0; i < SLOTS; i++)
         if (!s->out[i].busy && s->out[i].bo && s->out[i].w == ow && s->out[i].h == oh && (made < 0 || s->out[i].used < s->out[made].used)) made = i;
     if (made >= 0) k = made;
+    else  /* none at this size: a free buffer of another size goes for the new one, before an empty slot is filled (a resized window kept both sets) */
+        for (int i = 0, old = -1; i < SLOTS; i++)
+            if (!s->out[i].busy && s->out[i].bo && (old < 0 || s->out[i].used < s->out[old].used)) k = old = i;
     if (k < 0) {  /* the compositor holds them all: the newest frame waits for a release */
         if (!said_busy++) fprintf(stderr, "[sharpen] all %d output buffers are held by the compositor: the newest frame waits for a release\n", SLOTS);
         return -2;
@@ -701,7 +737,9 @@ static int pick_slot(struct sharpen *s, int ow, int oh, int *fresh)
         if (s->nobuf_w == ow && s->nobuf_h == oh) return -1;  /* failed at this size before: not three 4-byte-per-pixel allocations again on every frame */
         if (slot_make(s, o, ow, oh) < 0) { slot_free(s, o); s->nobuf_w = ow; s->nobuf_h = oh; fprintf(stderr, "[sharpen] no output buffer %dx%d (%d modifiers offered, gl error 0x%x)\n", ow, oh, s->accept_n, glGetError()); return -1; }
         *fresh = 1;
+        __atomic_and_fetch(&s->trimmed, ~(1u << k), __ATOMIC_RELAXED);
     }
+    slots_trim(s, k, ow, oh);
     return k;
 }
 
@@ -958,6 +996,8 @@ GLuint sh_mid_ensure(struct sharpen *s, int ow, int oh) { return mid_ensure(s, o
 int sh_pick_slot(struct sharpen *s, int ow, int oh, int *fresh) { return pick_slot(s, ow, oh, fresh); }
 int sh_slot_make(struct sharpen *s, struct slot *o, int w, int h) { return slot_make(s, o, w, h); }
 void sh_slot_free(struct sharpen *s, struct slot *o) { slot_free(s, o); }
+void sh_slot_trim(struct sharpen *s, int i) { slot_trim(s, i); }
+uint32_t sharpen_trimmed(struct sharpen *s) { return s && __atomic_load_n(&s->trimmed, __ATOMIC_RELAXED) ? __atomic_exchange_n(&s->trimmed, 0, __ATOMIC_RELAXED) : 0; }
 void sh_gpu_end(struct sharpen *s) { gpu_end(s); }
 void sh_draw(void) { draw(); }
 

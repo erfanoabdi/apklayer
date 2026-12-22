@@ -344,6 +344,30 @@ double framegen_gpu_us(struct sharpen *s)
     return g >= 0 && u >= 0 ? g + u : g >= 0 ? g : u;
 }
 
+/* the pictures frame generation works in go back (the free output slots, the intermediate and staging copies, ZeroFG's working memory; off: its Vulkan
+ * device too): all made again by the next draw. -1: the neural pass holds the instance, nothing done (never waited for) */
+int framegen_release(struct sharpen *s, int off)
+{
+    if (!s || pthread_mutex_trylock(&s->lock) != 0) return -1;
+    if (s->ready) {
+        eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
+#ifdef HAVE_SHARPEN_ZFG
+        if (!off) zfg_release(s->zfg);
+        else if (s->zfg) { zfg_close(s->zfg); s->zfg = NULL; s->zfg_tried = 0; }
+        if (s->zmid.bo) sh_slot_free(s, &s->zmid);
+        if (s->omid.bo) sh_slot_free(s, &s->omid);
+        for (int i = 0; i < BUFS; i++) if (s->zst[i].bo) { sh_slot_free(s, &s->zst[i]); s->zst_id[i] = -2; }
+#endif
+        if (s->gmid.bo) sh_slot_free(s, &s->gmid);
+        sflow_trim(s->flow);
+        for (int i = 0; i < SLOTS; i++) if (!s->out[i].busy && s->out[i].bo) sh_slot_trim(s, i);
+        glFlush();
+        eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+    pthread_mutex_unlock(&s->lock);
+    return 0;
+}
+
 void framegen_set_pair(struct sharpen *s, long long a, long long b) { if (s) { s->fg_ida = a; s->fg_idb = b; } }
 void framegen_set_sharp(struct sharpen *s, int on) { if (s) s->fg_sharp = on; }
 

@@ -229,7 +229,16 @@ static int attach_slot(struct window *w, struct swin *sw, int slot, int fresh, i
     wl_surface_attach(w->surface, sw->wl[slot], 0, 0);
     surface_damage(w->surface, 0, 0, ow, oh);
     wl_surface_commit(w->surface);
+    sharpen_win_trim(w);
     return 0;
+}
+
+/* the wl_buffers of slots whose memory was given back (the compositor's import holds it until then) */
+void sharpen_win_trim(struct window *w)
+{
+    struct swin *sw = w->sharp;
+    uint32_t m = sw ? sharpen_trimmed(sw->s) : 0;
+    for (int i = 0; m && i < OUT_SLOTS; i++) if (m & (1u << i)) sharpen_win_slot_unbind(w, i);
 }
 
 /* the output slot `slot` holds the filtered frame of app buffer `buf`: its wl_buffer is made (a new slot) and shown, then the app's buffer goes back */
@@ -423,7 +432,12 @@ int sharpen_win_timeout(void)
         if (windows[i].client && ((windows[i].sharp && ((struct swin *)windows[i].sharp)->fence_fd >= 0) || fgwin_busy(&windows[i]))) return 1000;  /* the fence wakes the loop; this is the hung-GPU watchdog (FSR and framegen) */
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && windows[i].sharp && (((struct swin *)windows[i].sharp)->state == S_PREPARING || ((struct swin *)windows[i].sharp)->pending >= 0)) return 25;
-    return -1;
+    int t = -1;
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        int k = windows[i].client ? fgwin_idle_ms(&windows[i]) : -1;
+        if (k >= 0 && (t < 0 || k < t)) t = k;
+    }
+    return t;
 }
 
 int sharpen_win_fd(void) { return ep; }
@@ -602,6 +616,7 @@ int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int 
 struct sharpen *sharpen_win_sharpen(struct window *w) { (void)w; return 0; }
 float sharpen_win_sharpness(const struct window *w) { (void)w; return 0; }
 void sharpen_win_slot_unbind(struct window *w, int slot) { (void)w; (void)slot; }
+void sharpen_win_trim(struct window *w) { (void)w; }
 void sharpen_win_ep_add(int fd) { (void)fd; }
 void sharpen_win_ep_del(int fd) { (void)fd; }
 #endif

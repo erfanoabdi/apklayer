@@ -66,6 +66,8 @@ int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int ou
  * real frame): the filter on that app buffer alone. sharpness as sharpen_render. Same 0/-1/-2/-3 contract and fence as framegen_render_async; framegen_gpu_us
  * counts the upscale too. */
 int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int out_w, int out_h, int kind, float sharpness, int *slot, int *fresh, int *fence);
+/* frame generation is idle, or off: its memory goes back until the next draw (off: ZeroFG's Vulkan device too). 0, -1 not now (the neural pass runs) */
+int framegen_release(struct sharpen *s, int off);
 /* The neural upscaler (sharpen_nn.c) instead of FSR 1 on an upscale; FSR 1 where it cannot run (ES 3.1 compute or the weights missing). Before sharpen_render, every frame. */
 void sharpen_set_neural(struct sharpen *s, int on);
 /* render-filter fast (sharpen_fast.h, apklayer patch): one SGSR 1 pass instead of FSR 1's chain (no anti-aliasing, no temporal pass) on an upscale; FSR 1 where it does not build. Before sharpen_render. */
@@ -78,6 +80,7 @@ int sharpen_neural_capture(struct sharpen *s, int buf, int out_w, int out_h, int
 int sharpen_render_snapshot(struct sharpen *s, int snap, int out_w, int out_h, float sharpness, int *slot, int *fresh);
 int sharpen_slot_info(struct sharpen *s, int slot, struct sharpen_out *out);
 void sharpen_slot_release(struct sharpen *s, int slot);   /* the compositor is done with it */
+uint32_t sharpen_trimmed(struct sharpen *s);              /* the output slots (bits) whose buffers were freed since the last call and not made again: drop their wl_buffers */
 int sharpen_slots_free(struct sharpen *s);                 /* output slots not held (made or not yet): framegen leaves the filter some */
 /* test aid: the pixels of the last rendered slot (out_w * out_h * 4, XRGB little endian) */
 int sharpen_readback(struct sharpen *s, int slot, void *rgba);

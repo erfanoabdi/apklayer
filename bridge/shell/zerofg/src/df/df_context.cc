@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
-// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations, flow_coarse_stride, final_candidates and halo_fill, the densification's weight exponent, a record's descriptors and discards batched (docs/PATCHES.md).
+// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations, flow_coarse_stride, final_candidates and halo_fill, the densification's weight exponent, a record's descriptors and discards batched, no memory for what the texture form never touches, Release (docs/PATCHES.md).
 // ReallyZero (Mode::kReallyZero), the dense flow: RC5 seed 2 from the ZeroFG laboratory, the Eco form of its `df` profile
 // (testbed/src/core/df_runner.cc on the algorithm repository), written from the published algorithms (DIS, Kroeger et al. 2016; the Super SloMo
 // midpoint flow) and the laboratory's own cleanup:
@@ -227,6 +227,8 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     return Status::kSuccess;
   }
 
+  void Release() override { DestroyWorking(); }  // apklayer patch: until the next Resize (its passes cost 1-3 ms of that, not worth keeping)
+
   Status Interpolate(VkCommandBuffer command_buffer, const Image& previous, const Image& current, float phase,
                      const Image& output) override {
     return InterpolateAt(command_buffer, previous, current, phase, output, pair_repeat_);
@@ -281,6 +283,10 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     const bool write_direct = output_or_null && direct_output_ && (output_or_null->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
     if (output_or_null && !write_direct && (output_or_null->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0) {
       return Status::kInvalidArgument;
+    }
+    if (output_or_null && !write_direct) {
+      const Status status = EnsureFallbackOutput();  // apklayer patch
+      if (status != Status::kSuccess) return status;
     }
 
     phase_ = phase;
@@ -452,14 +458,12 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       const Status status = image.Create(vulkan_, dispatch_, finest.w, finest.h, VK_FORMAT_R16G16B16A16_SFLOAT, work);
       if (status != Status::kSuccess) return status;
     }
-    Status status = fallback_output_.Create(vulkan_, dispatch_, width_, height_, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
-                                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    if (status != Status::kSuccess) return status;
+    Status status = Status::kSuccess;
 
     const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     const VkDeviceSize pixels = VkDeviceSize(PictureW()) * PictureH();
     const std::array<std::pair<OwnedBuffer*, VkDeviceSize>, 5> buffers = {{
-        {&pyramid_, VkDeviceSize(std::max(1u, pyramid_floats_)) * 4},
+        {&pyramid_, 256},  // apklayer patch: only bound (upstream: pyramid_floats_ * 4); the pyramid is textures, no pass is built with df_down's buffer form
         {&flow_, VkDeviceSize(std::max(1u, flow_vectors_)) * 8},
         {&patch_flow_, VkDeviceSize(max_patches_) * 16},
         {&middle_, pixels * 4},
@@ -490,6 +494,13 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       return Status::kVulkanError;
     }
     return Status::kSuccess;
+  }
+
+  // apklayer patch: made for the first output that cannot be written directly (upstream: always; the shell's never needs it).
+  Status EnsureFallbackOutput() {
+    if (fallback_output_.image() != VK_NULL_HANDLE) return Status::kSuccess;
+    return fallback_output_.Create(vulkan_, dispatch_, width_, height_, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
   }
 
   Status EnsureCropImages() {
@@ -721,8 +732,7 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     // RZ+ HUD hold: each pixel's run of pairs (shaders/df/df_final.comp, acc[]); the dummy elsewhere.
     if (product_)
       for (uint32_t set = 0; set < uint32_t(P(Stage::kFinal).sets.size()); ++set) BindBuffer(Stage::kFinal, set, 5, hud_runs_);
-    for (Stage stage : {Stage::kFinal, Stage::kClean})
-      for (uint32_t set = 0; set < uint32_t(P(stage).sets.size()); ++set) BindStorageImage(stage, set, 20, fallback_output_.view());
+    // Binding 20, the output, is written by each record before its dispatches (apklayer patch: no placeholder, the internal image is made on demand).
   }
 
   // ---- recording ---------------------------------------------------------------------------------------------------------------------------

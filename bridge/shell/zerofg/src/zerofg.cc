@@ -107,6 +107,11 @@ Status Interpolator::Resize(uint32_t width, uint32_t height,
   return Status::kSuccess;
 }
 
+void Interpolator::Release() {  // apklayer patch
+  for (const auto& context : contexts_) context->Release();
+  pair_valid_ = false;
+}
+
 Status Interpolator::Interpolate(VkCommandBuffer command_buffer,
                                  uint32_t frame_context_index,
                                  const Image& previous,

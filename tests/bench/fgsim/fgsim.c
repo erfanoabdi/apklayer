@@ -93,6 +93,8 @@ int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int 
     return 0;
 }
 void sharpen_win_ep_add(int fd) { (void)fd; }
+void sharpen_win_trim(struct window *w) { (void)w; }
+int framegen_release(struct sharpen *s, int off) { (void)s; (void)off; return 0; }
 void sharpen_win_ep_del(int fd) { (void)fd; }
 void sharpen_win_slot_unbind(struct window *w, int slot) { (void)w; (void)slot; }
 void window_dmabuf_attach(struct window *w, int buf, const int32_t *d) { (void)w; (void)d; commit_pending = 1; pend_ct = buf_ct[buf]; }

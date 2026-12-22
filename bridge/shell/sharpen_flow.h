@@ -18,4 +18,6 @@ struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(con
  * without motion). */
 int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long ida, long long idb, float t, float ag,
                int sharp, int ow, int oh, GLuint fbo);
+/* its pictures go back (made again by the next draw); the programs stay */
+void sflow_trim(struct sflow *f);
 #endif

@@ -31,6 +31,8 @@ int zfg_busy(struct zfg *z);
 /* 1: zfg_draw can write out from a compute shader (storage usage with its modifier), so it can sharpen */
 int zfg_sharpens(struct zfg *z, const struct zfg_buf *out);
 int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg_buf *b, uint64_t seqa, uint64_t seqb, float t, const struct zfg_buf *out, float amt, int wait_fd, int *fence);
+/* the working memory (the engine's images and buffers, its picture) goes back; zfg_ready makes it again (on its thread). The device and its shaders stay */
+void zfg_release(struct zfg *z);
 /* the GPU time of a recent picture in us (timestamps), then forgotten; -1 none */
 double zfg_gpu_us(struct zfg *z);
 const char *zfg_name(struct zfg *z);

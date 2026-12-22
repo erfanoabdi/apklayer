@@ -10,6 +10,7 @@
 #define FG_MIN_SAMPLES 3      /* before that: cur is shown as it is */
 #define FG_SLOT_MISS_MAX 3    /* consecutive all-slots-held draws (none of ours queued) before the window gives up for good */
 #define FG_CYCLE_MS 1000      /* no frame callback for this long: back to the plain present */
+#define FG_IDLE_FREE_MS 30000 /* no app frame for this long and nothing queued: the GPU memory goes back until the next one */
 #define FG_DRAIN_MS 50        /* a cancelled draw: wait at most this for the GPU before its app buffers go back */
 #define FG_MAX 7              /* the multiplier "max": a new picture every refresh */
 #define FG_AHEAD_MAX 9        /* pictures drawn ahead: a pair's refreshes (4 at 30 fps on 120 Hz, 6 at 20 on 120 or 30 on 180, 9 at 20 on 180) */
@@ -66,6 +67,8 @@ struct fgwin {
     int depth;                /* pictures drawn ahead in use (the pacing line) */
     struct wl_callback *cb;   /* our frame callback (NULL = idle) */
     long long cycle_ms;       /* last refresh step (the watchdog; 0 = idle) */
+    long long arr_ms;         /* the last app frame (ms), for FG_IDLE_FREE_MS */
+    int freed;                /* framegen_release ran since: 1 idle, 2 off (nothing left to free) */
     int dead, slot_misses;
     long long st_t0, st_last; /* statistics (APKLAYER_FRAMEGEN_DEBUG) */
     long st_app, st_draw, st_repeat, st_hold, st_miss, st_redraw, st_still, st_skip;
