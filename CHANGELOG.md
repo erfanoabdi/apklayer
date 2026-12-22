@@ -1,3 +1,7 @@
+## 2026-12-22: Manager Hardware tab: full notes on a turned phone (click 0.5.22.35)
+- The "Not available here" list is no longer elided there; the notes column is 24 px wider and its height estimate allows for the narrow lines.
+- Phone (haydn, 0.5.22.34 click repacked with the manager built on Parallels): all four landscape pages, one portrait page. manager/tests/ui.sh passes on UTM under xvfb-run.
+
 ## 2026-12-22: Ubuntu Touch manager: two Hardware columns again on a turned phone (click 0.5.22.34)
 - The 816 px limit for two columns was just above the X23 turned (about 812 px): one column, 7 pages instead of 4. Now 800 px; 800x360 windows keep one column.
 - Phone (haydn, click built on Parallels with click.sh): Hardware and Settings, portrait and landscape. Xvfb (UTM): every page at 568x320 (nothing cut with the runtime present), Hardware at 900x382 and 800x360.

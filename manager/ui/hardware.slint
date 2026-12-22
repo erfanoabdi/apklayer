@@ -179,7 +179,8 @@ component DomainNotes {
     in property <int> chosen;
     in property <length> text-w: 300px;  // the room of the texts (set by the card): a layout measures a wrapped Text as one line, so its height is estimated
     // 12 px text: ~6.6 px a character, 17 px a line (`extra` lines for the line breaks of a list)
-    function high(t: string, extra: int) -> length { (Math.ceil(t.character-count * 6.6px / max(root.text-w, 100px)) + extra) * 17px }
+    // a turned phone's column is narrow, where word wrapping wastes more of a line: a wider character
+    function high(t: string, extra: int) -> length { (Math.ceil(t.character-count * (Metrics.short ? 8px : 6.6px) / max(root.text-w, 100px)) + extra) * 17px }
     VerticalLayout {
         spacing: MaterialStyleMetrics.spacing_12;
         alignment: start;
@@ -196,9 +197,9 @@ component DomainNotes {
                 style: MaterialTypography.body_small;
                 color: MaterialPalette.on_surface_variant;
                 wrap: word-wrap;
-                overflow: Metrics.cramped ? TextOverflow.elide : TextOverflow.clip;  // little room: the first lines only
+                overflow: Metrics.cramped && !Metrics.short ? TextOverflow.elide : TextOverflow.clip;  // a small window: the first lines only
                 // graphics has the ANGLE row below: one line less, or a 320x568 window cuts it
-                height: Metrics.cramped ? (root.domain.name == "graphics" ? 35px : 52px) : root.high(self.text, 1);
+                height: Metrics.cramped && !Metrics.short ? (root.domain.name == "graphics" ? 35px : 52px) : root.high(self.text, 1);
             }
             if root.domain.name == "graphics" : GlesSettingsRow { text-w: root.text-w; }
             for o in root.domain.backends[root.chosen].options : OptionField { option: o; domain: root.domain.name; backend: root.chosen; }
@@ -220,8 +221,8 @@ component DomainCard {
         if Metrics.short : HorizontalLayout {
             padding: MaterialStyleMetrics.padding_16;
             spacing: MaterialStyleMetrics.spacing_16;
-            DomainChoice { domain: root.domain; chosen <=> root.chosen; width: 224px; horizontal-stretch: 0; }
-            DomainNotes { domain: root.domain; chosen: root.chosen; text-w: root.text-w - 240px; horizontal-stretch: 1; }
+            DomainChoice { domain: root.domain; chosen <=> root.chosen; width: 200px; horizontal-stretch: 0; }
+            DomainNotes { domain: root.domain; chosen: root.chosen; text-w: root.text-w - 216px; horizontal-stretch: 1; }
         }
     } } }
 }
