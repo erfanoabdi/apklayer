@@ -1,3 +1,11 @@
+## 2026-12-22: frame generation costs half the GPU time on an integrated GPU
+- 13 changes merged (docs/PATCHES.md "Lighter frame generation"); left out: the frame-rate governor (opt-in, no gain by default).
+- Adreno 732 tablet, 1280x720, 700 pictures: GPU 3.67 -> 1.83 ms a picture (now with the sharpening, which the old figure leaves out), wall 5.71 -> 3.55 ms, CPU (sharpen-test, user + system) 1.75 -> 0.56 ms. At the game's size, shown at 1080p: 7.17 -> 4.12 ms a shown picture. Memory in use: GPU 108 -> 94 MB, buffers after a peak and back 84 -> 63 MB; idle or off, frame generation's own memory goes back (GPU 78 MB, as before it started).
+- Quality with the integrated settings (Xiph game footage at 30/15/10 fps, lower is better): 15.333/24.053/30.183 -> 15.511/24.306/30.475 (+1.2/+1.1/+1.0 %), detail .981/.852/.734 -> .963/.829/.715. Scored on the PC; three clips drawn on the tablet itself agree within 0.4 %.
+- RTX 5060 Ti default (hybrid): wall 0.97 -> 0.68 ms; 14.729/23.308/29.485 -> 14.708/23.454/29.696 (at worst +0.7 %).
+- Scheduler (fgsim, 60 and 120 Hz): holds, jumps and latency as before; pictures drawn 900 -> 621 (steady 60) and 1503 -> 1237 (steady 120) per 10 s, main-loop wakeups halved; half the time standing still: GPU -44 %.
+- Not run: a game on a real session with this build.
+
 ## 2026-12-22: released v0.5.23 (runtime 0.5.23, prebuilts c145027e)
 - GitHub release with 42 files, releases.json updated; dry runs first caught the stale Nix pin and the Sailfish build.
 
