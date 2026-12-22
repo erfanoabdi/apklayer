@@ -1,3 +1,7 @@
+## 2026-12-22: sandbox group, evalfilter gate, large PNG paste on KDE X11
+- `sandbox` failed on GeoClue also before the startup-files merge: Parallels at its greeter has no GeoClue agent (Start hangs). The group now uses geoclue2-mock.py on a private bus (needs python3-dbusmock). The start-up phase also failed there: its throwaway HOME left the runtime dir in a 0750 home; it now has a runtime dir in /tmp. PASS on Parallels (headless Weston).
+- `evalfilter`: not a CMAA2 bug. virgl is ES 3.0, so SMAA ultra ran. The default pipeline is gated against bilinear again (CMAA2: PASS on the MacBook); the SMAA fallback has a measured floor (FILTER-EVAL.md). PASS on both.
+- MacBook KDE X11: the 1.2 MB PNG from a Qt clipboard owner reaches the app (group x11 all PASS; asserted). xclip was the problem.
 ## 2026-12-22: sandbox: apps with the home cannot change what makes the host run code
 - Shell start-up files, autostart, systemd/environment.d, `~/.ssh`, `~/.local/bin`, application and D-Bus entries etc. (`startupPaths`, cli/sandbox.cpp; docs/INSTALL.md): read-only in the app's view, and the broker refuses every write, move, link or creation there, through links and by moving a parent. Prior art: Flatpak `home:ro`, firejail's read-only startup files.
 - Parallels (throwaway HOME, stand-in for the stack: the old runtimes there do not start with this CLI): `sandbox-shield.sh`, `STORE=1`, `CHAIN=1` pass; on the old code 13 start-up checks fail. No app was run.
