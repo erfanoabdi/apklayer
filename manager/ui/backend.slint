@@ -93,6 +93,7 @@ export global Backend {
     in property <string> busy-text;
     in property <string> message;          // the latest result, shown in the snackbar
     in property <int> message-serial;
+    in-out property <bool> apps-loaded;    // false: the list has not come yet, an empty one is not "no apps"
     in property <string> load-error;       // the last refresh's failing CLI call: an empty list is then no empty state      // bumped with every message (the same text twice shows twice)
     in property <string> binder-command;   // set when a new instance still needs its binder devices
     in property <string> binder-instance;

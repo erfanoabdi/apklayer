@@ -1,3 +1,7 @@
+## 2026-12-22: Ubuntu Touch manager: first start after an update (click 0.5.22.18)
+- "No apps installed" while loading: the list waited for every CLI call (slow when cold). `apklayer list` now shows first; "Loading apps…" until then.
+- Window wider than the phone at the first start after a click install: it ended at the preferred 1024x720 dp; maximized is asked again then.
+
 ## 2026-12-22: Parallels rerun after the disk-full hang
 - PASS: splash fullscreen cds open-files adb autofill mobile usb-serial padnav a11y a11y-orca webview. acediff now SKIPs on arm64 (the app segfaults natively there; the group compares the translator).
 - Fixed: `adb shell settings` with a real SettingsProvider: put refused (CLI's uid as caller), list empty. open-files ran the sandbox part without the sandbox set up (now `sandbox-ready.sh`).

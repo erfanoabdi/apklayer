@@ -122,33 +122,11 @@ public:
             if (field(r, 0) == "gles-angle") angleMode = field(r, 3);
             else settings.push_back(r);
         }
-        allApps_.clear();
-        for (const auto& r : s.apps) {
-            AppEntry e{};  // value-initialized: the generated struct leaves its bools uninitialized
-            e.package = slint::SharedString(field(r, 0));
-            e.label = slint::SharedString(field(r, 1));
-            e.version = slint::SharedString(field(r, 2));
-            e.icon = slint::Image::load_from_path(slint::SharedString(field(r, 3) + "/icon.png"));
-            e.running = field(r, 5) == "1";
-            e.system = field(r, 6) == "1";
-            e.in_drawer = field(r, 7) != "0";
-            // the native bridge's apps: the lite-translation switch (bridge/native/native_bridge.c, binary_translation 0008)
-            std::ifstream info(field(r, 3) + "/info.properties");
-            for (std::string line; std::getline(info, line);) if (line.rfind("nativeRoute=bridge-", 0) == 0) e.translated = true;
-            std::string mode, appMode;  // no berberis.mode row (an older root): two-gear
-            for (const auto& p : s.props) {
-                if (field(p, 0) == "berberis.mode") mode = field(p, 1);
-                if (field(p, 0) == "berberis.mode." + field(r, 0)) appMode = field(p, 1);
-            }
-            e.lite = (appMode.empty() ? mode : appMode) == kLiteMode;
-            if (field(r, 0) == current_) b.set_current_app(e);
-            allApps_.push_back(e);
-        }
+        showApps(s.apps, s.props);
         bool found = false;
         for (const auto& r : s.apps) found = found || field(r, 0) == current_;
         if (!found) current_.clear();
         b.set_has_current_app(!current_.empty());
-        applyAppFilter();
         auto instances = std::make_shared<slint::VectorModel<InstanceEntry>>();
         bool running = false, binder = false;
         for (const auto& r : s.instances) {
@@ -279,6 +257,11 @@ public:
     int started = 0, floor = 0;  // refreshes begun; those begun before the input (floor) are not the input's result (a load still running at start came back first)
 
     void refresh() {
+        // the first load waits for every CLI call (a cold one takes long): the list alone comes first
+        if (!ui_->global<Backend>().get_apps_loaded())
+            later([cli = cli_] { return cli.run({"list", "--tsv"}); }, [this](const Result& r) {
+                if (r.status == 0 && !ui_->global<Backend>().get_apps_loaded()) showApps(manager::parseRows(r.out), {});
+            });
         later([cli = cli_, current = current_] { return load(cli, current); }, [this, n = ++started](const Snapshot& s) { apply(s); if (applied && n > floor) applied(); });
     }
     void refreshNow() { apply(load(cli_, current_)); }  // the screenshot mode: everything in place before the first frame
@@ -310,6 +293,34 @@ public:
     }
 
 private:
+    void showApps(const manager::Rows& rows, const manager::Rows& props) {
+        auto& b = ui_->global<Backend>();
+        allApps_.clear();
+        for (const auto& r : rows) {
+            AppEntry e{};  // value-initialized: the generated struct leaves its bools uninitialized
+            e.package = slint::SharedString(field(r, 0));
+            e.label = slint::SharedString(field(r, 1));
+            e.version = slint::SharedString(field(r, 2));
+            e.icon = slint::Image::load_from_path(slint::SharedString(field(r, 3) + "/icon.png"));
+            e.running = field(r, 5) == "1";
+            e.system = field(r, 6) == "1";
+            e.in_drawer = field(r, 7) != "0";
+            // the native bridge's apps: the lite-translation switch (bridge/native/native_bridge.c, binary_translation 0008)
+            std::ifstream info(field(r, 3) + "/info.properties");
+            for (std::string line; std::getline(info, line);) if (line.rfind("nativeRoute=bridge-", 0) == 0) e.translated = true;
+            std::string mode, appMode;  // no berberis.mode row (an older root): two-gear
+            for (const auto& p : props) {
+                if (field(p, 0) == "berberis.mode") mode = field(p, 1);
+                if (field(p, 0) == "berberis.mode." + field(r, 0)) appMode = field(p, 1);
+            }
+            e.lite = (appMode.empty() ? mode : appMode) == kLiteMode;
+            if (field(r, 0) == current_) b.set_current_app(e);
+            allApps_.push_back(e);
+        }
+        applyAppFilter();
+        b.set_apps_loaded(true);
+    }
+
     // the Apps list: the user's filters (Installed, System, the search text) over every app, so a page of it is complete
     void applyAppFilter() {
         auto& b = ui_->global<Backend>();
@@ -775,7 +786,20 @@ int main(int argc, char** argv) {
     m.setup().firstRun(firstRun);
     if (shot.empty()) {
         // Lomiri keeps a window at the size it asks for (1024x720 dp: wider than a phone, not as high): maximized, it gets the screen's, also turned
-        if (getenv("GRID_UNIT_PX")) ui->window().set_maximized(true);
+        if (getenv("GRID_UNIT_PX")) {
+            ui->window().set_maximized(true);
+            // the first start after a click update can end at the preferred size (app.slint), wider than the phone: ask again
+            for (int after : {1500, 6000})
+                slint::Timer::single_shot(std::chrono::milliseconds(after), [w = slint::ComponentWeakHandle(ui)] {
+                    auto u = w.lock();
+                    if (!u) return;
+                    auto s = (*u)->window().size();
+                    float scale = (*u)->window().scale_factor();
+                    if (std::abs(s.width / scale - 1024) > 1 || std::abs(s.height / scale - 720) > 1) return;
+                    (*u)->window().set_maximized(false);
+                    (*u)->window().set_maximized(true);
+                });
+        }
         m.refresh();
         m.setup().check(false);
         if (share) { ui->invoke_show_dialog("install"); m.chooseApk("import"); }
