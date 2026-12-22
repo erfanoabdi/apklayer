@@ -24,7 +24,7 @@ if missing or subprocess.run([sys.executable, '-c', 'import gi'], capture_output
 DISP = EXT or ':%d' % (60 + os.getpid() % 30)
 XENV = dict(os.environ, DISPLAY=DISP, GDK_BACKEND='x11', GDK_SCALE='1', GTK_MODULES='', NO_AT_BRIDGE='1')
 instance.ENV.pop('WAYLAND_DISPLAY', None)
-instance.ENV.update(DISPLAY=DISP, APKLAYER_BACKEND='auto', APKLAYER_NESTED='12to11', RENDERER='picture')  # no DRI3 on Xvfb: wl_shm (docs/X11.md)
+instance.ENV.update(DISPLAY=DISP, APKLAYER_BACKEND='auto', RENDERER='picture')  # no DRI3 on Xvfb: wl_shm (docs/X11.md)
 ENV = dict(instance.ENV, APKLAYER_RUNTIME_DEBUG='1', APKLAYER_DEBUG_INPUT='1', APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600',
            APKLAYER_JOPTS='-Dapklayer.runms=90000')
 SHELL_LOG = Path(instance.LOGDIR) / 'shell.log'

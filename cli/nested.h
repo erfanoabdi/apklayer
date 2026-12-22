@@ -1,5 +1,5 @@
 // Windowing backend of the session (docs/X11.md): the shell speaks Wayland only, so on an X11 desktop apklayer starts a nested Wayland compositor
-// (12to11, else weston on its X11 backend) and points WAYLAND_DISPLAY at it. APKLAYER_BACKEND=auto|wayland|x11|nested.
+// (12to11) and points WAYLAND_DISPLAY at it. APKLAYER_BACKEND=auto|wayland|x11|nested.
 #pragma once
 
 #include <string>
@@ -13,6 +13,8 @@ namespace apklayer {
 std::string displayBackend(const Layout& layout);
 // What `apklayer status` prints: the backend and the socket.
 std::string displayBackendInfo(const Layout& layout);
+// The one line a window launch fails with on an X11 desktop without 12to11; "" otherwise.
+std::string displayError(const Layout& layout);
 // The nested compositor's pid (0: none), for `stop`.
 int nestedPid(const Layout& layout);
 

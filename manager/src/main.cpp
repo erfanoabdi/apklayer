@@ -547,14 +547,16 @@ private:
             std::string p(pkg);
             message("Starting " + p);
             auto weak = slint::ComponentWeakHandle<AppWindow>(ui_);
+            auto why = std::make_shared<std::string>();  // the CLI's own last line, shown when the launch fails (both callbacks: one reader thread)
             cli_.launch(p,
-                [this, weak](const std::string& line) {
+                [this, weak, why](const std::string& line) {
+                    if (line.rfind("apklayer: ", 0) == 0) *why = line.substr(10);
                     if (line.find("app jvm spawned") != std::string::npos) slint::invoke_from_event_loop([this, weak] { if (weak.lock()) refresh(); });
                 },
-                [this, weak, p](int status) {
-                    slint::invoke_from_event_loop([this, weak, p, status] {
+                [this, weak, p, why](int status) {
+                    slint::invoke_from_event_loop([this, weak, p, status, why = *why] {
                         if (!weak.lock()) return;
-                        if (status != 0 && status != 128 + 15) message(p + " ended with status " + std::to_string(status));
+                        if (status != 0 && status != 128 + 15) message(why.empty() ? p + " ended with status " + std::to_string(status) : why);
                         refresh();
                     });
                 });

@@ -972,7 +972,7 @@ apps = ["hello-tone"]
 alone = true
 run = ["python3 -u tests/vm/android-auto-audio.py"]
 
-[x11]  # apklayer on an X11 desktop with no Wayland compositor: private Xvfb + openbox, the nested weston (cli/nested.cpp, docs/X11.md); skips without Xvfb/openbox/xdotool/weston
+[x11]  # apklayer on an X11 desktop with no Wayland compositor: private Xvfb + openbox, 12to11 (cli/nested.cpp, docs/X11.md); skips without Xvfb/openbox/xdotool/12to11
 apps = ["hello-input", "hello-clip"]
 run = ["python3 -u tests/vm/x11.py"]
 
