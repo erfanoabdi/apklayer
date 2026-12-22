@@ -38,6 +38,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+// Sailfish OS 5's kernel headers are older than these functionfs flags (they are enum values, so #ifndef cannot see the newer headers': same numbers)
+#define FUNCTIONFS_ALL_CTRL_RECIP 64
+#define FUNCTIONFS_CONFIG0_SETUP 128
+
 #define G "/sys/kernel/config/usb_gadget/apklayer-aoa"
 #define FFS "/run/apklayer-aoa-ffs"
 #define MAXC 8
