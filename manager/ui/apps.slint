@@ -381,9 +381,9 @@ Overlay {
                         alignment: start;
                         if !listpane.show-addons && Backend.apps.length == 0 : VerticalLayout {
                             padding: MaterialStyleMetrics.padding_24;
-                            MaterialText { text: Backend.load-error != "" ? "Could not list the apps" : Backend.app-query != "" ? "No app matches" : "No apps installed"; style: MaterialTypography.title_medium;
+                            MaterialText { text: Backend.load-error != "" ? "Could not list the apps" : Backend.app-query != "" ? "No app matches" : !Backend.apps-loaded ? "Loading apps…" : "No apps installed"; style: MaterialTypography.title_medium;
                                            color: MaterialPalette.on_surface; horizontal-alignment: center; }
-                            MaterialText { text: Backend.load-error != "" ? Backend.load-error : Backend.app-query != "" ? "" : "Install an .apk file with the button below."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant;
+                            MaterialText { text: Backend.load-error != "" ? Backend.load-error : Backend.app-query != "" || !Backend.apps-loaded ? "" : "Install an .apk file with the button below."; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant;
                                            horizontal-alignment: center; wrap: word-wrap; }
                         }
                         if !listpane.show-addons : VerticalLayout {
