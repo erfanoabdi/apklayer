@@ -268,13 +268,17 @@ int runAppSpare(const Layout& l, const Instance& inst, int afterFd, const std::s
     fcntl(pair[1], F_SETFD, 0);
     Spawn jvm;
     jvm.argv = argv;
+    std::string trainingEnds;  // CdsDump writes it before the training JVM exits
     // JDK 25 without an AOT cache: this idle spare records, and trains headless (CdsDump.trainSpare); the key above has no part of it, so a launch can still take it
     for (const std::string& a : argv)
         if (a.rfind("-Dapklayer.cdsdump=", 0) == 0 && a.size() > 4 && a.compare(a.size() - 4, 4, ".aot") == 0) {
             std::string cache = a.substr(19);
             removeEndedAotConfigurations(cache.substr(0, cache.rfind('/')));  // every app's leftovers, whether this one's cache exists or not
-            if (!exists(cache))
-                jvm.argv.insert(jvm.argv.begin() + 1, {"-XX:AOTMode=record", "-XX:AOTConfiguration=" + cache + "conf." + std::to_string(getpid())});
+            if (!exists(cache)) {
+                std::string configuration = cache + "conf." + std::to_string(getpid());
+                trainingEnds = configuration + ".end";
+                jvm.argv.insert(jvm.argv.begin() + 1, {"-XX:AOTMode=record", "-XX:AOTConfiguration=" + configuration});
+            }
         }
     jvm.argv.push_back("--spare");
     jvm.env = ne.env;
@@ -305,6 +309,18 @@ int runAppSpare(const Layout& l, const Instance& inst, int afterFd, const std::s
         std::string message = receive(c, out, &count);
         // a spare told to end (its record's SIGTERM, which the corpus runner sends right before the next launch) is no launch's: that launch failed
         bool match = !forwarded && count == 3 && message.size() > key.size() && message.compare(0, key.size(), key) == 0 && message[key.size()] == '\0';
+        // the training run is exiting: the launch starts cold, and the JVM goes on to write its configuration (not killed as a stale spare is)
+        if (match && !trainingEnds.empty() && exists(trainingEnds)) {
+            for (int i = 0; i < count; i++) close(out[i]);
+            close(server);
+            unlink(socketPath(inst).c_str());
+            flock(lock, LOCK_UN);
+            sendWithFds(c, "stale it is ending (startup cache training)", nullptr, 0);
+            close(c);
+            waitpid(pid, nullptr, 0);
+            unlink(record.c_str());
+            return 0;
+        }
         if (match) {
             fflush(stdout);
             copyEarlyOutput(inst, out[0]);

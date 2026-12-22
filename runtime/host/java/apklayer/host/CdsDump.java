@@ -100,6 +100,11 @@ final class CdsDump {
         for (String arg : args)
             if (!arg.startsWith("-XX:AOTMode=") && !arg.startsWith("-XX:AOTConfiguration=") && !arg.startsWith("-Dapklayer.cdsdump=")) cmd.add(arg);
         cmd.addAll(java.util.List.of("-cp", System.getProperty("java.class.path")));
+        // from here this JVM is ending: the marker stops the holder (cli/spare.cpp) handing it to a launch, which would die with it. A launch handed over just
+        // before the marker has been received within the pause: the spare is that launch's then
+        Path ending = Files.writeString(Path.of(conf + ".end"), "");
+        Thread.sleep(200);
+        if (AppSpare.taken()) { Files.deleteIfExists(ending); return; }
         ProcessBuilder create = new ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD);
         // not one of the instance's processes for `apklayer stop` (cli/stop.cpp finds them by these): a stop during the create (a test run's end) killed it, its
         // log stayed, and the cache was never made again for this runtime (trainSpare's one attempt); it runs no app code, the instance's next start finds the cache

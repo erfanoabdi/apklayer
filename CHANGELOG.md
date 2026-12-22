@@ -1,3 +1,7 @@
+## 2026-12-22: an app opened during the first launch's cache training did not start
+- After an install or update the idle spare records a startup cache and exits; a launch in that exit got the dying JVM: splash, then nothing, exit 0. The JVM now writes a marker before it exits and the holder lets the launch start cold.
+- MacBook (x86_64, private X server): forced race fails before, passes after, cache still made; `x11` 18/18 (it had hit this as "hello-clip ready" timeouts), `dnd` 4/4, `spare-race` PASS.
+
 ## 2026-12-22: X11 is 12to11 only; the weston route is removed
 Owner: the nested weston did not match what was asked (no proper multi-window). Removed: the weston fallback in cli/nested.cpp, `APKLAYER_NESTED`, `APKLAYER_NESTED_RENDERER`, the shell's X clipboard bridge (`bridge/shell/xclip.c`, only weston needed it) with its xcb-xfixes build dependency. Without 12to11 on an X11 desktop a launch fails with one line saying to install it (the manager shows it). weston stays only as a test compositor (tests/vm/gamescope.py).
 
