@@ -3,6 +3,10 @@
 - Opening Hardware before the providers were listed segfaulted (write into the unset hw-heights model): guarded, the binder row's height is recorded when the model appears.
 - Phone (haydn): portrait and landscape screenshots, early open alive. manager/tests/ui.sh passes on Parallels under xvfb-run.
 
+## 2026-12-22: manager recheck after the latest changes
+- Fixed, seen under Xvfb (software renderer, UTM): on a turned phone or short window the Hardware cards in two columns cut their notes (one column below 816 px, long notes elided), the full-screen dialogs pushed Install/Cancel off the screen (buttons in a row below 420 px high); at 320 dp the instance row showed "m..." (no icon there) and the Graphics card cut the ANGLE row; on big windows the Settings options columns were unequal and their chips overlapped.
+- Group x11 passes on Parallels (Xvfb, weston). MacBook KDE X11: the session was locked, so `x11.py` (APKLAYER_X11_DESKTOP=1) and `dnd.py` were not run on the desktop.
+
 ## 2026-12-22: Ubuntu Touch manager: Hardware tab in two columns on a turned phone (click 0.5.22.27)
 - Two cards a page (4 pages, was 7); short labels there ("Test", "Use ANGLE", the backend without "Backend:"), no icons. Portrait unchanged.
 - Phone (haydn, clean click built on Parallels with click.sh, includes the gcc 15 TLS fix): every Hardware page in both orientations, app list, hello.input launched. manager/tests/ui.sh passes on Parallels under xvfb-run.

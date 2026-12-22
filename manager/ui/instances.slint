@@ -48,7 +48,8 @@ Overlay {
                             for inst[i] in Backend.instances : VerticalLayout { if i >= pager.first + c * root.per-col && i < pager.first + (c + 1) * root.per-col : Row {
                                 text: inst.id;
                                 supporting-text: (inst.running ? "Running" : "Stopped") + (inst.autostart ? " · always on" : "") + (inst.binder ? "" : " · kernel binder devices missing");
-                                icon: inst.binder ? AppIcons.layers : AppIcons.admin;
+                                // a 320 dp phone: the name needs the icon's room
+                                icon: holder.width < 360px ? @image-url("") : inst.binder ? AppIcons.layers : AppIcons.admin;
                                 selected: inst.id == Backend.instance;
                                 clicked => { Backend.select-instance(inst.id); }
                                 // a narrow cell has the highlight only: the chip cut the state text

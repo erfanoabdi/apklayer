@@ -32,7 +32,7 @@ component GlesSettingsRow {
             spacing: MaterialStyleMetrics.spacing_16;
             MaterialText {
                 horizontal-stretch: 1;
-                text: Metrics.short ? "ANGLE" : Metrics.cramped ? "ANGLE for GLES (next start)" : "GLES: Automatic prefers ANGLE on NVIDIA. Switch on to prefer ANGLE on any GPU, or off for native GLES. ANGLE uses its OpenGL ES backend when Vulkan is off or unavailable. Applies at the next instance start.";
+                text: Metrics.short ? "ANGLE" : Metrics.cramped ? (root.text-w < 300px ? "ANGLE for GLES" : "ANGLE for GLES (next start)") : "GLES: Automatic prefers ANGLE on NVIDIA. Switch on to prefer ANGLE on any GPU, or off for native GLES. ANGLE uses its OpenGL ES backend when Vulkan is off or unavailable. Applies at the next instance start.";
                 style: MaterialTypography.body_medium;
                 color: MaterialPalette.on_surface_variant;
                 wrap: word-wrap;
@@ -196,8 +196,9 @@ component DomainNotes {
                 style: MaterialTypography.body_small;
                 color: MaterialPalette.on_surface_variant;
                 wrap: word-wrap;
-                overflow: Metrics.cramped && !Metrics.short ? TextOverflow.elide : TextOverflow.clip;  // little room: the first lines only
-                height: Metrics.cramped && !Metrics.short ? 52px : root.high(self.text, 1);
+                overflow: Metrics.cramped ? TextOverflow.elide : TextOverflow.clip;  // little room: the first lines only
+                // graphics has the ANGLE row below: one line less, or a 320x568 window cuts it
+                height: Metrics.cramped ? (root.domain.name == "graphics" ? 35px : 52px) : root.high(self.text, 1);
             }
             if root.domain.name == "graphics" : GlesSettingsRow { text-w: root.text-w; }
             for o in root.domain.backends[root.chosen].options : OptionField { option: o; domain: root.domain.name; backend: root.chosen; }
@@ -230,13 +231,15 @@ component DomainCard {
 export component HardwarePage {
     in-out property <int> index;
     property <length> gap: MaterialStyleMetrics.spacing_16;
-    property <length> col-w: (body.width - 16px - (Metrics.list-cols - 1) * root.gap) / Metrics.list-cols;   // list-cols: two on a turned phone
+    // two on a turned phone only where each card still has room for its two halves side by side
+    property <int> cols: Metrics.short && body.width < 816px ? 1 : Metrics.list-cols;
+    property <length> col-w: (body.width - 16px - (root.cols - 1) * root.gap) / root.cols;
     // what the cards may take: a window with less than this per page cuts their long texts short (Metrics.cramped)
     function cramp() { Metrics.cramped = Metrics.short || body.height < 460px; }
     changed width => { root.cramp(); }
     changed height => { root.cramp(); }
     init => { root.cramp(); }
-    property <[HwPlace]> place: Backend.hw-place(Backend.hw-heights, body.height, Metrics.list-cols);
+    property <[HwPlace]> place: Backend.hw-place(Backend.hw-heights, body.height, root.cols);
     property <int> pages: root.place.length > 0 ? root.place[0].pages : 1;
     function at(i: int) -> HwPlace { root.place.length > i ? root.place[i] : { page: 0, col: 0, y: 0px, bottom: 0px, pages: 1 } }
 holder := Rectangle {

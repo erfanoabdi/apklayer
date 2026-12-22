@@ -11,6 +11,7 @@ export component PageDialog inherits PopupWindow {
     in property <bool> full;
     callback default-action-clicked();
     callback action-clicked(index: int);
+    property <bool> short: root.height < 420px;  // a turned phone: no room for stacked buttons
     property <bool> has-icon: root.icon.width > 0 && root.icon.height > 0;
 
     close-policy: no-auto-close;
@@ -40,7 +41,7 @@ export component PageDialog inherits PopupWindow {
         TouchArea {}  // a tap on the dialog itself does not reach the scrim
         layout := VerticalLayout {
             padding: MaterialStyleMetrics.padding_24;
-            padding-top: root.full ? 48px : MaterialStyleMetrics.padding_24;
+            padding-top: root.full && !root.short ? 48px : MaterialStyleMetrics.padding_24;
             spacing: MaterialStyleMetrics.spacing_16;
             if root.has-icon : Icon { x: (parent.width - self.width) / 2; colorize: MaterialPalette.on_surface; source: root.icon; }
             if root.title != "" : MaterialText {
@@ -52,12 +53,12 @@ export component PageDialog inherits PopupWindow {
             }
             @children
             if root.full : Rectangle { vertical-stretch: 1; }
-            if root.full : VerticalLayout {
+            if root.full && !root.short : VerticalLayout {
                 spacing: MaterialStyleMetrics.spacing_12;
                 if root.default-action-text != "" : FilledButton { height: 56px; text: root.default-action-text; clicked => { root.default-action-clicked(); } }
                 for action[index] in root.actions : OutlineButton { height: 56px; text: action; clicked => { root.action-clicked(index); } }
             }
-            if !root.full : HorizontalLayout {
+            if !root.full || root.short : HorizontalLayout {
                 spacing: MaterialStyleMetrics.spacing_8;
                 Rectangle {}
                 for action[index] in root.actions : TextButton { text: action; clicked => { root.action-clicked(index); } }

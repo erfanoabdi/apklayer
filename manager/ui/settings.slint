@@ -102,7 +102,7 @@ Overlay {
                                     color: MaterialPalette.on_surface;
                                     wrap: word-wrap;
                                     overflow: Metrics.short ? TextOverflow.elide : TextOverflow.clip;
-                                    height: Metrics.short ? 40px : self.preferred-height;
+                                    height: Metrics.short ? (body.height < 180px ? 20px : 40px) : self.preferred-height;
                                 }
                                 HorizontalLayout {
                                     spacing: MaterialStyleMetrics.spacing_8;
@@ -125,7 +125,8 @@ Overlay {
                     width: parent.width;
                     height: parent.height;
                     spacing: MaterialStyleMetrics.spacing_16;
-                    for c in Metrics.cols : ConfigRows { alignment: start; tight: Metrics.short; entries: Backend.config; app: ""; first: pager.first + c * root.per-col; count: root.per-col; }
+                    // equal columns: by preferred width the one with a long help text squeezed the other until its chips overlapped
+                    for c in Metrics.cols : ConfigRows { width: (parent.width - (Metrics.cols - 1) * MaterialStyleMetrics.spacing_16) / Metrics.cols; alignment: start; tight: Metrics.short; entries: Backend.config; app: ""; first: pager.first + c * root.per-col; count: root.per-col; }
                 }
             
 }
