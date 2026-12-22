@@ -72,7 +72,7 @@ const struct wl_interface wl_callback_interface;
 /* the GPU and the slots */
 static double slot_ct[64]; static int slot_used[64];
 static double buf_ct[16];
-static double buf_pos[16], slot_pos[64], pend_pos, still_p;  /* SIM_STILL: the content moves for that many seconds, then stands still as long, and so on; its place */
+static double buf_pos[16], slot_pos[64], pend_pos, shown_pos, still_p;  /* SIM_STILL: the content moves for that many seconds, then stands still as long, and so on; its place */
 static double pos_of(double ct) { double p = still_p * 1e6, k; if (p <= 0) return ct; k = floor(ct / (2 * p)); return k * p + fmin(ct - k * 2 * p, p); }
 static double gpu_free, first_ms, other_ms, copy_ms, still_diff; static long n_probe;
 static int last_a = -9, last_b = -9;
@@ -174,12 +174,12 @@ int main(void)
             int b = -1; for (int k = 0; k < 8; k++) { int j = (buf + k) % 8; if (app_free[j]) { b = j; break; } }
             if (b < 0) { fprintf(stderr, "no free app buffer\n"); b = buf; }
             buf = (b + 1) % 8; app_free[b] = 0; buf_ct[b] = c; buf_pos[b] = pos_of(c);
-            if (!fgwin_frame(&win, b)) { app_free[b] = 1; commit_pending = 1; pend_ct = c; }
+            if (!fgwin_frame(&win, b)) { app_free[b] = 1; commit_pending = 1; pend_ct = c; pend_pos = buf_pos[b]; }
             NEWFRAME();
         } else if (t == next_vs) {
             next_vs += per;
             if (win.fg && win.fg->late && !commit_pending) nmissed++;  /* a late picture that did not make its refresh either */
-            if (commit_pending) { shown_ct = pend_ct; commit_pending = 0;
+            if (commit_pending) { shown_ct = pend_ct; shown_pos = pend_pos; commit_pending = 0;
                 int fire[64], nfi = 0; for (int i = 0; i < 4096 && nfi < 64; i++) if (cbs[i].live && cbs[i].l) fire[nfi++] = i;
                 for (int k = 0; k < nfi; k++) { int i = fire[k]; if (!cbs[i].live) continue; cbs[i].live = 0; if (!k) wakes++; cbs[i].l->done(cbs[i].data, (struct wl_callback *)(long)(i + 1), 0); }
             }
@@ -194,7 +194,7 @@ int main(void)
                     if (nl < 200000) lats[nl++] = vt - shown_ct;
                 }
             }
-            if (trace) fprintf(trace, "%.0f %.0f\n", vt, pend_pos);
+            if (trace) fprintf(trace, "%.0f %.0f\n", vt, shown_pos);
             last_ct = shown_ct;
         }
         fgwin_poll(&win);

@@ -34,8 +34,8 @@
  * carries, and translucent text pixels that no motion explains as well as standing still; the picture takes the layer there and on its ring: the
  * plain blend plus the moving world's share of the pixel (1 - alpha, from a - b against the world's own change) moved along the motion.
  * The two samples are bilinear, or sharp (sflow_draw's sharp: Catmull-Rom, clamped, bilinear on hard thin edges) where the GPU budget allows.
- * Light (sflow_draw's sharp < 0, the half averaged with ZeroFG's picture): bilinear samples, no step 8 and no occlusion fill: the average hides what
- * they gain, and the sharpening after it gives back the detail the bilinear samples lose.
+ * Light (sflow_draw's sharp < 0, the half averaged with ZeroFG's picture): no step 8 and no occlusion fill: the average hides what they gain. Its samples
+ * are bilinear where a sharpening after it gives back the detail they lose (-1), else sharp (-2).
  * A brightness change between a and b (a flash, a fade) is measured once per pair (FS_GAIN, ignored within 2 %): costs, smoothing weights, the
  * mask and the picture's misses compare a * k with b. */
 #include "sharpen_flow.h"
@@ -265,7 +265,7 @@ int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int 
     if (!f || ida < 0 || idb < 0 || ida == idb) return -1;
     int k = field(f, rt_ensure, ext, a, b, ida, idb, ow, oh, sharp < 0);
     if (k < 0) return -1;
-    GLuint ip = sharp > 0 && f->interp_cr[ext ? 1 : 0] ? f->interp_cr[ext ? 1 : 0] : f->interp[ext ? 1 : 0];
+    GLuint ip = (sharp > 0 || sharp == -2) && f->interp_cr[ext ? 1 : 0] ? f->interp_cr[ext ? 1 : 0] : f->interp[ext ? 1 : 0];
     GLenum target = ext ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glViewport(0, 0, ow, oh);

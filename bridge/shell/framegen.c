@@ -180,12 +180,12 @@ static void drop_first(struct fgwin *fg, int k)
     fg->nq -= k;
 }
 
-/* APKLAYER_FRAMEGEN_STILL: a pair is still when at most this many of a thousand 16x16 blocks changed (default 2: ~7 blocks at 1280x720, a blinking cursor);
- * off: every pair is generated */
+/* APKLAYER_FRAMEGEN_STILL: a pair is still when at most this many of a thousand 16x16 blocks changed (default 0: none; at 2, ~7 blocks at
+ * 1280x720, a small object moving before a still camera ran at the app's frame rate); off: every pair is generated */
 static double still_max(void)
 {
     static double v = -2;
-    if (v < -1) { const char *e = getenv("APKLAYER_FRAMEGEN_STILL"); v = !e || !*e ? 0.002 : !strcmp(e, "off") ? -1 : atof(e) / 1000.0; }
+    if (v < -1) { const char *e = getenv("APKLAYER_FRAMEGEN_STILL"); v = !e || !*e ? 0 : !strcmp(e, "off") ? -1 : atof(e) / 1000.0; }
     return v;
 }
 
@@ -324,6 +324,7 @@ static int draw_one(struct fgwin *fg, const struct pick *p, long long idx)
         return -1;
     }
     fg->slot_misses = 0;
+    if (fresh) sharpen_win_slot_unbind(fg->w, slot);       /* now, not when it is shown: a picture dropped unshown would take the flag with it, and the slot's next one show the old buffer */
     struct fgpic *q = &fg->q[fg->nq++];
     *q = (struct fgpic){ slot, fresh, fence, p->a, p->b, fence < 0, p->t, idx, now_ms(), fgc_mono_us(), timed, 0, p->a != p->b && !(p->a == fg->dpa && p->b == fg->dpb), p->pos };
     fg->dpa = p->a; fg->dpb = p->b;
@@ -463,7 +464,7 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
     watch(fg);
 }
 
-/* a new frame moved the timeline: queued pictures that no longer fit (their place on the app's clock off by more than a sixteenth of the pair) are drawn again */
+/* a new frame moved the timeline: queued pictures that no longer fit (their place on the app's clock off by more than a sixteenth of the pair, or a quarter refresh) are drawn again */
 static void revalidate(struct fgwin *fg, long long now)
 {
     if (!fg->nq) return;
@@ -476,7 +477,9 @@ static void revalidate(struct fgwin *fg, long long now)
         /* the next two refreshes keep their pictures while the pair holds: a dropped draw still runs on the GPU, and the new one would wait behind it
          * and miss its refresh (mp100, Endfield: late pictures 40 -> 286 / 10 s when every small shift of the timeline redrew the queue) */
         int near = q->idx < idx0 + 2;
-        int fits = fabs(p.pos - q->pos) <= 0.0625 * (fg->arr_of[p.b & 15] - fg->arr_of[p.a & 15]);  /* by place: the end of one pair is the start of the next */
+        /* by place: the end of one pair is the start of the next. Never more than a quarter refresh: a sixteenth of a long pair is about a whole one (10 fps
+         * on 144 Hz), and the kept picture then stood still for a refresh (fgsim: 2.3 stills a 10 s -> 0.04) */
+        int fits = fabs(p.pos - q->pos) <= fmin(per / 4, 0.0625 * (fg->arr_of[p.b & 15] - fg->arr_of[p.a & 15]));
         if (!fits && !(near && p.a == q->a && p.b == q->b)) { if (fgc_debug()) fg->st_redraw += fg->nq - i; drop_from(fg, i); return; }
     }
 }
@@ -681,6 +684,7 @@ int fgwin_timeout(struct window *w)
 {
     struct fgwin *fg = w->fg;
     if (!fg || !(fg->nq || fg->nz || fg->spb >= 0 || fg->cycle_ms)) return -1;
+    if (fg->late && fg->nq && fg->q[0].ready) return 0;    /* drawn since the last poll (arrive's harvest took its fence out of the epoll): commit it now */
     if (!fg->asleep) return 1000;
     long long left = fgc_wake_us(fg) - fgc_mono_us();
     return left <= 0 ? 0 : left > 999000 ? 1000 : (int)((left + 999) / 1000);

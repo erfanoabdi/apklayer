@@ -334,9 +334,8 @@ static int device_make(zfg *z, VkPhysicalDevice pd, const zfg_buf *probe)
     // 15.61 -> 15.46 on the RTX, 15.58 -> 15.47 on mp100's Vega 8; GPU a picture +0.01 ms on the RTX (2236x936), +0.16 ms on the Vega 8 (1280x720: 1.52 -> 1.67)
     ci.flow_max_width = 640;
     ci.flow_iterations = 6;
-    // An integrated GPU solves one level less of a 1280 px wide picture (320 px) and sets the patches of the coarser levels 6 px apart (not 4), which wins
-    // back part of the quality: Adreno 732 3.73 -> 2.83 ms GPU a picture; the game footage 15.33 -> 15.44, 24.05 -> 24.21, 30.18 -> 30.40 (30, 15, 10 fps)
-    if (!z->discrete) { ci.flow_max_width = 480; ci.flow_coarse_stride = 6; }
+    // The same on integrated GPUs: 480 (a 1280 px picture solved at 320) with the coarser patches 6 px apart (flow_coarse_stride) saves 0.3 ms GPU of 2.1 a
+    // picture on the Adreno 732, but broke fixed HUD text at 720p (CSGO's place name doubled, Fallout 4's HP label torn); APKLAYER_FRAMEGEN_ZFG_FLOW=480,6,6
     // Where ZeroFG's two warped samples disagree, the neighbours' midpoint motions compete (the light form: 4 at 12 px and zero; at 15 fps 24.05 -> 23.68,
     // sharper): +0.12 ms a 1280x720 picture on the RTX 5060 Ti (0.16 -> 0.28; the full form (2) more for about the same), 2.1 -> 2.9 on mp100's Vega 8. Off
     // for ReallyZero: in the hybrid (the dedicated-GPU default) they are worth 0.2-0.4 % of the score. On for Zero, the quality choice, on a dedicated GPU
@@ -349,7 +348,7 @@ static int device_make(zfg *z, VkPhysicalDevice pd, const zfg_buf *probe)
     // The final pass's light form (Adreno 732: 3.71 -> 3.28 ms GPU a picture, detail -0.02): integrated GPUs only
     ci.final_light = !z->discrete;
     if (const char *fe = getenv("APKLAYER_FRAMEGEN_ZFG_LIGHT")) ci.final_light = atoi(fe) != 0;  // a test knob
-    if (const char *fe = getenv("APKLAYER_FRAMEGEN_ZFG_FLOW")) {  // "width,steps[,coarse patch step]" (0: upstream's), e.g. 640,6 or 480,6,6: a test knob
+    if (const char *fe = getenv("APKLAYER_FRAMEGEN_ZFG_FLOW")) {  // "width,steps[,coarse patch step]" (0: upstream's), e.g. 480,6,6: a test knob
         unsigned fw = 0, fi = 0, fs = 0;
         if (sscanf(fe, "%u,%u,%u", &fw, &fi, &fs) >= 1) { ci.flow_max_width = fw; ci.flow_iterations = fi; ci.flow_coarse_stride = fs; }
     }
@@ -536,7 +535,8 @@ static void *job(void *arg)
         z->probe.fd = -1;
     }
     if (!z->failed) size_engine(z, z->jw, z->jh, vkfmt(z->jfourcc));  // a failure shows in zfg_draw, which tries again
-    if (!z->failed && !z->discrete && z->store && !z->cas_pipe && z->cas_state == 0 && cas_make(z) < 0) cas_free(z);  // zcas.comp's pipeline with the rest (zfg_sharpens)
+    const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_SHARP");  // zcas.comp's pipeline with the rest (zfg_sharpens), where its sharpening is asked for
+    if (e && atof(e) > 0 && !z->failed && !z->discrete && z->store && !z->cas_pipe && z->cas_state == 0 && cas_make(z) < 0) cas_free(z);
     z->done.store(1, std::memory_order_release);
     return nullptr;
 }
