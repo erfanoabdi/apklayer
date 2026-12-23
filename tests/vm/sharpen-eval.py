@@ -93,8 +93,7 @@ def run(exe, env, sharp, small):
     with tempfile.TemporaryDirectory(prefix='apklayer-sharpen-eval-') as tmp:
         ri, ro = os.path.join(tmp, 'in.raw'), os.path.join(tmp, 'out.raw')
         Path(ri).write_bytes(small.convert('RGBA').tobytes())
-        e = dict(os.environ, APKLAYER_SHARPEN_AA='off')  # FSR 1 alone unless --env APKLAYER_SHARPEN_AA= (empty: the anti-aliasing the shell always runs, CMAA2 ultra)
-        e.update(env)
+        e = dict(os.environ, **env)  # SGSR 1; --env APKLAYER_SHARPEN_NN=1 --env APKLAYER_NN_WEIGHTS=<student.bin>: the neural upscaler
         r = subprocess.run([exe, ri, str(small.width), str(small.height), ro, str(W), str(H), str(sharp)] + ([os.environ['SHARPEN_MODIFIER']] if os.environ.get('SHARPEN_MODIFIER') else []), capture_output=True, text=True, timeout=60, env=e)
         if r.returncode: sys.exit('%s failed (rc %d): %s' % (exe, r.returncode, r.stderr))
         return Image.frombytes('RGBA', (W, H), Path(ro).read_bytes()).convert('RGB')

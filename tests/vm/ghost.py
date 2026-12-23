@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""ghost.py <sharpen-test> [--scale 75] [--speeds 0.25,1,4,12] [--env K=V ...]: ghosting of the shell's temporal stabiliser (APKLAYER_SHARPEN_TEMPORAL, bridge/shell/sharpen.c).
+"""ghost.py <sharpen-test> [--scale 75] [--speeds 0.25,1,4,12] [--env K=V ...]: ghosting of the render filter (bridge/shell/sharpen.c): SGSR 1, which keeps
+no history, or with --env APKLAYER_SHARPEN_NN=1 --env APKLAYER_NN_WEIGHTS=<student.bin> the neural upscaler and its temporal stabiliser.
 A 14 px wide white bar on a dark, softly blotched background moves right at v output px per frame for 16 frames, then stands still for 8 (the source is point sampled: a game with no
 anti-aliasing); the output is compared with the truth (the same scene box-filtered to 640x360). Per speed: err (RMS over all frames), trail (the largest error, in levels, at pixels
 at least 5 px behind the bar's trailing edge or ahead of its leading edge: what a history that is not forgotten leaves behind), band (mean absolute error in the 2..10 px behind the
-trailing edge, the visible smear), settle (RMS error over the last frame, when the bar stands still). SHARPEN_MODIFIER as in shimmer.py. --scene scroll: text lines scrolling left at v px per frame instead (--fg = the text level on the 24..40 background): err and edge/truth (output edge strength over the truth's: a history that smears moving detail lowers it). Run it with and without APKLAYER_SHARPEN_TEMPORAL=off (--env) to see what the stabiliser costs."""
+trailing edge, the visible smear), settle (RMS error over the last frame, when the bar stands still). SHARPEN_MODIFIER as in shimmer.py. --scene scroll: text lines scrolling left at v px per frame instead (--fg = the text level on the 24..40 background): err and edge/truth (output edge strength over the truth's: a history that smears moving detail lowers it). Neural with and without APKLAYER_SHARPEN_TEMPORAL=off (--env): what the stabiliser costs."""
 import argparse, glob, os, subprocess, sys, tempfile
 from pathlib import Path
 import numpy as np

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """The render filter's pass (bridge/shell/sharpen.c) without a compositor: a text and line picture rendered at 50% (a box-filtered copy of a
-1280x720 reference) goes through the pass to 1280x720 (tests/hals/sharpen-test.c: dmabuf in, EGL, FSR 1's EASU and RCAS, readback). Checked: the
-result is sharper than a bilinear stretch (the mean edge strength in the text region at least 15% higher), no further from the reference
-(PSNR within 0.5 dB of bilinear's, usually above it); then the same with the anti-aliasing the shell always runs before the upscale (CMAA2 ultra, SMAA ultra
-without OpenGL ES 3.1 compute): still a sane picture. APKLAYER_SHARPEN_AA=off is the test knob that leaves it out, to measure FSR 1 alone. SHARPEN_TEST is the sharpen-test binary to use (else the first one found in a build dir). The GPU needs EGL with dma-buf import: skipped without a render node. The accepted modifier
-can be given in SHARPEN_MODIFIER (hex; NVIDIA's gbm has no linear render target)."""
+1280x720 reference) goes through the pass to 1280x720 (tests/hals/sharpen-test.c: dmabuf in, EGL, SGSR 1, readback). Checked: the result is sharper than a
+bilinear stretch (the mean edge strength in the text region at least 25% higher) and no further from the reference (PSNR); the knobs of the removed
+FSR 1 change nothing; render scale 200 with every anti-aliasing; the neural upscaler against SGSR 1. SHARPEN_TEST is the sharpen-test binary to use (else the first
+one found in a build dir). The GPU needs EGL with dma-buf import: skipped without a render node. The accepted modifier can be given in SHARPEN_MODIFIER (hex;
+NVIDIA's gbm has no linear render target)."""
 import glob
 import math
 import os
@@ -31,12 +31,12 @@ d.rectangle((60, 320, 360, 420), outline=(255, 200, 0), width=2)
 d.ellipse((420, 300, 620, 500), outline=(0, 200, 255), width=2)
 small = ref.resize((W // 2, H // 2), Image.BOX)
 
-def render():
+def render(**extra):
     with tempfile.TemporaryDirectory(prefix='apklayer-sharpen-') as tmp:
         raw_in, raw_out = os.path.join(tmp, 'in.raw'), os.path.join(tmp, 'out.raw')
         Path(raw_in).write_bytes(small.convert('RGBA').tobytes())
         args = [exe, raw_in, str(W // 2), str(H // 2), raw_out, str(W), str(H), '0.8706'] + ([os.environ['SHARPEN_MODIFIER']] if os.environ.get('SHARPEN_MODIFIER') else [])
-        env = dict(os.environ, APKLAYER_SHARPEN_AA='off')  # FSR 1 alone: the anti-aliasing (always on, CMAA2 ultra) would change the edges this test measures
+        env = dict(os.environ, **extra)
         run = subprocess.run(args, capture_output=True, text=True, timeout=60, env=env)
         print(run.stderr.strip())
         if run.returncode in (3, 4): sys.exit('SKIP the GPU cannot take the picture as a dma-buf (rc %d)' % run.returncode)
@@ -62,25 +62,14 @@ def edges(image):  # the mean gradient strength of the text region
 e_ours, e_bil = edges(ours), edges(bilinear)
 p_ours, p_bil = psnr(ours, ref), psnr(bilinear, ref)
 print('edge strength: ours %.2f, bilinear %.2f (x%.2f); PSNR vs the original: ours %.2f dB, bilinear %.2f dB' % (e_ours, e_bil, e_ours / e_bil, p_ours, p_bil))
-assert e_ours >= e_bil * 1.15, 'not sharper than bilinear'
-assert p_ours >= p_bil - 0.5, 'further from the original than bilinear'
+assert e_ours >= e_bil * 1.25, 'not sharper than bilinear'
+assert p_ours >= p_bil, 'further from the original than bilinear'
 print('PASS sharpen: x%.2f edge strength, %+.2f dB' % (e_ours / e_bil, p_ours - p_bil))
 
-# the anti-aliasing (CMAA2 ultra, SMAA ultra without ES 3.1 compute; the log says which) runs before the upscale: the result must stay a sane picture (not further from the original
-# than bilinear by more than 0.5 dB, as sharp as bilinear or sharper). Removed settings are not read any more: an old APKLAYER_SHARPEN_AA value other than off changes nothing.
-for aa in (None, 'cmaa2-high', 'smaa-low', 'smaa'):  # the default, two removed values (ignored: the same ultra run) and the test knob for the SMAA ultra fallback
-    with tempfile.TemporaryDirectory(prefix='apklayer-sharpen-') as tmp:
-        raw_in, raw_out = os.path.join(tmp, 'in.raw'), os.path.join(tmp, 'out.raw')
-        Path(raw_in).write_bytes(small.convert('RGBA').tobytes())
-        env = {k: v for k, v in os.environ.items() if k != 'APKLAYER_SHARPEN_AA'}
-        if aa: env['APKLAYER_SHARPEN_AA'] = aa
-        run = subprocess.run([exe, raw_in, str(W // 2), str(H // 2), raw_out, str(W), str(H), '0.6'] + ([os.environ['SHARPEN_MODIFIER']] if os.environ.get('SHARPEN_MODIFIER') else []),
-                             capture_output=True, text=True, timeout=60, env=env)
-        assert run.returncode == 0, '%s: sharpen-test failed (rc %d): %s' % (aa, run.returncode, run.stderr)
-        img = Image.frombytes('RGBA', (W, H), Path(raw_out).read_bytes()).convert('RGB')
-    assert edges(img) >= e_bil, '%s: not as sharp as bilinear' % aa
-    assert psnr(img, ref) >= p_bil - 0.5, '%s: further from the original than bilinear' % aa
-    print('PASS with anti-aliasing (APKLAYER_SHARPEN_AA=%s): x%.2f edge strength, %+.2f dB' % (aa, edges(img) / e_bil, psnr(img, ref) - p_bil))
+# SGSR 1 is one pass: FSR 1's old knobs and the anti-aliasing (render scale above 100 and neural only) leave its picture as it is
+old = render(APKLAYER_SHARPEN_FAST='0', APKLAYER_SHARPEN_AA='smaa', APKLAYER_SHARPEN_FUSE='0', APKLAYER_SHARPEN_FP16='easu')
+assert old.tobytes() == ours.tobytes(), 'a removed knob or APKLAYER_SHARPEN_AA changed the upscale (%.1f dB from the default)' % psnr(old, ours)
+print("PASS the removed FSR 1 knobs and APKLAYER_SHARPEN_AA leave SGSR 1's picture as it is")
 
 # Render scale 200 (a 2x source per axis, shown downscaled): the frame budget (7680x4320 px, display.c / AppHost.hostResize) lets sources up to 33 Mpx
 # through, so the pass must take them: 1080p x2, a maximized 3440x1384 window x2 (6880x2768) and 8K (7680x4320 -> 3840x2160), every anti-aliasing level
@@ -97,7 +86,7 @@ for (iw, ih, ow, oh) in ((3840, 2160, 1920, 1080), (6880, 2768, 3440, 1384), (76
     print('PASS %dx%d -> %dx%d (render scale 200): every level' % (iw, ih, ow, oh))
 
 # The neural upscaler (sharpen_nn.c, APKLAYER_SHARPEN_NN=1; the network is bridge/native/nn/student.bin): skipped where ES 3.1 compute is missing (the pass then
-# runs FSR 1 and says "neural upscaler unavailable"). At the render scales 75, 60, 50, 40 and 30 % it must give a picture at least as close to the original as FSR 1's (0.3 dB slack) and
+# runs SGSR 1 and says "neural upscaler unavailable"). At the render scales 75, 60, 50, 40 and 30 % it must give a picture at least as close to the original as SGSR 1's and
 # at least as sharp as bilinear.
 weights = ROOT / 'bridge/native/nn/student.bin'
 if not weights.exists():
@@ -105,7 +94,7 @@ if not weights.exists():
 else:
     for pct in (75, 60, 50, 40, 30):
         sm = ref.resize((round(W * pct / 100), round(H * pct / 100)), Image.BOX); res = {}
-        for name, extra in (('fsr1', {}), ('neural', {'APKLAYER_SHARPEN_NN': '1', 'APKLAYER_NN_WEIGHTS': str(weights)})):
+        for name, extra in (('sgsr1', {}), ('neural', {'APKLAYER_SHARPEN_NN': '1', 'APKLAYER_NN_WEIGHTS': str(weights)})):
             with tempfile.TemporaryDirectory(prefix='apklayer-sharpen-') as tmp:
                 raw_in, raw_out = os.path.join(tmp, 'in.raw'), os.path.join(tmp, 'out.raw')
                 Path(raw_in).write_bytes(sm.convert('RGBA').tobytes())
@@ -117,7 +106,7 @@ else:
                 res[name] = Image.frombytes('RGBA', (W, H), Path(raw_out).read_bytes()).convert('RGB')
         else:
             bil = sm.resize((W, H), Image.BILINEAR)
-            pf, pn = psnr(res['fsr1'], ref), psnr(res['neural'], ref)
-            assert pn >= pf - 0.3, 'neural %d%%: %.2f dB against FSR 1 %.2f dB' % (pct, pn, pf)
+            ps, pn = psnr(res['sgsr1'], ref), psnr(res['neural'], ref)
+            assert pn >= ps, 'neural %d%%: %.2f dB against SGSR 1 %.2f dB' % (pct, pn, ps)
             assert edges(res['neural']) >= edges(bil), 'neural %d%%: not as sharp as bilinear' % pct
-            print('PASS neural %d%%: %.2f dB (FSR 1 %.2f, %+.2f), edge strength x%.2f of FSR 1' % (pct, pn, pf, pn - pf, edges(res['neural']) / edges(res['fsr1'])))
+            print('PASS neural %d%%: %.2f dB (SGSR 1 %.2f, %+.2f), edge strength x%.2f of SGSR 1' % (pct, pn, ps, pn - ps, edges(res['neural']) / edges(res['sgsr1'])))

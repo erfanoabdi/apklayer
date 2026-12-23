@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""shimmer.py <sharpen-test> [--scales 65,75,100,150] [--frames 16] [--env K=V ...] [--aliased|--box] [--configs bilinear,fsr,default] [--json out.json]
+"""shimmer.py <sharpen-test> [--scales 65,75,100,150] [--frames 16] [--env K=V ...] [--aliased|--box] [--configs bilinear,sgsr1,neural] [--json out.json]
 Temporal stability of the render filter (bridge/shell/sharpen.c through tests/hals/sharpen-test.c with SHARPEN_SEQ): a scene of foliage-like noise, hair strands,
 1 px lines, text and circles in a world of 8x the 640x360 output, seen through a camera that moves 0.25 source px per frame in x and 0.125 in y (so every frame is a
 different sub-pixel phase). The source of a frame is the world point-sampled (--aliased, a game with no anti-aliasing, the default) or box-filtered (--box); the ground
-truth of a frame is the world box-filtered to the output at the same camera position. The pass keeps no state between frames, so all that varies is the phase.
-Metrics per configuration (bilinear stretch, FSR 1 alone = APKLAYER_SHARPEN_AA=off, the default pipeline), over the whole picture and per region:
+truth of a frame is the world box-filtered to the output at the same camera position. SGSR 1 keeps no state between frames, so all that varies is the phase; neural has its temporal stabiliser.
+Metrics per configuration (bilinear stretch, SGSR 1, the neural upscaler; above 100 % the last two are the same area downscale), over the whole picture and per region:
   err    RMS error against the ground truth (0..255), mean over the frames
   flick  RMS of the frame-to-frame change of the error (the true motion cancels out: what is left is the filter's own crawl)
   pulse  relative std over the frames of the mean edge strength (a filter that blurs on some phases and sharpens on others pulses)
@@ -19,6 +19,7 @@ OW, OH, K = 640, 360, 8  # the output, and the world's pixels per output pixel
 REGIONS = {  # x0, y0, x1, y1 in output pixels
     'foliage': (10, 10, 300, 170), 'hair': (320, 10, 630, 170), 'lines': (10, 190, 200, 350), 'text': (215, 190, 440, 350), 'circle': (450, 190, 630, 350)}
 SX, SY = 0.25, 0.125  # the camera step per frame, in source pixels
+NEURAL = {'APKLAYER_SHARPEN_NN': '1', 'APKLAYER_NN_WEIGHTS': str(Path(__file__).resolve().parents[2] / 'bridge/native/nn/student.bin')}
 
 
 def world(rng):
@@ -125,7 +126,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('exe'); ap.add_argument('--scales', default='65,75,100,150'); ap.add_argument('--frames', type=int, default=16)
     ap.add_argument('--env', action='append', default=[]); ap.add_argument('--box', action='store_true'); ap.add_argument('--aliased', action='store_true')
-    ap.add_argument('--configs', default='bilinear,fsr,default'); ap.add_argument('--sharp', type=float, default=0.8706); ap.add_argument('--json')
+    ap.add_argument('--configs', default='bilinear,sgsr1,neural'); ap.add_argument('--sharp', type=float, default=0.8706); ap.add_argument('--json')
     ap.add_argument('--regions', default='all,foliage,hair,lines,text,circle')
     a = ap.parse_args()
     aliased = not a.box
@@ -144,7 +145,7 @@ def main():
             if cfg == 'bilinear': out, nout = bilinear(src, sw, sh), bilinear(nsrc, sw, sh)
             elif cfg == 'gt': out, nout = np.stack(gt), bilinear(nsrc, sw, sh)  # the ground truth itself: its edge strength is the target
             else:
-                env = dict(extra, **({'APKLAYER_SHARPEN_AA': 'off'} if cfg == 'fsr' else {}))
+                env = dict(extra, **(NEURAL if cfg == 'neural' else {}))
                 out, nout = run(a.exe, src, sw, sh, env, a.sharp), run(a.exe, nsrc, sw, sh, env, a.sharp)
             nz = float(nout.std(axis=0).mean())
             for rg in a.regions.split(','):
