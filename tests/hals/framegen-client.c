@@ -1,0 +1,171 @@
+/* An app for tests/vm/framegen-window.py: a window of apklayer-shell through the display HAL, fed at a steady frame rate with a scrolling pattern the GPU
+ * draws into the dmabufs (EGL; the CPU has no way into an NVIDIA buffer), presented when the drawing is done, as the composer HAL does after the fence.
+ *   framegen-client <name> <fps> <seconds> <width> <height> <buffers> <pixels a frame>
+ * The pattern: cells of 16 x 16 pixels, their colours from cell() below, moved left by <pixels a frame> each frame, and a still block of 96 x 48 in the top
+ * left corner (a HUD). The test computes the same picture to tell which frame is on screen. Output, times in seconds of CLOCK_MONOTONIC:
+ *   frame <n> <time>        presented
+ *   wait <time> <ms>        no free buffer for more than 50 ms, from <time> on
+ *   end <frames> <fps> <released> <longest wait in ms> */
+#include "apklayer/display.h"
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+#include <drm_fourcc.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+#define MAX_BUFFERS 8  /* the display HAL's slots */
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cv;
+static int is_free[MAX_BUFFERS], released;
+
+static void on_vsync(void *u, int64_t t) { (void)u; (void)t; }
+static void on_refresh(void *u, uint32_t mhz) { (void)u; (void)mhz; }
+static void on_released(void *u, int slot)
+{
+    (void)u;
+    pthread_mutex_lock(&mu);
+    if (slot >= 0 && slot < MAX_BUFFERS) is_free[slot] = 1;
+    released++;
+    pthread_cond_signal(&cv);
+    pthread_mutex_unlock(&mu);
+}
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static struct timespec at(double t) { return (struct timespec){ (time_t)t, (long)((t - (double)(time_t)t) * 1e9) }; }
+
+static _Noreturn void die(const char *what)
+{
+    printf("error %s (EGL 0x%x, GL 0x%x)\n", what, eglGetError(), eglGetCurrentContext() ? glGetError() : 0);
+    exit(2);
+}
+
+static const char *VS = "#version 300 es\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }\n";
+/* cell(): framegen-window.py has the same function. gl_FragCoord.y = 0 is the buffer's first row (a dmabuf as the render target), the top one on screen */
+static const char *FS = "#version 300 es\nprecision highp float; precision highp int; uniform int shift; out vec4 color;\n"
+    "vec3 cell(uint x, uint y) { uint h = x * 0x9E3779B1u ^ y * 0x85EBCA77u; h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; h *= 0x297A2D39u; h ^= h >> 15;\n"
+    "    return vec3(float(h & 7u), float((h >> 3) & 7u), float((h >> 6) & 7u)) * 24.0 / 255.0 + 40.0 / 255.0; }\n"
+    "void main() { ivec2 p = ivec2(gl_FragCoord.xy);\n"
+    "    color = vec4(p.x < 96 && p.y < 48 ? vec3(1.0, 1.0, 0.0) : cell(uint((p.x + shift) >> 4), uint(p.y >> 4)), 1.0); }\n";
+
+static GLuint shader(GLenum type, const char *src)
+{
+    GLuint s = glCreateShader(type);
+    GLint ok = 0;
+    glShaderSource(s, 1, &src, NULL);
+    glCompileShader(s);
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) die("shader");
+    return s;
+}
+
+static GLuint target(EGLDisplay dpy, const struct apklayer_gfx_buffer *b)
+{
+    static PFNEGLCREATEIMAGEKHRPROC create;
+    static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC bind;
+    if (!create) create = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+    if (!bind) bind = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    if (!create || !bind) die("no EGLImage");
+    EGLint a[17] = { EGL_WIDTH, (EGLint)b->width, EGL_HEIGHT, (EGLint)b->height, EGL_LINUX_DRM_FOURCC_EXT, (EGLint)b->fourcc, EGL_DMA_BUF_PLANE0_FD_EXT, b->fd[0],
+        EGL_DMA_BUF_PLANE0_OFFSET_EXT, (EGLint)b->offset[0], EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)b->stride[0], EGL_NONE };
+    if (b->modifier != DRM_FORMAT_MOD_INVALID) {
+        a[12] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT; a[13] = (EGLint)(b->modifier & 0xffffffff);
+        a[14] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT; a[15] = (EGLint)(b->modifier >> 32); a[16] = EGL_NONE;
+    }
+    EGLImageKHR image = create(dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, a);
+    if (!image) die("buffer import");
+    GLuint tex, fbo;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    bind(GL_TEXTURE_2D, image);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) die("buffer is no render target");
+    return fbo;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 8) { fprintf(stderr, "usage: framegen-client <name> <fps> <seconds> <width> <height> <buffers> <pixels a frame>\n"); return 2; }
+    const double fps = atof(argv[2]), secs = atof(argv[3]);
+    const int w = atoi(argv[4]), h = atoi(argv[5]), n = atoi(argv[6]), step = atoi(argv[7]);
+    if (fps <= 0 || n < 2 || n > MAX_BUFFERS) return 2;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&cv, &ca);
+
+    struct apklayer_gfx *gfx = apklayer_gfx_open(NULL);
+    if (!gfx) die("graphics HAL");
+    PFNEGLGETPLATFORMDISPLAYEXTPROC getpd = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    EGLDisplay dpy = getpd ? getpd(EGL_PLATFORM_GBM_KHR, apklayer_gfx_gbm_device(gfx), NULL) : EGL_NO_DISPLAY;
+    if (!eglInitialize(dpy, NULL, NULL)) die("EGL");
+    eglBindAPI(EGL_OPENGL_ES_API);
+    EGLConfig config;
+    EGLint count = 0;
+    eglChooseConfig(dpy, (EGLint[]){ EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, 0, EGL_NONE }, &config, 1, &count);
+    EGLContext ctx = count > 0 ? eglCreateContext(dpy, config, EGL_NO_CONTEXT, (EGLint[]){ EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE }) : EGL_NO_CONTEXT;
+    if (!ctx || !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) die("GLES 3 context");
+    GLuint program = glCreateProgram(), fbo[MAX_BUFFERS], vao;
+    glAttachShader(program, shader(GL_VERTEX_SHADER, VS));
+    glAttachShader(program, shader(GL_FRAGMENT_SHADER, FS));
+    glLinkProgram(program);
+    glUseProgram(program);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glViewport(0, 0, w, h);
+    const GLint shift = glGetUniformLocation(program, "shift");
+    struct apklayer_gfx_buffer buf[MAX_BUFFERS];
+    for (int i = 0; i < n; i++) {
+        if (apklayer_gfx_alloc(gfx, (uint32_t)w, (uint32_t)h, DRM_FORMAT_ABGR8888, APKLAYER_GFX_SAMPLE | APKLAYER_GFX_RENDER, &buf[i])) die("alloc");
+        fbo[i] = target(dpy, &buf[i]);
+        is_free[i] = 1;
+    }
+    struct apklayer_display_callbacks cb = { NULL, on_vsync, on_refresh, on_released };
+    struct apklayer_display *d = apklayer_display_open(argv[1], (uint32_t)w, (uint32_t)h, &cb);
+    if (!d) die("no shell");
+
+    const double start = now(), end = start + secs;
+    double due = start, longest = 0;
+    int f = 0, slot = n - 1;
+    for (;;) {
+        const double from = now();
+        if (from >= end) break;
+        const struct timespec limit = at(end);
+        int s = -1, timeout = 0;
+        pthread_mutex_lock(&mu);
+        for (;;) {
+            for (int i = 1; i <= n && s < 0; i++) if (is_free[(slot + i) % n]) s = (slot + i) % n;
+            if (s >= 0 || timeout) break;
+            timeout = pthread_cond_timedwait(&cv, &mu, &limit);
+        }
+        if (s >= 0) is_free[s] = 0;
+        pthread_mutex_unlock(&mu);
+        const double waited = now() - from;
+        if (waited > longest) longest = waited;
+        if (waited > 0.05) printf("wait %.4f %.1f\n", from, waited * 1000);
+        if (s < 0) break;
+        slot = s;
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[s]);
+        glUniform1i(shift, f * step);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glFinish();
+        if (glGetError() != GL_NO_ERROR) die("draw");
+        if (apklayer_display_present(d, s, &buf[s], NULL)) die("present");
+        printf("frame %d %.4f\n", f++, now());
+        due += 1 / fps;
+        if (due > now()) { struct timespec t = at(due); clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL); }
+        else due = now();
+    }
+    pthread_mutex_lock(&mu);
+    printf("end %d %.2f %d %.1f\n", f, f / (now() - start), released, longest * 1000);
+    pthread_mutex_unlock(&mu);
+    apklayer_display_close(d);
+    return 0;
+}
