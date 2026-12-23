@@ -4,6 +4,7 @@
 #include "build_props.h"
 #include "sandbox.h"
 
+#include "device_hals.h"
 #include "providers.h"
 #include "gpus.h"
 #include "flatpak.h"
@@ -74,23 +75,11 @@ void stageDeviceCodecXml(const Instance& inst) {
             if (auto text = readFile(join(host, f))) writeFile(join(own, f), *text);
 }
 
-// camera = device with an AIDL provider (an Android 15 vendor): cameraserver asks the VINTF for it, and the device declares it in its
-// manifest.xml or a fragment; those <hal> blocks alone go into the instance's (a HIDL provider is found through hwservicemanager).
+// camera = device with an AIDL provider (an Android 15 vendor): cameraserver asks the VINTF for it, so the device's <hal> blocks for it
+// go into the instance's (a HIDL provider is found through hwservicemanager).
 void declareDeviceCamera(const Instance& inst) {
-    const std::string dir = "/proc/self/root/vendor/etc/vintf", own = join(inst.runtimeDir, "android-root/vendor/etc/vintf/manifest");
-    std::vector<std::string> files = {join(dir, "manifest.xml")};
-    for (const std::string& f : listDir(join(dir, "manifest"))) files.push_back(join(dir, "manifest/" + f));
-    std::string hals;
-    for (const std::string& f : files) {
-        auto text = readFile(f);
-        for (size_t at = 0; text && (at = text->find("<hal", at)) != std::string::npos; at += 4) {
-            size_t end = text->find("</hal>", at);
-            if (end == std::string::npos) break;
-            std::string hal = text->substr(at, end + 6 - at);
-            if (hal.find("format=\"aidl\"") < hal.find('>') && hal.find("<name>android.hardware.camera.provider</name>") != std::string::npos) hals += hal + "\n";
-        }
-    }
-    const std::string file = join(own, "device-camera.xml");
+    const std::string own = join(inst.runtimeDir, "android-root/vendor/etc/vintf/manifest"), file = join(own, "device-camera.xml");
+    const std::string hals = deviceAidlHals("android.hardware.camera.provider");
     unlink(file.c_str());  // an earlier start's
     if (hals.empty()) return;
     makeDirs(own);

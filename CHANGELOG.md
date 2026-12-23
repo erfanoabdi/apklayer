@@ -33,6 +33,7 @@
 - Gralloc 5 vendors: the device's AIDL allocator (host binder) and stable-C `mapper.<name>.so` are declared and found.
 - An early-access JDK ("25-ea") started no app; the JDK image is now patched from the device's own JDK (Droidian's build lacked a class the shipped patch names).
 - camera = device with an AIDL provider: the device's `<hal>` block is declared to the instance, so apps see its cameras (mt6877: 4; before: none). `hello.camera` PASS.
+- Regression from the IAllocator forwarding, found on the UBports haydn: with a HIDL allocator SurfaceFlinger waited for the host's AIDL one forever. It is forwarded only where the device declares it.
 - The shell's navigation bar asks the desktop portal for light or dark first, as Android does (phosh: portal dark, GNOME's key `default`: a light bar under the splash).
 - An AIDL Codec2 vendor no longer gets `media = device` by default: apps had no video decoder at all. apklayer's own store plays H.264 there (`PLAYER PASS`).
 - graphics = device: `eglinfo` is no longer probed (Droidian's segfaults, and a failed probe was repeated on every launch).

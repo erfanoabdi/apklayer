@@ -316,7 +316,11 @@ bool writeHostHals(const Layout& l, const Instance& inst) {
     for (const Domain& d : kDomains) {
         if (!d.device || !deviceDomain(l, inst, d.name)) continue;
         text += std::string("# ") + d.name + "\n";
-        for (const std::string& name : split(d.device, ' ')) text += name + "\n", names.push_back(name);
+        for (const std::string& name : split(d.device, ' ')) {
+            // forwarded only where the device has the AIDL allocator: elsewhere SurfaceFlinger waited for the host's forever
+            if (name == "android.hardware.graphics.allocator.IAllocator" && deviceAidlHals("android.hardware.graphics.allocator").empty()) continue;
+            text += name + "\n", names.push_back(name);
+        }
     }
     startDeviceHals(names);
     if (text.empty()) { unlink(hostHalsFile(inst).c_str()); return false; }

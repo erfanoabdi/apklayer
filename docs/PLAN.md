@@ -12,6 +12,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
+- **Next release: ship a new runtime bundle and bump `tools/release/versions`.** The property store layout changed (2026-12-23): a new package with runtime 0.5.23 hangs at `servicemanager.ready`.
 - Droidian mt6877: one start of the stack failed with the composer's "cannot open the display (is apklayer-shell running?)" (2026-12-23, seen once; seven further starts fine, also with the screen blanked).
 - AIDL Codec2 vendors (mt6877, Android 15): no hardware codecs, `media` falls back to apklayer's. With the vintf fragment and `IComponentStore` forwarded, `c2.mtk.avc.decoder` is created but its frames never reach the Surface (black; error -38 without the poolmask), and the device's "software" store (AAC) is not found.
 - Droidian mt6877 (Volla Quintus): a cold start of Files takes 25-40 s against 5 s warm: DocumentsUI blocks in `ProvidersCache.waitForFirstLoad` while every storage provider boots its own JVM (thread dumps, 2026-12-23).
