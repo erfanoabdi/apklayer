@@ -43,10 +43,11 @@
  * (sm, the motion pass's mask: a HUD), which stays at w2 or goes to ours. ZeroFG has no such mask: it drags a fixed HUD along with the world under it, a
  * copy half a frame's motion to each side, and breaks thin lines. So on HUD pixels, and where a sample moved along the motion (t's share of it back in a,
  * the rest on in b; the pixel's own vector, the camera's) lands on one, the picture is ours, which leaves the HUD out. A HUD pixel here is one marked in this pair and in
- * the one before (sp; hist 0: there is none, the rule is off): lone marks in a moving world do not stay in place */
+ * the one before (sp; hist 0: there is none, the rule is off): lone marks in a moving world do not stay in place.
+ * Where our motion does not hold (ct, sflow_cut: our picture is b whole there), all of it is ZeroFG's but the HUD's pixels: b has the HUD where it belongs */
 static const char *FS_ZCAS =
     "precision highp float;\n"
-    "uniform sampler2D tex; uniform sampler2D tex2; uniform sampler2D sm; uniform sampler2D sp; uniform sampler2D mv; uniform sampler2D gmv; uniform float hist; uniform float t;\n"
+    "uniform sampler2D tex; uniform sampler2D tex2; uniform sampler2D sm; uniform sampler2D sp; uniform sampler2D mv; uniform sampler2D gmv; uniform sampler2D ct; uniform float hist; uniform float t;\n"
     "uniform vec2 px; uniform vec2 px2; uniform float amt; uniform float w2; varying vec2 uv; float w0;\n"
     ENC GLOB
     "vec3 T(float x, float y) { vec3 z = texture2D(tex, uv + vec2(x, y) * px).rgb; return w0 > 0.0 ? mix(z, texture2D(tex2, uv + vec2(x, y) * px2).rgb, w0) : z; }\n"
@@ -55,7 +56,8 @@ static const char *FS_ZCAS =
     "float from(vec2 d) { return max(hud(uv - t * d), hud(uv + (1.0 - t) * d)); }\n"
     "void main() {\n"
     "  w0 = w2;\n"
-    "  if (w2 > 0.0) { float e = dot(abs(texture2D(tex, uv).rgb - texture2D(tex2, uv).rgb), vec3(1.0 / 3.0)), k = smoothstep(0.1, 0.275, e);\n"  /* the two disagree: one of them, not a double image: ZeroFG's, on static content (a HUD) ours */
+    "  if (w2 > 0.0 && texture2D(ct, vec2(0.5)).r > 0.5) w0 = hist > 0.0 ? smoothstep(0.3, 0.7, both(uv)) : 0.0;\n"  /* our field carries little of one frame into the other: a cut, or a turn past its reach that ZeroFG's still follows: its picture alone (b whole on a cut), ours on a HUD */
+    "  else if (w2 > 0.0) { float e = dot(abs(texture2D(tex, uv).rgb - texture2D(tex2, uv).rgb), vec3(1.0 / 3.0)), k = smoothstep(0.1, 0.275, e);\n"  /* the two disagree: one of them, not a double image: ZeroFG's, on static content (a HUD) ours */
     "    if (k > 0.0) { float m0 = texture2D(sm, uv).r, m = m0;\n"
     "      for (int i = 0; i < 12; i++) { float a = float(i) * 2.4; m += texture2D(sm, uv + sqrt((float(i) + 0.5) / 12.0) * 10.0 * vec2(cos(a), sin(a)) * px2).r; }\n"  /* a lone marked pixel in the moving world is no HUD */
     "      m /= 13.0; w0 = mix(w2, w2 * smoothstep(0.1, 0.35, m) + (1.0 - w2) * smoothstep(0.25, 0.5, m) * m0, k); }\n"

@@ -22,6 +22,7 @@
  *      (FS_OCC: where nothing matches both frames, the background vector and the one frame that sees it) and the static (HUD) mask (FS_SMASK, on
  *      the field before step 8: on its sub-pixel vectors the mask's patch tests fail and search on, 2.8 ms a pair on mp100 against 0.4), its holes
  *      filled (FS_SFILL: a pixel the same in a and b between marked ones, a bar's flat inside, a glyph over a bright sky).
+ *  10. the cut test (FS_CUTN, FS_CUT): where the field carries little of a into b, every picture of the pair is b.
  * The field is kept as 16 bits a component in an RGBA8 target (hi, lo bytes; the decode is linear, so LINEAR sampling interpolates vectors).
  * Per picture at t: D from the four field texels round the pixel (bilinear where they agree; at an edge between motions, the one whose samples match
  * best); near the border (the match reached off the picture) the vector inside plus the model's change; within a pixel or so of the model, the model.
@@ -46,13 +47,13 @@
 #define VSCALE 4.0  /* a displacement of +-1/(2*VSCALE) uv (an eighth of the picture) fits the encoding */
 
 struct sflow {
-    GLuint gain, verify[2], smask[2], sfill[2], down[2], half, search, refine, refine1, prop, propsub, smooth, snap, occ, interp[2], interp_cr[2], gmode, gfit, gcost[2], gcol[2], gmin[2], gfin;  /* [0] 2D sources, [1] external */
+    GLuint gain, verify[2], smask[2], sfill[2], down[2], half, search, refine, refine1, prop, propsub, smooth, snap, occ, interp[2], interp_cr[2], gmode, gfit, gcost[2], gcol[2], gmin[2], gfin, cutn, cut;  /* [0] 2D sources, [1] external */
     struct { long long id; struct rt l[4]; int used; } py[3];  /* luma pyramids (1/4, 1/8, 1/16, 1/32) of the last frames, by the caller's frame number: a
                                                              * frame is the b of one pair and the a of the next, so each is built once */
     int tick;
-    struct rt mv32, mv16, tmv, sm0;                        /* the coarse fields, the propagation's other target, the static mask before its fill */
+    struct rt mv32, mv16, tmv, sm0, cn;                    /* the coarse fields, the propagation's other target, the static mask before its fill, the cut test's grid */
     struct rt gm, gc[2], gcl[2], gp[2];                    /* the global model's steps: the 1/32 mode, cost grids, column minima, grid minima */
-    struct { long long a, b; struct rt mv, sm, gk, gmv, gf, oc; int ok; } c[2];  /* the last two pairs: field, static mask, brightness gain, global model */
+    struct { long long a, b; struct rt mv, sm, gk, gmv, gf, oc, ct; int ok; } c[2];  /* the last two pairs: field, static mask, brightness gain, global model, 1 x 1: a cut */
     int next;
 };
 
@@ -83,7 +84,8 @@ struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(con
     f->interp[1] = prog(FS_INTERP); f->interp[0] = prog_2d(FS_INTERP); f->smask[1] = prog(FS_SMASK); f->smask[0] = prog_2d(FS_SMASK); f->gain = prog(FS_GAIN); f->occ = prog(FS_OCC);
     f->verify[1] = prog(FS_VERIFY); f->verify[0] = prog_2d(FS_VERIFY); f->sfill[1] = prog(FS_SFILL); f->sfill[0] = prog_2d(FS_SFILL);
     f->interp_cr[1] = prog_sharp(prog); f->interp_cr[0] = prog_sharp(prog_2d);  /* optional: without it the samples stay bilinear */
-    if (!f->down[0] || !f->down[1] || !f->half || !f->search || !f->refine || !f->refine1 || !f->prop || !f->propsub || !f->smooth || !f->snap || !f->interp[0] || !f->interp[1] || !f->smask[0] || !f->smask[1] || !f->gain || !f->occ || !f->verify[0] || !f->verify[1] || !f->sfill[0] || !f->sfill[1]
+    f->cutn = prog(FS_CUTN); f->cut = prog(FS_CUT);
+    if (!f->cutn || !f->cut || !f->down[0] || !f->down[1] || !f->half || !f->search || !f->refine || !f->refine1 || !f->prop || !f->propsub || !f->smooth || !f->snap || !f->interp[0] || !f->interp[1] || !f->smask[0] || !f->smask[1] || !f->gain || !f->occ || !f->verify[0] || !f->verify[1] || !f->sfill[0] || !f->sfill[1]
         || !f->gmode || !f->gcost[0] || !f->gcol[0] || !f->gmin[0] || !f->gcost[1] || !f->gcol[1] || !f->gmin[1] || !f->gfin || !f->gfit) { free(f); return NULL; }  /* programs stay with the context */
     for (int i = 0; i < 3; i++) f->py[i].id = -1;
     return f;
@@ -239,6 +241,10 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
     pass(fp, f->c[k].sm.fbo, ow, oh);
     bind(fp, "texA", 0, target, a); bind(fp, "texB", 1, target, b); bind(fp, "sm", 2, GL_TEXTURE_2D, f->sm0.tex); bind(fp, "gk", 4, GL_TEXTURE_2D, gk);
     tri();
+    if (!rt_ensure(&f->cn, CUTW, CUTH) || !rt_ensure(&f->c[k].ct, 1, 1)) return -1;
+    pass(f->cutn, f->cn.fbo, CUTW, CUTH); bind(f->cutn, "la", 0, GL_TEXTURE_2D, la[0].tex); bind(f->cutn, "lb", 1, GL_TEXTURE_2D, lb[0].tex); bind(f->cutn, "mv", 2, GL_TEXTURE_2D, f->c[k].mv.tex);
+    glUniform2f(glGetUniformLocation(f->cutn, "lpx"), 1.0f / (float)w[0], 1.0f / (float)h[0]); tri();
+    pass(f->cut, f->c[k].ct.fbo, 1, 1); bind(f->cut, "cn", 0, GL_TEXTURE_2D, f->cn.tex); tri();
     glActiveTexture(GL_TEXTURE0);
     f->c[k].a = ida; f->c[k].b = idb;
     f->c[k].ok = 1;
@@ -273,7 +279,7 @@ int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int 
     bind(ip, "texA", 0, target, a);
     bind(ip, "texB", 1, target, b);
     bind(ip, "mv", 2, GL_TEXTURE_2D, f->c[k].mv.tex);
-    bind(ip, "sm", 3, GL_TEXTURE_2D, f->c[k].sm.tex); bind(ip, "gk", 4, GL_TEXTURE_2D, f->c[k].gk.tex); bind(ip, "gmv", 5, GL_TEXTURE_2D, f->c[k].gf.tex); bind(ip, "oc", 6, GL_TEXTURE_2D, f->c[k].oc.tex);
+    bind(ip, "sm", 3, GL_TEXTURE_2D, f->c[k].sm.tex); bind(ip, "gk", 4, GL_TEXTURE_2D, f->c[k].gk.tex); bind(ip, "gmv", 5, GL_TEXTURE_2D, f->c[k].gf.tex); bind(ip, "oc", 6, GL_TEXTURE_2D, f->c[k].oc.tex); bind(ip, "ct", 7, GL_TEXTURE_2D, f->c[k].ct.tex);
     glUniform2f(glGetUniformLocation(ip, "opx"), 1.0f / (float)ow, 1.0f / (float)oh);
     glUniform2f(glGetUniformLocation(ip, "msz"), (float)f->c[k].mv.w, (float)f->c[k].mv.h);
     glUniform1f(glGetUniformLocation(ip, "t"), t < 0 ? 0 : t > 1 ? 1 : t);
@@ -297,5 +303,11 @@ void sflow_motion(struct sflow *f, long long ida, long long idb, GLuint *mv, GLu
 GLuint sflow_static_before(struct sflow *f, long long ida)
 {
     for (int i = 0; i < 2; i++) if (f->c[i].ok && f->c[i].b == ida) return f->c[i].sm.tex;
+    return 0;
+}
+
+GLuint sflow_cut(struct sflow *f, long long ida, long long idb)
+{
+    for (int i = 0; i < 2; i++) if (f->c[i].ok && f->c[i].a == ida && f->c[i].b == idb) return f->c[i].ct.tex;
     return 0;
 }

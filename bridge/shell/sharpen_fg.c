@@ -225,6 +225,9 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
         for (int i = 0; i < 3; i++) { glActiveTexture(GL_TEXTURE3 + i); glBindTexture(GL_TEXTURE_2D, ht[i]); glUniform1i(glGetUniformLocation(s->zcas_prog, hn[i]), 3 + i); }
         glUniform1f(glGetUniformLocation(s->zcas_prog, "hist"), ht[0] ? 1.0f : 0.0f);
         glUniform1f(glGetUniformLocation(s->zcas_prog, "t"), t);
+        glActiveTexture(GL_TEXTURE6);
+        glBindTexture(GL_TEXTURE_2D, ours ? sflow_cut(s->flow, s->fg_ida, s->fg_idb) : 0);
+        glUniform1i(glGetUniformLocation(s->zcas_prog, "ct"), 6);
         glUniform2f(glGetUniformLocation(s->zcas_prog, "px2"), 1.0f / (float)o->w, 1.0f / (float)o->h);
         glUniform1f(glGetUniformLocation(s->zcas_prog, "w2"), ours ? hyb : 0.0f);
         glActiveTexture(GL_TEXTURE0);

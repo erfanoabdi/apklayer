@@ -384,10 +384,34 @@ static const char *FS_OCC =
     "  return mix(r, bl, smoothstep(0.25, 0.5, dot(hi - lo, vec3(0.299, 0.587, 0.114)))); }\n"
 #define SAMPLES_SHARP CR("ca", "texA") CR("cb", "texB")
 
+/* A cut (a scene change, a menu, a turn past the search's reach): the finished field carries little of a into b. As zerofg/shaders/df/df_cut.comp, on this field.
+ * FS_CUTN: at each of CUTW x CUTH points the correlation of a 5x5 patch (taps 2 texels apart on the 1/4 level, a window of 36 x 36 pixels) of a at p - d/2 with b's at
+ * p + d/2 (zero mean: a flash or a fade does not count), or in place (a flash over a still picture spoils the field); whether there is texture to judge; how much the mean
+ * changes. FS_CUT: a cut where under 40 % of the textured points correlate by over 0.5, or over 8 % of all points do not and change by over 0.15. On game footage unrelated
+ * frames carry 16-29 % (up to 52 % under a HUD that stays: then a miss), frames 1/10 s apart 51 % and more. Under 5 % textured: no judgement, no cut */
+#define CUTW 32
+#define CUTH 18
+static const char *FS_CUTN =
+    "precision highp float;\n"
+    "uniform sampler2D la; uniform sampler2D lb; uniform sampler2D mv; uniform vec2 lpx; varying vec2 uv;\n"
+    ENC
+    "vec3 fit(vec2 h) { float a = 0.0, b = 0.0, aa = 0.0, bb = 0.0, ab = 0.0;\n"
+    "  for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec2 o = uv + vec2(float(x), float(y)) * 2.0 * lpx;\n"
+    "    float p = texture2D(la, o - h).r, q = texture2D(lb, o + h).r; a += p; b += q; aa += p * p; bb += q * q; ab += p * q; }\n"
+    "  a /= 25.0; b /= 25.0; float va = max(aa / 25.0 - a * a, 0.0), vb = max(bb / 25.0 - b * b, 0.0), c = ab / 25.0 - a * b;\n"
+    "  return vec3(clamp(c / sqrt(max(va, 1.5e-5) * max(vb, 1.5e-5)), 0.0, 1.0), max(va, vb) > 0.00025 ? 1.0 : 0.0, abs(a - b)); }\n"
+    "void main() { vec4 e = texture2D(mv, uv); vec3 m = fit(0.5 * vec2(dec(e.xy), dec(e.zw))); gl_FragColor = vec4(max(m.x, fit(vec2(0.0)).x), m.yz, 1.0); }\n";
+static const char *FS_CUT =
+    "precision highp float;\n"
+    "uniform sampler2D cn; varying vec2 uv;\n"
+    "void main() { float n = 0.0, g = 0.0, c = 0.0;\n"
+    "  for (int y = 0; y < 18; y++) for (int x = 0; x < 32; x++) { vec4 e = texture2D(cn, (vec2(float(x), float(y)) + 0.5) / vec2(32.0, 18.0)); float k = step(0.5, e.r); n += e.g; g += e.g * k; c += e.g * (1.0 - k) * step(0.15, e.b); }\n"
+    "  gl_FragColor = vec4(n >= 29.0 && (g < 0.4 * n || c > 46.0) ? 1.0 : 0.0, 0.0, 0.0, 1.0); }\n";
+
 static const char *FS_INTERP =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
-    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D mv; uniform vec2 msz; uniform float t; uniform float ag; uniform sampler2D sm; uniform sampler2D gk; uniform sampler2D gmv; uniform sampler2D oc; uniform vec2 opx; varying vec2 uv; float kg;\n"
+    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D mv; uniform vec2 msz; uniform float t; uniform float ag; uniform sampler2D sm; uniform sampler2D gk; uniform sampler2D gmv; uniform sampler2D oc; uniform sampler2D ct; uniform vec2 opx; varying vec2 uv; float kg;\n"
     ENC GLOB
     "const float LO = 0.06; const float HI = 0.25; const float EM = 20.0; const float SS = 0.3; const float LQ = 0.0025;\n"  /* SS: a sample on the mask (translucent text is marked only partly) */
     "vec2 at(vec2 c) { vec4 e = texture2D(mv, (c + 0.5) / msz); return vec2(dec(e.xy), dec(e.zw)); }\n"
@@ -405,6 +429,7 @@ static const char *FS_INTERP =
     "  float q = dot(dn, dn); if (q < LQ) return mix(A, B, t);\n"
     "  return mix(A, B, t) + clamp(dot(A - B, dn) / q, 0.0, 1.0) * (wt - mix(wa, wb, t)); }\n"
     "void main() {\n"
+    "  if (texture2D(ct, vec2(0.5)).r > 0.5) { gl_FragColor = vec4(texture2D(texB, uv).rgb, 1.0); return; }\n"  /* a cut has no middle: b whole, as ZeroFG */
     "  kg = 1.0 + 8.0 * dec(texture2D(gk, vec2(0.5)).xy);\n"
     "  vec2 tc = uv * msz - 0.5, c = floor(tc), f = tc - c;\n"  /* the four field texels round the pixel */
     "  vec2 v00 = at(c), v10 = at(c + vec2(1.0, 0.0)), v01 = at(c + vec2(0.0, 1.0)), v11 = at(c + vec2(1.0));\n"
