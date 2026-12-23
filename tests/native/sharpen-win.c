@@ -66,6 +66,7 @@ void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage) { (v
 void window_dmabuf_show(struct window *w, int buf, const int32_t *damage) { (void)damage; sharpen_win_show(w, buf); }
 int fgwin_want(const struct window *w) { (void)w; return 0; }
 int fgwin_upscales(const struct window *w) { (void)w; return 0; }
+int fgwin_frame(struct window *w, int buf) { (void)w; (void)buf; return 0; }
 int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh) { (void)w; (void)slot; (void)fresh; (void)ow; (void)oh; return 0; }
 void fgwin_poll(struct window *w) { (void)w; }
 int fgwin_timeout(struct window *w) { (void)w; return -1; }

@@ -287,7 +287,7 @@ static void flight_done(struct window *w, struct swin *sw)
     if (sw->queued >= 0 && !(sw->wstarted && sw->wstate != 0)) {
         int b = sw->queued;
         sw->queued = -1;
-        if (!sharpen_win_show(w, b) && w->configured) window_dmabuf_attach(w, b, whole);
+        if (!sharpen_win_show(w, b) && w->configured && !fgwin_frame(w, b)) window_dmabuf_attach(w, b, whole);  /* framegen may have come back meanwhile */
     }
 }
 
@@ -497,6 +497,9 @@ void sharpen_win_slot_unbind(struct window *w, int slot)
     if (sw && slot >= 0 && slot < OUT_SLOTS && sw->wl[slot]) { wl_buffer_destroy(sw->wl[slot]); sw->wl[slot] = NULL; }
 }
 
+/* the pass draws a frame that is not shown yet */
+int sharpen_win_busy(const struct window *w) { const struct swin *sw = w->sharp; return sw && sw->fence_fd >= 0; }
+
 void sharpen_win_ep_add(int fd) { ep_ctl(EPOLL_CTL_ADD, fd); }
 void sharpen_win_ep_del(int fd) { ep_ctl(EPOLL_CTL_DEL, fd); }
 
@@ -623,6 +626,7 @@ struct sharpen *sharpen_win_sharpen(struct window *w) { (void)w; return 0; }
 float sharpen_win_sharpness(const struct window *w) { (void)w; return 0; }
 void sharpen_win_slot_unbind(struct window *w, int slot) { (void)w; (void)slot; }
 void sharpen_win_trim(struct window *w) { (void)w; }
+int sharpen_win_busy(const struct window *w) { (void)w; return 0; }
 void sharpen_win_ep_add(int fd) { (void)fd; }
 void sharpen_win_ep_del(int fd) { (void)fd; }
 #endif

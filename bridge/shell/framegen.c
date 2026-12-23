@@ -31,6 +31,8 @@
  * 8th pair while things move, every pair once two in a row were still. A still pair shows its older frame until the newer one's time (still_begin). A pair is
  * held back only while its probe runs, and only in the still state: motion that starts is generated from its first pair on, on the same timeline.
  *
+ * A game steady at twice the display's rate, or three or more times, needs no pictures: its own frames go the plain way (fgc_fast, fgwin_rate), without framegen's latency.
+ *
  * GLES only: it rides the sharpen stage (sharpen_win.c), on a window whose render filter is ready and whose buffers are imported (sharpen_win_ready).
  * It never attaches an app dmabuf (always an output slot) and never waits on the GPU in the normal path: a refresh whose picture is not drawn yet commits
  * it when its fence signals (fgwin_poll); only such fences wake the main loop (watch), the others are looked at when the next refresh is. It falls back to the plain present on every edge: off, not ready, resize, suspended/turned window, all output
@@ -516,12 +518,13 @@ int fgwin_want(const struct window *w) { return want_n(w) >= 2 && !(w->fg && w->
 
 /* Frame generation at the game's size (2026-12-12): with a render filter on, the pictures are drawn at the app's buffer size (the raw path) and the filter
  * upscales each one after (framegen_up_render_async), instead of framegen working on the filter's window-sized pictures (mp100, Endfield 1376x576 in
- * 3440x1440: GPU 99 %, the game 43 -> 17 fps). The neural upscaler still runs before framegen; so does SGSR 1 with APKLAYER_FRAMEGEN_AT_GAME_SIZE=0. */
+ * 3440x1440: GPU 99 %, the game 43 -> 17 fps). The neural upscaler still runs before framegen; so does SGSR 1 with APKLAYER_FRAMEGEN_AT_GAME_SIZE=0. Not while the game's own frames are shown
+ * (fgwin_rate): the filter takes them as without framegen. */
 int fgwin_upscales(const struct window *w)
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_AT_GAME_SIZE"); on = !(e && *e && atoi(e) <= 0); }
-    return on && w->filter && !w->neural && fgwin_want(w);
+    return on && w->filter && !w->neural && fgwin_want(w) && !(w->fg && w->fg->fast == 1);
 }
 int fgwin_set(const struct window *w) { return want_n(w) >= 2; }  /* the setting alone (vsync.c: the app's vsync uncapped for the app's whole run) */
 
@@ -543,6 +546,7 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
     if (fg->slots != slots) {
         release_all(fg, fg->slots ? -1 : keep);
         fg->slots = slots;
+        fg->fast = 0; fg->fast_ms = 0; fg->fast_r = 0;
         fprintf(stderr, "[shell] %s: frame generation blends %s\n", w->title, slots ? "the render filter's pictures" : "the app's frames");
     }
     fg->n = n;
@@ -582,11 +586,41 @@ static void arrive(struct fgwin *fg, int id, int pair_ok)
     watch(fg);
 }
 
+/* the game's rate against the display's (fgc_fast): 1 = its own frames are shown now. Everything framegen holds goes back at the switch; its memory stays */
+static int fast_step(struct fgwin *fg, int buf)
+{
+    int was = fg->fast, is = fgc_fast(fg);
+    if (is == (was == 1)) return is;
+    if (is) { release_all(fg, buf); fg->cb_last = 0; }
+    else {  /* the pacing line counts from here */
+        fg->st_t0 = fg->st_last = 0; fg->st_pos = 0; fg->st_sum = fg->st_sum2 = fg->st_max = 0;
+        fg->st_calm = fg->st_app = fg->st_draw = fg->st_repeat = fg->st_hold = fg->st_miss = fg->st_redraw = fg->st_still = fg->st_skip = 0;
+    }
+    fg->fast = is;
+    if (fgc_debug()) fprintf(stderr, "[shell] %s: framegen: the game runs at %.1f fps: %s\n", fg->w->title, fg->fast_r > 0 ? 1e6 / (fg->fast_r * fgc_period_us(fg)) : 0, is ? "its own frames are shown" : "generating pictures");
+    return is;
+}
+
+/* window_dmabuf_show, before the render filter sees the frame: the switch has to come first, so that the filter takes the very frame it happens at */
+void fgwin_rate(struct window *w, int buf)
+{
+    struct fgwin *fg = w->fg;
+    if (!fg || fg->slots) return;                          /* filtered pictures: fgwin_picture */
+    if (!fgwin_want(w)) { fg->fast = 0; return; }
+    if (fg->fast == 2 && !sharpen_win_busy(w)) fg->fast = 0;
+    if (fg->fast == 1) { fgc_track(fg, fgc_mono_us()); fg->arr_ms = now_ms(); }  /* else arrive() keeps the clock */
+    int was = fg->fast;
+    if (!fast_step(fg, buf) && was == 1 && sharpen_win_busy(w)) fg->fast = 2;
+}
+
 /* the render filter drew a picture into output slot `slot` (sharpen_win.c commit_slot): 1 = framegen keeps it as a blend source and shows it in time */
 int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh)
 {
+    if (w->fg && w->fg->fast && !w->fg->slots && !w->neural) return 0;  /* the game's own frame, filtered (fgwin_rate) */
     struct fgwin *fg = get_fg(w, 1, -1);
     if (!fg) return 0;
+    if (fg->fast) { fgc_track(fg, fgc_mono_us()); fg->arr_ms = now_ms(); }
+    if (fast_step(fg, -1)) return 0;
     struct sharpen *s = sharpen_win_sharpen(w);
     if (!s || w->turn || (w->suspended && !w->activated) || ow <= 0 || oh <= 0) { release_all(fg, -1); return 0; }
     if (ow != fg->ow || oh != fg->oh) { release_all(fg, -1); fg->ow = ow; fg->oh = oh; }
@@ -600,7 +634,8 @@ int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh)
 int fgwin_frame(struct window *w, int buf)
 {
     struct fgwin *fg = get_fg(w, 0, buf);
-    if (!fg) return 0;
+    if (!fg || fg->fast == 1) return 0;                    /* off, or the game's own frames are shown (fgwin_rate) */
+    fg->fast = 0;
 
     struct sharpen *s = sharpen_win_ready(w, buf, buf);
     int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow = 0, oh = 0;
@@ -707,6 +742,7 @@ int fgwin_want(const struct window *w) { (void)w; return 0; }
 int fgwin_set(const struct window *w) { (void)w; return 0; }
 int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh) { (void)w; (void)slot; (void)fresh; (void)ow; (void)oh; return 0; }
 int fgwin_frame(struct window *w, int buf) { (void)w; (void)buf; return 0; }
+void fgwin_rate(struct window *w, int buf) { (void)w; (void)buf; }
 int fgwin_upscales(const struct window *w) { (void)w; return 0; }
 void fgwin_forget(struct window *w, int buf) { (void)w; (void)buf; }
 void fgwin_poll(struct window *w) { (void)w; }

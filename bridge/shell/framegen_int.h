@@ -17,6 +17,12 @@
 #define FG_RATE_MS 2000       /* the frame time the stride is picked from is smoothed over so long */
 #define FG_RATE_DIP 0.14      /* ... but follows at once a frame time shorter by more than this */
 #define FG_COARSE_MS 1000     /* a coarser stride is taken after so long of being asked for */
+#define FG_FAST_IN 0.05       /* a game's own frames are shown where they are at most this uneven (fgc_fast; in refreshes) for FG_FAST_MS, */
+#define FG_FAST_JIT 0.07      /* ... its frames come at most this unevenly (jit_us, in refreshes), and none is longer than a refresh */
+#define FG_FAST_OUT 0.12      /* ... until they are more uneven than this for FG_FAST_OUT_MS */
+#define FG_FAST_MS 5000
+#define FG_FAST_OUT_MS 250
+#define FG_FAST_AVG_MS 500    /* the frame time for it is a mean over so long */
 #define FG_AHEAD_MAX 9        /* pictures drawn ahead: a pair's refreshes (4 at 30 fps on 120 Hz, 6 at 20 on 120 or 30 on 180, 9 at 20 on 180) */
 #define FG_Q (FG_AHEAD_MAX + 1)
 #define FG_STILL_EVERY 8      /* while things move, every 8th pair is probed for stillness; while they do not, every pair */
@@ -49,6 +55,9 @@ struct fgwin {
     int ia_n, ia_head;
     double app_us;            /* median inter-arrival */
     double arr_us;            /* smoothed arrival of cur */
+    int fast;                 /* the game runs at a whole multiple of the display's rate: its frames go the plain way (fgwin_rate); 2: over, but the filter still draws one of them */
+    double fast_r;            /* the frame time in refreshes, a mean (fgc_fast) */
+    long long fast_ms;        /* since when the frame time asks for the other state (0: it does not) */
     double jit_us;            /* mean |arrival - prediction| (the margin) */
     double margin_s;          /* the margin in use (margin_us) */
     int gpu_none, gpu_fence_only;  /* fences without a timer result; 1: the driver gives none, the fence time is measured */
@@ -104,6 +113,7 @@ double fgc_period_us(struct fgwin *fg);                      /* the refresh peri
 void fgc_measure_refresh(struct fgwin *fg, long long now);   /* a frame callback came at now */
 void fgc_lock_grid(struct fgwin *fg, long long now);         /* after it: the refresh grid */
 void fgc_track(struct fgwin *fg, long long now);             /* an app frame came at now */
+int fgc_fast(struct fgwin *fg);                              /* after fgc_track: 1 while the game's own frames are as even as generated ones */
 double fgc_margin_us(struct fgwin *fg, double per);          /* once a refresh */
 int fgc_pick_stride(struct fgwin *fg, double r);             /* once a refresh */
 void fgc_backoff(struct fgwin *fg, double r);                /* once a step */

@@ -143,6 +143,32 @@ void fgc_track(struct fgwin *fg, long long now)
     if (fg->arr_us > (double)now) fg->arr_us = (double)now;  /* never after the real arrival */
 }
 
+/* how uneven a game's own frames are on screen, the newest at each refresh, at n frames a refresh: the mean error of a step in refreshes (n = 2.5: steps of 2 and 3
+ * frames, 0.2). Nothing at a whole n; fgsim measures the same */
+static double beat(double n) { double f = n - floor(n); return 2 * f * (1 - f) / n; }
+
+/* A game steady at a whole multiple of the display's rate (120 or 180 fps on 60 Hz) has a new frame for every refresh, evenly spaced as it is: framegen adds no
+ * picture there, only its frame and margin of latency (fgsim, 120 fps on 60 Hz: 26-33 ms against 9). So the game's own frames are shown. Not between two
+ * multiples (150 fps on 60 Hz: 0.20 of a refresh uneven without framegen, 0.03-0.07 with), nor at the display's own rate (frames doubled and lost).
+ * In after FG_FAST_MS without a frame longer than a refresh, out after 0.25 s or two such frames: a switch moves the picture by the latency's difference, once. */
+int fgc_fast(struct fgwin *fg)
+{
+    double per = fgc_period_us(fg), mx = 0;
+    if (!fg->ia_n) { fg->fast_r = 0; fg->fast_ms = 0; return 0; }  /* the first frame, or after a gap */
+    double last = (double)fg->ia[(fg->ia_head + FG_WIN - 1) % FG_WIN], d = last / per;
+    if (fg->fast_r > 0) d = fmin(d, 2 * fg->fast_r);       /* one long frame counts as two: a hitch is no other rate */
+    fg->fast_r = fg->fast_r > 0 ? fg->fast_r + (d - fg->fast_r) * fmin(1, d * per / (FG_FAST_AVG_MS * 1000.0)) : d;  /* the mean over time: the median of frames that come in pairs is no rate */
+    for (int i = 0; i < fg->ia_n; i++) mx = fmax(mx, (double)fg->ia[i]);
+    if (fg->fast == 1 && fg->ia_n > 1 && fmin(last, (double)fg->ia[(fg->ia_head + FG_WIN - 2) % FG_WIN]) > 0.9 * per) { fg->fast_ms = 0; return 0; }  /* two long frames in a row: refreshes go by without a new one */
+    double n = 1 / fg->fast_r;
+    int want = fg->fast == 1 ? n >= 1.8 && beat(n) <= FG_FAST_OUT : n >= 1.9 && beat(n) <= FG_FAST_IN && mx <= per && fg->jit_us <= FG_FAST_JIT * per;
+    long long t = now_ms();
+    if (want == (fg->fast == 1)) fg->fast_ms = 0;
+    else if (!fg->fast_ms) fg->fast_ms = t;
+    else if (t - fg->fast_ms >= (want ? FG_FAST_MS : FG_FAST_OUT_MS)) { fg->fast_ms = 0; return want; }
+    return fg->fast == 1;
+}
+
 /* how far the timeline runs behind the smoothed arrivals: 4 x the mean arrival jitter + 1 ms, at least 0.5 ms, at most three refreshes and 0.6 of an app
  * frame (three pictures are held), followed smoothly (30% of the way a refresh up, 3% down: a margin that moves shifts the timeline). One refresh was
  * the cap before: Endfield on mp100 (30 fps, CPU-bound, uneven frames) held the picture ~12 times a second. Simulated 30 fps on 100 Hz, +-5 / +-8 ms

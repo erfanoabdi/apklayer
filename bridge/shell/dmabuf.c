@@ -113,6 +113,7 @@ pending:
 void window_dmabuf_show(struct window *w, int buf, const int32_t *damage)
 {
     if (!dmabuf_mgr && w->dshm) { dshm_show(w, buf, damage); return; }  /* without linux-dmabuf only a copied dmabuf frame has its own path; a gralloc buffer (android_wlegl, Lomiri) is attached below */
+    fgwin_rate(w, buf);                    /* a game at a whole multiple of the display's rate: its frames go the plain way */
     if (sharpen_win_show(w, buf)) return;  /* the render filter: frame generation, when on, takes its pictures (fgwin_picture) */
     if (fgwin_frame(w, buf)) return;       /* frame generation over the app's own buffers (no filter on this frame) */
     window_dmabuf_attach(w, buf, damage);
