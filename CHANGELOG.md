@@ -3,6 +3,9 @@
 - Behaviour: 875 exported flags of system (1 of system_ext) are the device's (true) in apps' libraries (SettingsLib) and in 4 framework flag packages (android.app.appfunctions, android.app.privatecompute, android.net.platform, android.permission). Compiled-constant flags (com.android.settings, most of the framework) and native readers are unchanged. A package in no partition now throws ERROR_PACKAGE_NOT_FOUND as on a device (Settings logs it for android.xr).
 - Checked on UTM with the expressive property off: Settings has the old look without the files, the new one with them. system-apps, services, broadcasts, sysprov, view, activities, permissions, providers, files, pendingintents, binder, hub-services, keystore, properties, recreate, fragment pass with the files; webview fails, also with main's host code; gpu skipped (no UiBench in the tree).
 
+## 2026-12-23: AOT recording no longer fills a small disk
+- Droidian mt6877 (7.9 GB root): seven recording spares left 780 MB of configurations and the disk at 100%. Spares record only with 1.5 GB free.
+
 ## 2026-12-23: Settings' Internet page on a phone with Wi-Fi on
 - It ended on `WifiManager.getScanResults()` returning null (Robolectric's default); ShadowHostWifiManager answers an empty list. Checked on Droidian mt6877.
 

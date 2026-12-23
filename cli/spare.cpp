@@ -17,6 +17,7 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -46,6 +47,13 @@ void removeEndedAotConfigurations(const std::string& dir) {
         struct stat st;
         if (stat(path.c_str(), &st) == 0 && now - st.st_mtime >= 600) unlink(path.c_str());
     }
+}
+
+// Each recording spare writes 100-130 MB when it ends, several at once, and only one of them becomes the cache: on an 8 GB phone that filled the
+// root filesystem (Droidian, 2026-12-23). Below this much free space nothing records (the launch starts without an AOT cache).
+bool roomToRecord(const std::string& dir) {
+    struct statvfs fs{};
+    return statvfs(dir.c_str(), &fs) != 0 || static_cast<unsigned long long>(fs.f_bavail) * fs.f_frsize >= 1536ull << 20;
 }
 
 bool sendWithFds(int fd, const std::string& text, const int* fds, int count) {
@@ -277,7 +285,7 @@ int runAppSpare(const Layout& l, const Instance& inst, int afterFd, const std::s
         if (a.rfind("-Dapklayer.cdsdump=", 0) == 0 && a.size() > 4 && a.compare(a.size() - 4, 4, ".aot") == 0) {
             std::string cache = a.substr(19);
             removeEndedAotConfigurations(cache.substr(0, cache.rfind('/')));  // every app's leftovers, whether this one's cache exists or not
-            if (!exists(cache)) {
+            if (!exists(cache) && roomToRecord(cache.substr(0, cache.rfind('/')))) {
                 std::string configuration = cache + "conf." + std::to_string(getpid());
                 trainingEnds = configuration + ".end";
                 jvm.argv.insert(jvm.argv.begin() + 1, {"-XX:AOTMode=record", "-XX:AOTConfiguration=" + configuration});
