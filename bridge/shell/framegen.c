@@ -1,13 +1,13 @@
 /* Frame generation (apklayer patch): the present scheduler of the GLES pass (sharpen.c's framegen_render; the picture moves the content along the
- * pair's motion, sharpen_flow.c / ZeroFG). With a multiplier N (2..4, or max: every refresh; the per-app setting or APKLAYER_FRAMEGEN) every refresh of the
+ * pair's motion, sharpen_flow.c / ZeroFG). With a multiplier N (2 or 4; the per-app setting or APKLAYER_FRAMEGEN) every refresh of the
  * window shows the picture at t between prev and cur, t being where that refresh's display time, one app frame and the margin back, falls between
  * prev's and cur's arrivals (each pair spans its own frames' arrivals: a long frame's motion is shown over its own length). The motion is spaced by time, not by a step count: a 30 fps app on 180 Hz gets six evenly spaced pictures, 50 fps on 180 Hz
  * (3.6 refreshes a frame) as well, and nothing is held for a leftover refresh or cut off when the next frame comes early (the stutter of the first,
  * step-count scheduler: 30 fps x4 on 180 Hz showed 1, 1, 1, 3 refreshes). Cost: one app frame of latency, as with every interpolating generator.
  *
- * N is a floor on the multiplier, met with even spacing: a new picture every `stride` refreshes, stride = floor(refreshes per app frame / N + 0.1) (a divisor of
- * it where that is whole: fgc_pick_stride), at least 1, counted on the refresh grid. 30 fps on 180 Hz: x4 shows 6 pictures a frame (every refresh), x3 3
- * (every 2nd), x2 2 (every 3rd); an exact x4 (120 of 180 Hz: 1, 2, 1, 2 refreshes) would judder. Refreshes between new pictures re-commit the one on screen
+ * N is a floor on the multiplier, met with even spacing: a new picture every `stride` refreshes, stride = floor(refreshes per app frame / N + 0.1)
+ * (fgc_pick_stride), at least 1, counted on the refresh grid. 30 fps on 180 Hz: x4 shows 6 pictures a frame (every refresh),
+ * x2 2 (every 3rd); an exact x4 (120 of 180 Hz: 1, 2, 1, 2 refreshes) would judder. Refreshes between new pictures re-commit the one on screen
  * (a damage-only commit, no draw) only while the refresh is being measured; else nothing is committed and the main loop's timeout wakes us at the refresh
  * before the next picture's (fgc_may_sleep, fgc_wake_us): the compositor does not repaint for nothing.
  *
@@ -50,14 +50,16 @@
 
 static int fg_global_off;     /* a draw failure anywhere stops framegen for every window (main thread only) */
 
-/* the env multiplier, read once: 0 = not set (unset, "1", non-numeric, < 2); else 2..4, or FG_MAX ("max") */
+/* a multiplier as it is used: 0 (off), 2 or 4. 3 and max are gone (2026-12-23): where one is still stored or asked for it is 4, never fewer pictures */
+static int whole_n(int n) { return n < 2 ? 0 : n == 2 ? 2 : 4; }
+
+/* the env multiplier, read once: 0 = not set (unset, "1", non-numeric, < 2) */
 static int framegen_n(void)
 {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("APKLAYER_FRAMEGEN");
-        int n = e ? (!strcmp(e, "max") ? FG_MAX : atoi(e)) : 0;
-        v = n < 2 ? 0 : n > 4 ? FG_MAX : n;
+        v = whole_n(e ? (!strcmp(e, "max") ? 4 : atoi(e)) : 0);
     }
     return v;
 }
@@ -353,7 +355,7 @@ static void plan(struct fgwin *fg, long long now)
     double per = fgc_period_us(fg), margin = fg->margin_s;
     long long idx0;
     double disp0 = fgc_next_display(fg, now, &idx0);
-    int depth = ahead_depth(fg, per), stride = fg->n >= FG_MAX || fg->stride_k < 1 ? 1 : fg->stride_k;
+    int depth = ahead_depth(fg, per), stride = fg->stride_k < 1 ? 1 : fg->stride_k;
     long long i = fg->nq ? fg->q[fg->nq - 1].idx + 1 : idx0;
     if (i < idx0) i = idx0;
     if (i <= fg->c_idx) i = fg->c_idx + 1;                 /* that refresh has its commit already (made at its callback): the first new one after it */
@@ -395,6 +397,8 @@ static int commit_due(struct fgwin *fg, long long T)
     memmove(fg->q, fg->q + 1, sizeof(struct fgpic) * (size_t)(fg->nq - 1));
     fg->nq--;
     fg->late = 0;
+    long long gap = fg->shown && fg->c_idx >= 0 ? (T - fg->c_idx) / (fg->stride_k > 0 ? fg->stride_k : 1) : 1;  /* pictures due since the last commit (its own included) */
+    if (gap >= 1 && gap <= 16) { fg->due += (int)gap; fg->due_late += (int)gap - 1; }  /* refreshes that went by without one: late too (fgc_backoff) */
     flush_rel(fg, 0);
     fg->shown = 1; fg->shown_a = p.a; fg->shown_b = p.b; fg->shown_t = p.t;
     fg->c_idx = T;
@@ -412,8 +416,10 @@ static void step(struct fgwin *fg, long long now)
     double per = fgc_period_us(fg);
     long long T;
     double disp = fgc_next_display(fg, now, &T);
-    if (fg->prev >= 0 && fg->ia_n >= FG_MIN_SAMPLES && fg->app_us > 0)
+    if (fg->prev >= 0 && fg->ia_n >= FG_MIN_SAMPLES && fg->app_us > 0) {
+        fgc_backoff(fg, fg->app_us / per);
         for (long long k = fg->asleep && T - fg->c_idx < 32 ? T - fg->c_idx : 1; k > 0; k--) { fgc_margin_us(fg, per); fgc_pick_stride(fg, fg->app_us / per); }  /* once a refresh, those slept through too */
+    }
     fg->asleep = 0;
     fg->cycle_ms = now_ms();
     struct pick np = pick_at(fg, disp, fg->margin_s);
@@ -422,7 +428,7 @@ static void step(struct fgwin *fg, long long now)
     plan(fg, now);
     if (fg->cur < 0) return;                               /* the plan stopped framegen */
     if (commit_due(fg, T)) { plan(fg, now); return; }
-    if (fg->nq && (fg->q[0].idx <= T || !fg->shown)) { fg->late = 1; if (fgc_debug() && fg->shown) fg->st_miss++; return; }  /* not drawn yet: its fence commits it */
+    if (fg->nq && (fg->q[0].idx <= T || !fg->shown)) { fg->late = 1; if (fg->shown) { fg->due_late++; if (fgc_debug()) fg->st_miss++; } return; }  /* not drawn yet: its fence commits it */
     if (!fg->shown) { fg->cycle_ms = 0; return; }
     if (!fg->nq && fg->shown_a == fg->cur && fg->shown_b == fg->cur) {  /* cur is on screen: idle until the next app frame */
         fg->cycle_ms = 0;
@@ -452,13 +458,7 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
     if (fg->dead) return;
     long long now = fgc_mono_us();
     fgc_measure_refresh(fg, now);
-    double per = fgc_period_us(fg);
-    if (fg->vs_us > 0) {
-        double k = floor(((double)now - fg->vs_us) / per + 0.5);  /* refreshes since the last grid point (more than one when one was skipped) */
-        double err = (double)now - (fg->vs_us + k * per);
-        if (k >= 1 && fabs(err) < per / 3) { fg->vs_us += k * per + err / 8; fg->vs_n += (long long)k; }
-        else { fg->vs_us = (double)now; fg->vs_n = 0; fg->c_idx = -1; }
-    } else { fg->vs_us = (double)now; fg->vs_n = 0; fg->c_idx = -1; }
+    fgc_lock_grid(fg, now);
     harvest(fg);
     if (!fg->late) step(fg, now);                          /* late: a picture is still being drawn, its commit arms the next callback */
     watch(fg);
@@ -508,7 +508,7 @@ static int want_n(const struct window *w)
 {
     int n = framegen_n();
     if (n < 2) n = w->framegen;                             /* the per-app setting (DMABUF_FRAME flags bits 14-16) */
-    return n < 2 ? 0 : n > 4 ? FG_MAX : n;
+    return whole_n(n);
 }
 
 int fgwin_want(const struct window *w) { return want_n(w) >= 2 && !fg_global_off && !(w->fg && w->fg->dead); }
@@ -543,8 +543,7 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
         fg = w->fg = calloc(1, sizeof *fg);
         if (!fg) return NULL;
         fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots; fg->dpa = fg->dpb = -2; fg->c_idx = -1; fg->spa = fg->spb = fg->sfence = -1;
-        if (n == FG_MAX) fprintf(stderr, "[shell] %s: frame generation on (every refresh, evenly paced, drawn ahead)\n", w->title);
-        else fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced, drawn ahead)\n", w->title, n);
+        fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced, drawn ahead)\n", w->title, n);
     }
     if (fg->slots != slots) {
         release_all(fg, fg->slots ? -1 : keep);

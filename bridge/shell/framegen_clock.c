@@ -64,35 +64,55 @@ static int cmp_ll(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-/* the compositor's real repaint interval: the median of the last 32 callback intervals. A virtual display (Sunshine's, a dummy plug, a nested
- * compositor) may report another rate than it is redrawn at; the pacing grid needs the real one */
+/* the compositor's real repaint interval, from the last 32 callback intervals. A virtual display (Sunshine's, a dummy plug, a nested
+ * compositor) may report another rate than it is redrawn at; the pacing grid needs the real one. Only where the intervals agree (the middle half within
+ * a fifth of the median): a compositor that waits for the GPU calls back unevenly, which is no other rate. Taken for one (until 2026-12-23), its running
+ * median moved the refresh between 7 and 17 ms on a 144 Hz display, every move made the queue unfit, and its pictures, dropped while they were drawn, kept
+ * the GPU busier still (Adreno 732, 30 fps at 3040x2029: 340-490 redrawn a 10 s, 30 pictures/s). A rate taken is held, and followed slowly. */
 void fgc_measure_refresh(struct fgwin *fg, long long now)
 {
-    if (fg->cb_last) {
-        double d = (double)(now - fg->cb_last);
-        if (d > 2000 && d < 100000) {
-            fg->cb_iv[fg->cb_head] = d;
-            fg->cb_head = (fg->cb_head + 1) % 32;
-            if (fg->cb_n < 32) fg->cb_n++;
-            if (fg->cb_n >= 16) {
-                double tmp[32];
-                memcpy(tmp, fg->cb_iv, sizeof(double) * (size_t)fg->cb_n);
-                qsort(tmp, (size_t)fg->cb_n, sizeof(double), cmp_d);
-                fg->per_meas = tmp[fg->cb_n / 2];  /* the median: the low quartile read 9.2 ms on a loaded 100 Hz desktop (mp100, Endfield) */
-                int mhz = window_refresh_mhz(fg->w);
-                double out = 1e9 / (mhz > 0 ? mhz : 60000);
-                int differs = fabs(fg->per_meas - out) > (fg->per_said ? 0.08 : 0.15) * out;  /* hysteresis: to the measured rate past 15%, back within 8% */
-                fg->per_cnt = differs != fg->per_said ? fg->per_cnt + 1 : 0;  /* and only after 64 callbacks in a row (a loaded compositor skips refreshes now and then) */
-                if (differs != fg->per_said && fg->per_cnt >= 64) {
-                    fg->per_cnt = 0;
-                    fprintf(stderr, "[shell] %s: framegen: the window is redrawn every %.2f ms (%.1f Hz), its output says %.1f Hz: pacing on the %s\n",
-                            fg->w->title, fg->per_meas / 1000.0, 1e6 / fg->per_meas, mhz / 1000.0, differs ? "measured rate" : "output's rate");
-                    fg->per_said = differs;
-                }
-            }
+    double d = fg->cb_last ? (double)(now - fg->cb_last) : 0;
+    fg->cb_last = now;
+    if (d <= 2000 || d >= 100000) return;
+    fg->cb_iv[fg->cb_head] = d;
+    fg->cb_head = (fg->cb_head + 1) % 32;
+    if (fg->cb_n < 32) fg->cb_n++;
+    if (fg->cb_n < 16) return;
+    double tmp[32];
+    memcpy(tmp, fg->cb_iv, sizeof(double) * (size_t)fg->cb_n);
+    qsort(tmp, (size_t)fg->cb_n, sizeof(double), cmp_d);
+    double med = tmp[fg->cb_n / 2];  /* the median: the low quartile read 9.2 ms on a loaded 100 Hz desktop (mp100, Endfield) */
+    int mhz = window_refresh_mhz(fg->w), even = tmp[fg->cb_n * 3 / 4] - tmp[fg->cb_n / 4] < 0.2 * med;
+    double out = 1e9 / (mhz > 0 ? mhz : 60000);
+    int differs = even && fabs(med - out) > (fg->per_said ? 0.08 : 0.15) * out;  /* hysteresis: to the measured rate past 15%, back within 8% */
+    fg->per_cnt = differs != fg->per_said ? fg->per_cnt + 1 : 0;  /* and only after 64 callbacks in a row (a loaded compositor skips refreshes now and then) */
+    if (!fg->per_said) fg->per_meas = med;
+    else if (differs) fg->per_meas += (med - fg->per_meas) / 32;
+    if (differs != fg->per_said && fg->per_cnt >= 64) {
+        fg->per_cnt = 0;
+        fprintf(stderr, "[shell] %s: framegen: the window is redrawn every %.2f ms (%.1f Hz), its output says %.1f Hz: pacing on the %s\n",
+                fg->w->title, med / 1000.0, 1e6 / med, mhz / 1000.0, differs ? "measured rate" : "output's rate");
+        fg->per_said = differs;
+    }
+}
+
+/* a frame callback: the refresh grid follows it by an eighth of the error. One more than a third of a refresh off is a callback that came late or early (a busy
+ * compositor), not another grid: that one goes on by itself, and starts anew only after FG_STRAY of them in a row (or after a second without one). Each new
+ * start moved every coming refresh, so the queue was drawn again */
+void fgc_lock_grid(struct fgwin *fg, long long now)
+{
+    double per = fgc_period_us(fg);
+    if (fg->vs_us > 0 && (double)now - fg->vs_us < 1e6) {
+        double k = floor(((double)now - fg->vs_us) / per + 0.5);  /* refreshes since the last grid point (more than one when one was skipped) */
+        double err = (double)now - (fg->vs_us + k * per);
+        int stray = fabs(err) >= per / 3;
+        fg->stray = stray ? fg->stray + 1 : 0;
+        if (fg->stray < FG_STRAY) {
+            if (k >= 1) { fg->vs_us += k * per + (stray ? 0 : err / 8); fg->vs_n += (long long)k; }
+            return;
         }
     }
-    fg->cb_last = now;
+    fg->vs_us = (double)now; fg->vs_n = 0; fg->c_idx = -1; fg->stray = 0;
 }
 
 /* the app's clock: median inter-arrival over the ring, and cur's arrival smoothed onto it (a gap over half a second restarts both) */
@@ -187,23 +207,49 @@ void fgc_gpu_measure(struct fgwin *fg, double us)
     fg->gpu_us = fg->gpu_us <= 0 ? us : 0.9 * fg->gpu_us + 0.1 * us;
 }
 
-/* refreshes per new picture for r refreshes per app frame: at least the multiplier n of pictures a frame (FG_MAX: every refresh).
- * Where r is (nearly) whole the stride divides it, so every app frame gets the same number of evenly spaced pictures: 9
- * refreshes x4 -> stride 1 (9 pictures), not 2 (4.5: 2, 2, 2, 2, 1 refreshes). The median frame time jitters (+-0.3 refreshes at 20 fps), so the
- * whole number locks with hysteresis and a new stride waits two app frames: simulated at 20-60 fps on 120-180 Hz with +-1.5 ms arrival jitter,
- * the stride flipped every few frames before, now a few times a minute at most (30 fps on 144 Hz, r = 4.8, the worst case). */
+/* refreshes per new picture for r refreshes per app frame: the largest that still gives the multiplier n of pictures a frame, r / n.
+ * The pictures are on every stride-th refresh of the grid whatever r is, each at its own time, so they are evenly spaced also where r is no multiple
+ * of the stride (30 fps on 144 Hz, r = 4.8: x2 is every 2nd refresh). Until 2026-12-23 a whole r pulled the stride down to a divisor of it: r = 4.8
+ * jittering to 5 changed x2 between every refresh and every 2nd one all the time (fgsim: interval 9.1 ms, sd 3.2), at up to twice the GPU work.
+ * With hysteresis (a quarter of a picture), a finer stride after two app frames, a coarser one after FG_COARSE_MS: each change is seen as a stutter.
+ * The back-off (fgc_backoff) may ask for fewer pictures than n. */
 int fgc_pick_stride(struct fgwin *fg, double r)
 {
-    int R = (int)floor(r + 0.5);
-    if (!(fg->whole_r && fabs(r - fg->whole_r) < 0.3)) fg->whole_r = R >= 1 && fabs(r - R) < 0.1 ? R : 0;
-    int stride = fg->n >= FG_MAX ? 1 : (int)floor(r / fg->n + 0.1);  /* the largest stride that still gives n pictures a frame */
+    int stride = (int)floor(r / fg->n + 0.1);
     if (stride < 1) stride = 1;
-    if (fg->whole_r) while (stride > 1 && fg->whole_r % stride) stride--;  /* down to a divisor: never fewer than n pictures */
-    if (fg->stride_k && stride != fg->stride_k) {
-        if (++fg->stride_new <= 2 * r) stride = fg->stride_k;
-        else { fg->stride_k = stride; fg->stride_new = 0; }
-    } else { fg->stride_k = stride; fg->stride_new = 0; }
-    return stride;
+    if (stride < fg->stride_b && r / fg->n + 0.25 >= fg->stride_b) stride = fg->stride_b;  /* a short dip of the median */
+    double wait = stride > fg->stride_b ? fmax(2 * r, FG_COARSE_MS * 1000.0 / fgc_period_us(fg)) : 2 * r;
+    if (!fg->stride_b || stride == fg->stride_b || ++fg->stride_new > wait) { fg->stride_b = stride; fg->stride_new = 0; }
+    fg->stride_k = fg->stride_b;
+    if (fg->back > fg->stride_b) fg->stride_k = (int)fmax(fg->stride_b, fmin(fg->back, floor(r / 2 + 0.1)));  /* never under two pictures a frame */
+    return fg->stride_k;
+}
+
+/* the GPU cannot draw the pictures in time (over 30 % of a second's were late or never came): drawing them all anyway kept it full, the game waited behind them and every
+ * picture came late (fgsim, 30 fps on 180 Hz, 10 ms a pair's first picture and 5.5 the others: 207 holds a 10 s, 42 ms more latency). So a picture every refresh more,
+ * evenly spaced, down to two a frame. Tried finer again after 10 s, twice as long each time that fails within 3 s (at most 60 s). It goes by the refreshes
+ * missed, not by GPU times (those of a fence hold the wait behind the game), and it neither pauses nor changes the pictures. */
+void fgc_backoff(struct fgwin *fg, double r)
+{
+    long long t = now_ms();
+    if (!fg->due_ms || t - fg->due_ms > 3 * FG_LATE_WIN_MS) { fg->due_ms = t; fg->due = fg->due_late = 0; return; }  /* the first, or after a gap */
+    if (t - fg->due_ms < FG_LATE_WIN_MS) return;
+    int n = fg->due, late = fg->due_late;
+    fg->due_ms = t; fg->due = fg->due_late = 0;
+    if (n < 15) return;
+    int was = fg->back;
+    if (late * 10 > n * 3) {
+        if (fg->stride_k + 1 > r / 2 + 0.1) { if (fg->back) fg->back_until = t + fg->back_s * 1000LL; return; }  /* two pictures a frame already */
+        fg->back_s = fg->back_try && t - fg->back_try < 3000 ? (fg->back_s * 2 > 60 ? 60 : fg->back_s * 2) : fg->back_s && fg->back > 1 ? fg->back_s : 10;
+        fg->back = fg->stride_k + 1;
+        fg->back_until = t + fg->back_s * 1000LL;
+    } else if (fg->back > 1 && t >= fg->back_until && late * 10 < n) {
+        fg->back = fg->stride_k - 1;
+        if (fg->back <= fg->stride_b) fg->back = 0;
+        fg->back_try = t; fg->back_until = t + fg->back_s * 1000LL;
+    }
+    if (fg->back != was && fgc_debug())
+        fprintf(stderr, "[shell] %s: framegen: %d of %d pictures late or missed: a new one every %d refreshes at least\n", fg->w->title, late, n, fg->back > 1 ? fg->back : 1);
 }
 
 /* where the committed picture sits on the app's clock (its pair's arrivals), against where it should (one refresh further a refresh): a still moved
@@ -235,9 +281,9 @@ void fgc_stats_picture(struct fgwin *fg, long long now)
     double secs = (double)(now - fg->st_t0) / 1e6, n = fg->st_draw > 1 ? fg->st_draw - 1 : 1, avg = fg->st_sum / n;
     double sd = sqrt(fmax(0, fg->st_sum2 / n - avg * avg));
     fprintf(stderr, "[shell] %s: framegen: app %.1f fps (median %.2f ms), %.1f pictures/s, %ld repeats, %ld holds (waiting for a late frame), %ld late pictures, %ld redrawn, motion %ld stills %ld skips, "
-            "picture interval avg %.2f ms sd %.2f max %.2f, refresh %.2f ms, margin %.2f ms, GPU %.2f ms a picture, a pair's first done in %.2f ms (dev %.2f), drawn %d ahead, %ld frames still, %s%d\n",
+            "picture interval avg %.2f ms sd %.2f max %.2f, refresh %.2f ms, margin %.2f ms, GPU %.2f ms a picture, a pair's first done in %.2f ms (dev %.2f), drawn %d ahead, %ld frames still, x%d, a picture every %d refreshes\n",
             fg->w->title, fg->st_app / secs, fg->app_us / 1000.0, fg->st_draw / secs, fg->st_repeat, fg->st_hold, fg->st_miss, fg->st_redraw, fg->st_still, fg->st_skip, avg, sd, fg->st_max,
-            fgc_period_us(fg) / 1000.0, fg->margin_s / 1000.0, fg->gpu_us / 1000.0, fg->lat_us / 1000.0, fg->lat_dev / 1000.0, fg->depth, fg->st_calm, fg->n >= FG_MAX ? "max " : "x", fg->n >= FG_MAX ? 0 : fg->n);
+            fgc_period_us(fg) / 1000.0, fg->margin_s / 1000.0, fg->gpu_us / 1000.0, fg->lat_us / 1000.0, fg->lat_dev / 1000.0, fg->depth, fg->st_calm, fg->n, fg->stride_k);
     fg->st_t0 = now; fg->st_calm = fg->st_app = fg->st_draw = fg->st_repeat = fg->st_hold = fg->st_miss = fg->st_redraw = fg->st_still = fg->st_skip = 0; fg->st_sum = fg->st_sum2 = fg->st_max = 0;
 }
 #endif

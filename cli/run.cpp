@@ -295,7 +295,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
                 else if (line.compare(0, eq, "window-mode." + package) == 0) specific = line.substr(eq + 1);
             }
             if (!specific.empty() || !general.empty()) ne.env["APKLAYER_WINDOW_MODE"] = nj.env["APKLAYER_WINDOW_MODE"] = specific.empty() ? general : specific;
-            std::string scale, scaleOwn, filter, filterOwn, shS, shOwn, fgS, fgOwn;  // render-filter (sharp|off, the app's own render-filter.<package> first): the shell's upscale pass  // the render scale (render-scale, the app's own render-scale.<package> first): a fullscreen game's share of the window's pixels  // framegen (off|2|3|4, the app's own framegen.<package> first): the shell's frame generation
+            std::string scale, scaleOwn, filter, filterOwn, shS, shOwn, fgS, fgOwn;  // render-filter (sharp|off, the app's own render-filter.<package> first): the shell's upscale pass  // the render scale (render-scale, the app's own render-scale.<package> first): a fullscreen game's share of the window's pixels  // framegen (off|2|4, the app's own framegen.<package> first): the shell's frame generation
             for (const std::string& line : split(readFile(join(inst.root, "settings")).value_or(""), '\n')) {  // the navigation bar on desktop windows (navbar auto|on|off)
                 if (line.compare(0, 7, "navbar=") == 0) ne.env["APKLAYER_NAVBAR"] = nj.env["APKLAYER_NAVBAR"] = line.substr(7);
                 if (line.compare(0, 13, "render-scale=") == 0) scale = line.substr(13);
@@ -310,7 +310,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
             if (!scaleOwn.empty() || !scale.empty()) ne.env["APKLAYER_RENDER_SCALE"] = nj.env["APKLAYER_RENDER_SCALE"] = scaleOwn.empty() ? scale : scaleOwn;
             std::string chosen = filterOwn.empty() ? filter : filterOwn;
             if (!shOwn.empty() || !shS.empty()) ne.env["APKLAYER_RENDER_SHARPNESS"] = nj.env["APKLAYER_RENDER_SHARPNESS"] = shOwn.empty() ? shS : shOwn;
-            { std::string fg = fgOwn.empty() ? fgS : fgOwn; if (!fg.empty() && fg != "off") ne.env["APKLAYER_FRAMEGEN"] = nj.env["APKLAYER_FRAMEGEN"] = fg; }
+            { std::string fg = fgOwn.empty() ? fgS : fgOwn; if (fg == "3" || fg == "max") fg = "4";  /* gone from the choices (2026-12-23), still stored for some apps */ if (!fg.empty() && fg != "off") ne.env["APKLAYER_FRAMEGEN"] = nj.env["APKLAYER_FRAMEGEN"] = fg; }
             if (chosen == "sgsr1") chosen = "fast";  // sgsr1 is the user-facing name of the one-pass SGSR 1 filter; the HAL's APKLAYER_RENDER_FILTER value stays "fast" (display.c, bit 19), and "fast" keeps working as the old name
             if (chosen.empty()) chosen = "off";  // default: no upscaling and no sharpening, the compositor stretches a scaled window (owner, 2026-12-22)
             else if (chosen != "off" && chosen != "neural" && chosen != "fast") chosen = "sharp";  // the removed filters (nis, sgsr, lanczos, anime4k, auto) read as FSR 1

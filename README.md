@@ -41,7 +41,7 @@ Packages, the runtime bundle and `releases.json`: `docs/RELEASES.md`. Install st
 
 **Phones.** Ubuntu Touch and Sailfish (Halium): the device's own GPU (Mali), cameras (camera2 and Camera1), hardware video decode and encode, sensors, GPS, vibration, audio, on-screen keyboard and file picker through the shell's own services (`docs/HALIUM.md`). Open items for phones are listed in `docs/PLAN.md`.
 
-**Graphics.** Android's own HWUI and SurfaceFlinger, frames to the compositor as dmabufs with real vsync. GLES and Vulkan (own Vulkan HAL), checked on NVIDIA, AMD, Intel and Mali; choose the GPU per instance (`apklayer gpu set`). Optional ANGLE. Render scale 30-200 %, render filters (FSR 1, SGSR, a neural upscaler) and frame generation (2x-4x) per app or globally.
+**Graphics.** Android's own HWUI and SurfaceFlinger, frames to the compositor as dmabufs with real vsync. GLES and Vulkan (own Vulkan HAL), checked on NVIDIA, AMD, Intel and Mali; choose the GPU per instance (`apklayer gpu set`). Optional ANGLE. Render scale 30-200 %, render filters (FSR 1, SGSR, a neural upscaler) and frame generation (2x or 4x) per app or globally.
 
 **Windows and input.** One Wayland window per app; mobile style (maximized, Android navigation bar, the phone's density) or desktop style, chosen automatically on phones. Fractional scaling, keyboard layouts and dead keys, Wayland text input and Maliit, mouse with wheel and capture, multi-touch, pen, gamepads (Xbox, DualShock 4, DualSense, Switch Pro; rumble), clipboard (text, HTML and one image both ways between the desktop selection and the app's ClipboardManager; not copied files, not Sailfish where Lipstick has no clipboard, not sandbox mode).
 

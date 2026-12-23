@@ -12,7 +12,9 @@
 #define FG_CYCLE_MS 1000      /* no frame callback for this long: back to the plain present */
 #define FG_IDLE_FREE_MS 30000 /* no app frame for this long and nothing queued: the GPU memory goes back until the next one */
 #define FG_DRAIN_MS 50        /* a cancelled draw: wait at most this for the GPU before its app buffers go back */
-#define FG_MAX 7              /* the multiplier "max": a new picture every refresh */
+#define FG_STRAY 8            /* callbacks in a row off the refresh grid before it starts anew */
+#define FG_LATE_WIN_MS 1000   /* the back-off looks at the pictures of so long at a time (fgc_backoff) */
+#define FG_COARSE_MS 1000     /* a coarser stride is taken after so long of being asked for */
 #define FG_AHEAD_MAX 9        /* pictures drawn ahead: a pair's refreshes (4 at 30 fps on 120 Hz, 6 at 20 on 120 or 30 on 180, 9 at 20 on 180) */
 #define FG_Q (FG_AHEAD_MAX + 1)
 #define FG_STILL_EVERY 8      /* while things move, every 8th pair is probed for stillness; while they do not, every pair */
@@ -32,7 +34,7 @@ struct fgpic {
 struct fgwin {
     struct window *w;
     struct sharpen *s;        /* the window's sharpen instance (sharpen_win_ready) */
-    int n;                    /* the multiplier floor (2..4, FG_MAX) */
+    int n;                    /* the multiplier floor (2 or 4) */
     int slots;                /* 0: the pictures are app buffers (no filter on them), 1: output slots the render filter drew (fgwin_picture) */
     int pp, prev, cur;        /* pictures retained for the blend, oldest first (-1 none) */
     long long seq, seqof[16]; /* arrival numbers (seqof[id]: the arrival of the picture in buffer/slot id): a pair's motion is estimated once (sharpen_flow.c) */
@@ -47,14 +49,18 @@ struct fgwin {
     double arr_us;            /* smoothed arrival of cur */
     double jit_us;            /* mean |arrival - prediction| (the margin) */
     double margin_s;          /* the margin in use (margin_us) */
-    int whole_r;              /* the whole number of refreshes per app frame the stride divides (0: none), with hysteresis: locks within 0.1, lets go past 0.3 */
     int gpu_none, gpu_fence_only;  /* fences without a timer result; 1: the driver gives none, the fence time is measured */
     int per_cnt;              /* refresh callbacks in a row that disagree with the rate in use (the switch waits for 64) */
-    int stride_k, stride_new; /* the stride in use, and how many steps in a row another one was asked for (it changes after two app frames of that) */
+    int stride_k;             /* the stride in use: stride_b, or the back-off's where that is larger */
+    int stride_b, stride_new; /* the multiplier's stride, and how many refreshes in a row another one was asked for (fgc_pick_stride) */
+    int back;                 /* the back-off: at least this many refreshes a picture (0, 1: none), while the GPU cannot draw them in time (fgc_backoff) */
+    int due, due_late;        /* refreshes a picture was due for in this window, and those whose picture was late or never came */
+    long long due_ms, back_until, back_try; int back_s;  /* the window's start; when to try a finer stride, the last such try (ms); the wait before the next (s) */
     double vs_us;             /* the display's clock: a refresh on the grid (0 = unknown) */
     long long vs_n;           /* its number, counted from the grid's start (the stride phase) */
     long long cb_last;        /* the last frame callback (us), for the measured refresh */
     double cb_iv[32]; int cb_n, cb_head;
+    int stray;                /* callbacks in a row off the grid (fgc_lock_grid) */
     double per_meas;          /* the measured refresh period (0 = not yet); it wins over the output's figure when they differ (virtual displays, streaming) */
     int per_said;
     double gpu_us;            /* EWMA of a picture's GPU time, for the pacing line */
@@ -90,9 +96,11 @@ int fgc_debug(void);                                         /* the pacing line:
 long long fgc_mono_us(void);
 double fgc_period_us(struct fgwin *fg);                      /* the refresh period in use (the output's, or the measured one) */
 void fgc_measure_refresh(struct fgwin *fg, long long now);   /* a frame callback came at now */
+void fgc_lock_grid(struct fgwin *fg, long long now);         /* after it: the refresh grid */
 void fgc_track(struct fgwin *fg, long long now);             /* an app frame came at now */
 double fgc_margin_us(struct fgwin *fg, double per);          /* once a refresh */
 int fgc_pick_stride(struct fgwin *fg, double r);             /* once a refresh */
+void fgc_backoff(struct fgwin *fg, double r);                /* once a step */
 double fgc_next_display(struct fgwin *fg, long long now, long long *idx);
 void fgc_gpu_measure(struct fgwin *fg, double us);
 void fgc_stats_motion(struct fgwin *fg, double pos, long long idx);  /* a commit: its picture's place on the app's clock, its refresh */
