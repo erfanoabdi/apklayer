@@ -57,7 +57,7 @@ struct fgwin {
     int due, due_late;        /* refreshes a picture was due for in this window, and those whose picture was late or never came */
     long long due_ms, back_until, back_try; int back_s;  /* the window's start; when to try a finer stride, the last such try (ms); the wait before the next (s) */
     double vs_us;             /* the display's clock: a refresh on the grid (0 = unknown) */
-    long long vs_n;           /* its number, counted from the grid's start (the stride phase) */
+    long long vs_n;           /* its number, counted from the first one, also over a restart of the grid (the stride phase, the queue) */
     long long cb_last;        /* the last frame callback (us), for the measured refresh */
     double cb_iv[32]; int cb_n, cb_head;
     int stray;                /* callbacks in a row off the grid (fgc_lock_grid) */
@@ -68,7 +68,7 @@ struct fgwin {
     int dpa, dpb;             /* the pair of the last picture drawn */
     int shown_a, shown_b, shown; double shown_t;  /* the committed picture (shown = 0: none of ours) */
     double arr_of[16];        /* the smoothed arrival of the picture in buffer/slot id (a pair spans its own two arrivals) */
-    long long c_idx;          /* the refresh the last commit shows at (-1: none, or the grid restarted): pictures are drawn for later ones only */
+    long long c_idx;          /* the refresh the last commit shows at (-1: none yet): pictures are drawn for later ones only */
     struct fgpic q[FG_Q];     /* drawn ahead, by refresh (oldest first) */
     int nq;
     struct fgpic zq[FG_Q];    /* dropped while still drawing */

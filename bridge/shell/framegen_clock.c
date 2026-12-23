@@ -112,7 +112,11 @@ void fgc_lock_grid(struct fgwin *fg, long long now)
             return;
         }
     }
-    fg->vs_us = (double)now; fg->vs_n = 0; fg->c_idx = -1; fg->stray = 0;
+    if (fg->vs_us > 0) {  /* the numbers go on: the queued pictures keep theirs. From 0 again they lay far ahead, and the newest frame waited for the watchdog */
+        fg->vs_n += (long long)fmax(1, floor(((double)now - fg->vs_us) / per + 0.5));
+        if (fg->c_idx > fg->vs_n) fg->c_idx = fg->vs_n;
+    }
+    fg->vs_us = (double)now; fg->stray = 0;
 }
 
 /* the app's clock: median inter-arrival over the ring, and cur's arrival smoothed onto it (a gap over half a second restarts both) */
