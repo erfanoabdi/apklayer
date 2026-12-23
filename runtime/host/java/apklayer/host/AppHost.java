@@ -323,6 +323,9 @@ public final class AppHost implements Runnable {
     private long runMs, loopStart;
     private static AppHost running;
 
+    /** Another activity start reached this running app: its window comes forward, as Android brings the task (it stayed behind the caller's). */
+    static void raise() { AppHost host = running; if (host != null && host.loopShell != null) host.loopShell.sendActivate(); }
+
     /** The window process's input path (`apklayer ui`, HostUiAutomation); null before the app's window is set up. */
     static HostInput input() { AppHost host = running; return host == null ? null : host.input; }
 

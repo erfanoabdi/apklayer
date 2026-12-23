@@ -153,6 +153,8 @@ try:
                         assert 'PRIVATE STARTED' not in target.read_text(errors='replace'), 'private activity started'
                     if TEST == 'activities' and PHASE == 'result':  # not a system app, another app started it: it does not learn which
                         assert 'launchedFrom=null' in target.read_text(errors='replace'), 'getLaunchedFromPackage: a normal app sees another launcher'
+                    if TEST == 'activities' and target.exists():
+                        assert 'leaked=true' not in target.read_text(errors='replace'), 'the hub\'s launched-from extra reached the app'
                     if TEST == 'services':  # the target's own verdicts (its log): onDestroy ran again for one instance (stopSelf inside it)
                         for f in log.glob('component-hello.svctarget*.log'):
                             bad = [l for l in f.read_text(errors='replace').splitlines() if '[svc-t] FAIL' in l]

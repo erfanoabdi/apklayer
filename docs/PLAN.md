@@ -25,6 +25,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - UTM: the `webview` test group fails.
 - Settings: no permission controller (App info says "No permissions requested"; Default apps does nothing); Screen saver's summary says "null"; App info's buttons untested.
 - A screen another app opens keeps its own window: Back does not return to the caller (Settings search results).
+- Raising that window: check it comes forward after a real tap.
 - Drag and drop: no hover feedback, no app to desktop.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
 - Hub dialogs without a requesting package guess their owner.

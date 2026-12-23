@@ -14,11 +14,19 @@ static void token_done(void *d, struct xdg_activation_token_v1 *t, const char *t
 }
 static const struct xdg_activation_token_v1_listener token_listener = { token_done };
 
-/* {utf8 window title "\0" utf8 token (empty: none)} */
-void activate_message(const uint8_t *p, uint32_t len)
+static void activate_window(struct window *w, const char *token, const char *text);
+
+/* {utf8 window title "\0" utf8 token (empty: none)}; from an app's own client also {0, u32 its input window}: a start the hub delivered to the running app */
+void activate_message(struct client *c, const uint8_t *p, uint32_t len)
 {
     char text[512];
     if (len == 0 || len >= sizeof text) return;
+    if (len == 5 && !p[0]) {
+        uint32_t id;
+        memcpy(&id, p + 1, sizeof id);
+        activate_window(window_find_input(c, id), "", "(own window)");
+        return;
+    }
     memcpy(text, p, len);
     text[len] = 0;
     size_t title_len = strlen(text);
@@ -26,6 +34,11 @@ void activate_message(const uint8_t *p, uint32_t len)
     struct window *w = NULL;
     for (int i = 0; i < MAX_WINDOWS && !w; i++)
         if (windows[i].client && windows[i].surface && !strcmp(windows[i].title, text)) w = &windows[i];
+    activate_window(w, token, text);
+}
+
+static void activate_window(struct window *w, const char *token, const char *text)
+{
     fprintf(stderr, "[shell] activate \"%s\": %s\n", text, !w ? "no such window" : !activation ? (w->qt_ext ? "raise" : "no xdg-activation") : token[0] ? "launcher token" : "own token");
     if (w && !activation) wlshell_raise(w);  /* Lipstick: no xdg-activation, its own raise */
     if (!w || !activation) return;
