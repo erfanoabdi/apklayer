@@ -38,8 +38,9 @@ ro.soc.model=apklayer
 ro.hardware.chipname=apklayer
 ro.build.product=raven
 ro.build.characteristics=default
-# the platform's apps in Android 16's expressive design, as on a device of this release: the flag is read from aconfig storage, which there is none
-# of here, and SettingsLib asks this property first (false: Settings mixed both designs and its Language page crashed)
+# the platform's apps in Android 16's expressive design, as on a device of this release. The flag is an exported one, read from aconfig storage
+# (ShadowHostAconfig; false without it: Settings mixed both designs and its Language page crashed). SettingsLib asks this property first, which
+# keeps the design with prebuilts that have no android-root/system/etc/aconfig; drop it once they all do
 is_expressive_design_enabled=true
 # the pinned build (raven, Android 12 SD1A.210817.036): its id and incremental, so Build.ID/DISPLAY and the per-partition values match the fingerprint
 ro.build.id=SD1A.210817.036
