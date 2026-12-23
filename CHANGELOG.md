@@ -1,3 +1,6 @@
+## 2026-12-23: hub dialog ownership
+- Permission and installer prompts now name the requesting package in HELLO. The shell leaves the dialog unparented if that app has no window. Local Java socket and isolated C selection checks passed. VM configuration unavailable.
+
 ## 2026-12-22: the Files app opens about 5 s sooner on a cold phone (documents providers start together)
 - DocumentsUI draws nothing until it has the roots of every documents provider, asks one after another, and each needed a process (a JVM) started first; it gave up after its timeout on top. When a window app holding `MANAGE_DOCUMENTS` registers, the hub now starts all documents providers at once (`HubProviders.createDocumentProviders`, as on a data home's first boot).
 - haydn (UT, big cores capped at 1.08 GHz), cold start after `apklayer stop` to the first frame: 22.0-23.8 s with "Timeout waiting for first update" (3 runs) -> 16.6-18.0 s without (5 runs). F-Droid unchanged (13.1 s). Not run: the `providers` test group (no VM here).

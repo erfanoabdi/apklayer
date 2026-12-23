@@ -104,7 +104,9 @@ final class HubInstallDialog {
         Path shm = Path.of(System.getenv("XDG_RUNTIME_DIR"), "apklayer", "installer-" + ProcessHandle.current().pid() + "-" + (++windows) + ".shm");
         try (SocketChannel channel = connected; RandomAccessFile file = new RandomAccessFile(shm.toFile(), "rw")) {
             OPEN.put(Thread.currentThread(), channel);
-            byte[] name = CLIENT.getBytes(StandardCharsets.UTF_8);
+            // Older shells read only the first NUL-terminated field.
+            String app = APP.get();
+            byte[] name = (app == null ? CLIENT : CLIENT + "\0" + app).getBytes(StandardCharsets.UTF_8);
             send(channel, HELLO, buf(4 + name.length).putInt((int) ProcessHandle.current().pid()).put(name));
             // no navigation bar: a desktop window under the compositor's title bar (KDE) would get one, drawn over the dialog's buttons
             send(channel, WINDOW_MODE, buf(12).putInt(1).putInt(0).putInt(2));  // {window, auto, navbar off}
