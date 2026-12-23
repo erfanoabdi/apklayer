@@ -21,4 +21,5 @@ int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int 
                int sharp, int ow, int oh, GLuint fbo);
 /* its pictures go back (made again by the next draw); the programs stay */
 void sflow_trim(struct sflow *f);
+GLuint sflow_static(struct sflow *f, long long ida, long long idb);  /* the static-content mask (a HUD) of the pair sflow_draw drew last, at the output size */
 #endif
