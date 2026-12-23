@@ -41,6 +41,8 @@ namespace {
 std::string framegenName(const std::string& v) { return v.empty() ? "off" : v == "3" || v == "max" ? "4" : v; }  // 3 and max are gone (2026-12-23): where stored they run as 4
 std::string filterName(const std::string& v) { return v == "fast" ? "sgsr1" : v.empty() ? "off" : v == "off" || v == "neural" || v == "sgsr1" ? v : "sharp"; }
 
+std::string ownName(std::string (*name)(const std::string&), const std::string& v) { return v.empty() ? v : name(v); }  // an app's own value: "" follows the instance's
+
 std::string field(const std::vector<std::string>& row, size_t i) { return i < row.size() ? row[i] : ""; }
 
 // the native bridge's mode without the heavy tier (binary_translation 0008: the property berberis.mode.<package>)
@@ -185,14 +187,19 @@ public:
         for (const auto& r : s.settings) if (field(r, 0).rfind("render-scale.", 0) == 0) appScales_[field(r, 0).substr(13)] = field(r, 1);
         b.set_app_render_scale_setting(slint::SharedString(appScales_[current_]));
         appFilters_.clear();  // render-filter.<package>
-        for (const auto& r : s.settings) if (field(r, 0).rfind("render-filter.", 0) == 0) { std::string f = field(r, 1); appFilters_[field(r, 0).substr(14)] = filterName(f); }
-        b.set_app_render_filter_setting(slint::SharedString(filterName(appFilters_[current_])));
+        for (const auto& r : s.settings) if (field(r, 0).rfind("render-filter.", 0) == 0) { std::string f = field(r, 1); appFilters_[field(r, 0).substr(14)] = f; }
+        b.set_app_render_filter_setting(slint::SharedString(ownName(filterName, appFilters_[current_])));
         appSharp_.clear();  // render-sharpness.<package>
         for (const auto& r : s.settings) if (field(r, 0).rfind("render-sharpness.", 0) == 0) appSharp_[field(r, 0).substr(17)] = field(r, 1);
         b.set_app_render_sharpness_setting(slint::SharedString(appSharp_[current_]));
+        for (const char* key : {"render-scale", "render-filter", "render-sharpness", "framegen"}) {  // the Graphics tab: every app without a value of its own
+            std::string value;
+            for (const auto& r : s.settings) if (field(r, 0) == key) value = field(r, 1);
+            showGraphics(key, value);
+        }
         appFramegen_.clear();  // framegen.<package>
         for (const auto& r : s.settings) if (field(r, 0).rfind("framegen.", 0) == 0) appFramegen_[field(r, 0).substr(9)] = field(r, 1);
-        b.set_app_framegen_setting(slint::SharedString(framegenName(appFramegen_[current_])));
+        b.set_app_framegen_setting(slint::SharedString(ownName(framegenName, appFramegen_[current_])));
         b.set_status(info(s.status));
         auto gpus = std::make_shared<slint::VectorModel<MenuItem>>();
         gpuIds_.clear();
@@ -250,7 +257,8 @@ public:
     std::map<std::string, std::string> appScales_;  // render-scale.<package>
     std::map<std::string, std::string> appFilters_;  // render-filter.<package>
     std::map<std::string, std::string> appSharp_;    // render-sharpness.<package>
-    std::map<std::string, std::string> appFramegen_; // framegen.<package> ("" / "off" off, else "2"/"4"/"6"; an old "3"/"max" is shown as "4")
+    std::map<std::string, std::string> appFramegen_; // framegen.<package> ("" the instance's, "off", "2"/"4"/"6"; an old "3"/"max" is shown as "4")
+    int globalScale_ = 100;  // the instance's render-scale
     std::map<std::string, std::pair<int, int>> windowPx_;  // the app's window pixels at its last start (`app <package> resolution`)
     std::function<void()> applied;  // the screenshot mode's event: a refresh begun after the scripted input reached the window
     std::function<void()> previewed;  // and --wait-preview's: the install dialog's preview is shown (or failed)
@@ -397,9 +405,21 @@ private:
     }
 
     // the render scale card: the window's pixels at the app's last start and what a fullscreen game renders at with the scale chosen
+    // one setting of the instance's Graphics tab as stored ("": its default)
+    void showGraphics(const std::string& key, const std::string& value) {
+        auto& b = ui_->global<Backend>();
+        if (key == "render-scale") {
+            globalScale_ = value.empty() ? 100 : std::clamp(std::atoi(value.c_str()), 30, 200);
+            b.set_render_scale_pct((float)globalScale_);
+            showResolution();
+        } else if (key == "render-filter") b.set_render_filter_setting(slint::SharedString(filterName(value)));
+        else if (key == "render-sharpness") b.set_render_sharpness_setting(slint::SharedString(value == "medium" ? "" : value));
+        else if (key == "framegen") b.set_framegen_setting(slint::SharedString(framegenName(value)));
+    }
+
     void showResolution(int preview = -1) {
         auto [w, h] = windowPx_[current_];
-        int pct = preview > 0 ? preview : appScales_[current_].empty() ? 100 : std::atoi(appScales_[current_].c_str());
+        int pct = preview > 0 ? preview : appScales_[current_].empty() ? globalScale_ : std::atoi(appScales_[current_].c_str());
         int minPct = 30;  // the minimum for every filter (the run reads a lower value as 30)
         ui_->global<Backend>().set_render_scale_min((float)minPct);
         pct = std::max(pct, minPct);
@@ -597,9 +617,9 @@ private:
             b.set_has_current_app(true);
             b.set_app_window_mode_setting(slint::SharedString(appModes_[current_]));
             b.set_app_render_scale_setting(slint::SharedString(appScales_[current_]));
-            b.set_app_render_filter_setting(slint::SharedString(filterName(appFilters_[current_])));
+            b.set_app_render_filter_setting(slint::SharedString(ownName(filterName, appFilters_[current_])));
             b.set_app_render_sharpness_setting(slint::SharedString(appSharp_[current_]));
-            b.set_app_framegen_setting(slint::SharedString(framegenName(appFramegen_[current_])));
+            b.set_app_framegen_setting(slint::SharedString(ownName(framegenName, appFramegen_[current_])));
             showDetail({});
             later([cli = cli_, p = current_] { return loadDetail(cli, p); }, [this, p = current_](const Detail& d) {
                 if (p != current_) return;
@@ -675,10 +695,11 @@ private:
         b.on_preview_render_scale([this](int pct) { showResolution(pct); });
         b.on_set_setting([this](slint::SharedString k, slint::SharedString v) {
             if (std::string(k).rfind("window-mode.", 0) == 0) ui_->global<Backend>().set_app_window_mode_setting(v);
-            if (std::string(k).rfind("render-filter.", 0) == 0) { appFilters_[std::string(k).substr(14)] = filterName(std::string(v)); ui_->global<Backend>().set_app_render_filter_setting(slint::SharedString(filterName(std::string(v)))); showResolution(); }
+            if (std::string(k).rfind("render-filter.", 0) == 0) { appFilters_[std::string(k).substr(14)] = std::string(v); ui_->global<Backend>().set_app_render_filter_setting(v); }
             if (std::string(k).rfind("render-sharpness.", 0) == 0) { appSharp_[std::string(k).substr(17)] = std::string(v); ui_->global<Backend>().set_app_render_sharpness_setting(v); }
-            if (std::string(k).rfind("framegen.", 0) == 0) { appFramegen_[std::string(k).substr(9)] = std::string(v); ui_->global<Backend>().set_app_framegen_setting(slint::SharedString(std::string(v).empty() ? "off" : std::string(v))); }
+            if (std::string(k).rfind("framegen.", 0) == 0) { appFramegen_[std::string(k).substr(9)] = std::string(v); ui_->global<Backend>().set_app_framegen_setting(v); }
             if (std::string(k).rfind("render-scale.", 0) == 0) { appScales_[std::string(k).substr(13)] = std::string(v); ui_->global<Backend>().set_app_render_scale_setting(v); showResolution(); }
+            showGraphics(std::string(k), std::string(v));
             if (v.empty()) action("Saving", {"settings", "unset", std::string(k)});
             else action("Saving", {"settings", "set", std::string(k), std::string(v)});
         });

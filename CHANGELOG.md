@@ -1,3 +1,9 @@
+## 2026-12-23: Render scale, upscaling, sharpness and frame generation for the whole instance in the manager
+- The manager's Properties page has a Graphics tab: the four settings for every app of the instance (the CLI had them: `settings set render-scale|render-filter|render-sharpness|framegen`). An app's own setting is optional and comes first: its Display and Upscale tabs have "Global" (nothing stored for the app), which names the global value. An app's stored `off` stays off when the global one is on.
+- FSR 1 is not offered any more in the manager (its removal is on branch sgsr-only).
+- Fixed: a changed setting threw the app's page back to its General tab (any refresh did).
+- Tests (x86_64): UiBench in a virtual kwin with global values only and with its own over them (the display process gets 50 %/sgsr1/high/2x and 150 %/neural/medium/off); the manager's scripted input sets and clears an app's value; unit tests updater and downloads. Not run: the backend unit test (it uninstalls UiBench, shared by the instances), the VM groups.
+
 ## 2026-12-23: Memory while gaming: no spare JVM beside a game (branch memory-gaming)
 - While a game runs the instance keeps no spare JVM (~150 MB for a next launch that waits for the game's end); it is prepared again when the game ends. A game: `gamemode`, or a Unity, Unreal, Godot or Cocos library in the app's directory (Endfield, PGR and Crossy Road have libunity.so); setting `game-memory` auto|on|off, also per app. The game's launcher holds a lock (game.lock), so a crash leaves no state behind. An app or service started beside the game starts cold.
 - Measured (x86_64, own instances in a virtual kwin, warm AOT cache, UiBench with an empty libunity.so against plain UiBench, PSS + swap 5 s after the first frame, one run each): cold instance 835 -> 715 MB, warm 842 -> 727 MB; first frame the same (2.5 and 1.1 s).
