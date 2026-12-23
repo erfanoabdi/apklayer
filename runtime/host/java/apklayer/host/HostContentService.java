@@ -19,4 +19,7 @@ final class HostContentService extends IContentService.Default {
     @Override public void setIsSyncable(Account account, String authority, int syncable) { ContentResolver.setIsSyncable(account, authority, syncable); }
     @Override public boolean getSyncAutomatically(Account account, String authority) { return ContentResolver.getSyncAutomatically(account, authority); }
     @Override public boolean getMasterSyncAutomatically() { return ContentResolver.getMasterSyncAutomatically(); }
+    // none registered; the AIDL default's null crashed Settings' Contacts storage page
+    @Override public android.content.SyncAdapterType[] getSyncAdapterTypes() { return new android.content.SyncAdapterType[0]; }
+    @Override public android.content.SyncAdapterType[] getSyncAdapterTypesAsUser(int userId) { return new android.content.SyncAdapterType[0]; }
 }

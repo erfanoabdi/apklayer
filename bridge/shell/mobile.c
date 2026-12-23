@@ -198,6 +198,14 @@ void window_set_fullscreen(struct window *w, int on)
     }
 }
 
+/* How a new window opens (setting window-open), asked before its first commit: the first configure brings the size. */
+void window_open_state(struct window *w, int open)
+{
+    if (!w->toplevel) return;
+    if (open == WO_MAXIMIZED && !w->mobile) xdg_toplevel_set_maximized(w->toplevel);  /* mobile style is maximized already */
+    else if (open == WO_FULLSCREEN) { w->keep_fullscreen = 1; window_set_fullscreen(w, 1); }
+}
+
 /* The window's owner can compose the bar: without subsurfaces (Lipstick) it does, and the app gets the bar's inset. */
 void window_nav_layer(struct window *w)
 {

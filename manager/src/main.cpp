@@ -650,6 +650,16 @@ private:
             if (std::string(id) == cli_.instance) { cli_.instance = defaultInstance(cli_); ui_->global<Backend>().set_instance(slint::SharedString(cli_.instance)); }
             action("Removing instance", {"instance", "remove", std::string(id)});
         });
+        b.on_wipe_instance([this](slint::SharedString id) {
+            auto instances = ui_->global<Backend>().get_instances();
+            bool alwaysOn = false;
+            for (size_t i = 0; i < instances->row_count(); i++)
+                if (auto e = instances->row_data(i); e && e->id == id) alwaysOn = e->autostart;
+            // the wipe stops it: an always-on one comes back up, as after an update
+            std::function<void()> after;
+            if (alwaysOn) after = [cli = cli_, one = std::string(id)] { cli.run({"instance", "autostart", one, "on"}); };
+            action("Wiping instance data", {"instance", "wipe", std::string(id)}, "", after);
+        });
         b.on_setup_binder([this](slint::SharedString id) {
             if (root_.empty()) { message("The setup script is not found beside the CLI"); return; }
             // binderfs devices need root: polkit asks the desktop user for the password (pkexec), the command is in the dialog otherwise. Ubuntu Touch
@@ -732,8 +742,9 @@ bool writePng(const std::string& path, const slint::SharedPixelBuffer<slint::Rgb
 static void lomiriScale() {
     const char* grid = getenv("GRID_UNIT_PX");
     double scale = grid ? atof(grid) / 8 : 0;
-    // the GL renderer (libhybris EGL on Halium) draws no frame after a turn of the phone and the window stays at its old size; SLINT_BACKEND wins
-    if (grid) setenv("SLINT_BACKEND", "winit-software", 0);
+    // the GL renderer (libhybris EGL on Halium: any Halium phone, /android) draws no frame after a turn of the phone and the window stays at its old
+    // size, and crashes inside a MediaTek phone's vendor layer (libGLES_meow); SLINT_BACKEND wins
+    if (grid || access("/android/system", F_OK) == 0) setenv("SLINT_BACKEND", "winit-software", 0);
     if (getenv("SLINT_SCALE_FACTOR") || scale <= 1) return;
     char text[32];
     snprintf(text, sizeof text, "%.3f", scale);

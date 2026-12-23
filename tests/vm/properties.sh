@@ -13,6 +13,11 @@ test "$("$work/aprop" get ro.hyphen.data.dir)" = /system/usr/hyphen-data
 "$work/aprop" set test.mutable first
 "$work/aprop" set test.mutable second
 test "$("$work/aprop" get test.mutable)" = second
+# Long ro.* names are kept whole (Mali's EGL configs)
+long=ro.vendor.arm.egl.configs.r8_g8_b8_a0_24bit_yuv_special.framebuffer_target
+"$work/aprop" set $long false
+test "$("$work/aprop" get $long)" = false
+"$work/aprop" dump | grep -qF "[$long]: [false]"
 # A new instance has an independent area.
 export APKLAYER_PROPERTIES="$work/other-instance"
 "$work/aprop" set ro.hyphen.data.dir /other-instance

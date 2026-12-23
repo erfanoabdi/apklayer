@@ -56,6 +56,7 @@ public final class HostShadowProvider implements ShadowProvider {
                 Map.entry("android.drm.DrmManagerClient", ShadowHostDrmManagerClient.class.getName()),
                 Map.entry("android.app.StatsManager", ShadowHostStatsManager.class.getName()),
                 Map.entry("android.net.Network", ShadowHostNetwork.class.getName()),
+                Map.entry("android.net.wifi.WifiManager", ShadowHostWifiManager.class.getName()),
                 Map.entry("android.view.KeyEvent", ShadowHostKeyEvent.class.getName()),  // getDevice(): the device of the event's id (gamepads, docs/GAMEPAD.md)
                 Map.entry("android.view.MotionEvent", ShadowHostMotionEvent.class.getName()),
                 Map.entry("android.view.ViewRootImpl", ShadowHostViewRootImpl.class.getName()),  // pointer capture (HostMouse)
@@ -122,6 +123,8 @@ public final class HostShadowProvider implements ShadowProvider {
                 Map.entry("android.media.MediaMuxer", HostMediaShadows.MediaMuxer.class.getName()),
                 Map.entry("android.app.AppOpsManager", ShadowHostAppOpsManager.class.getName()),  // checkPackage of an isolated process names its owner's package
                 Map.entry("android.app.usage.StorageStatsManager", ShadowHostStorageStatsManager.class.getName()),
+                Map.entry("android.os.flagging.AconfigPackage", ShadowHostAconfig.Reader.class.getName()),
+                Map.entry("android.os.flagging.PlatformAconfigPackage", ShadowHostAconfig.class.getName()),  // flag storage under android-root
                 Map.entry("android.content.om.OverlayManager", ShadowHostOverlayManager.class.getName()),  // no overlays: empty lists, not null
                 Map.entry("android.os.Vibrator", HostPlainShadows.Vibrator.class.getName()),
                 Map.entry("android.os.SystemVibrator", HostPlainShadows.SystemVibrator.class.getName()),

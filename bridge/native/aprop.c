@@ -7,12 +7,18 @@
 
 struct prop_info;
 extern const struct prop_info *__system_property_find_nth(unsigned n);
-extern int __system_property_read(const struct prop_info *pi, char *name, char *value);
+extern void __system_property_read_callback(const struct prop_info *pi, void (*cb)(void *, const char *, const char *, uint32_t), void *cookie);
 extern const struct prop_info *__system_property_find(const char *name);
 extern int __system_property_wait(const struct prop_info *pi, uint32_t old_serial, uint32_t *new_serial, const struct timespec *timeout);
 extern uint32_t __system_property_serial(const struct prop_info *pi);
 extern int __system_property_get(const char *name, char *value);
 extern int __system_property_set(const char *name, const char *value);
+
+static void print_prop(void *cookie, const char *name, const char *value, uint32_t serial)
+{
+    (void)cookie, (void)serial;
+    printf("[%s]: [%s]\n", name, value);
+}
 
 int main(int argc, char **argv)
 {
@@ -41,11 +47,8 @@ int main(int argc, char **argv)
         }
     }
     if (argc >= 2 && !strcmp(argv[1], "dump")) {
-        char n[64], v[92];
-        for (unsigned i = 0; __system_property_find_nth(i); i++) {
-            __system_property_read(__system_property_find_nth(i), n, v);
-            printf("[%s]: [%s]\n", n, v);
-        }
+        for (unsigned i = 0; __system_property_find_nth(i); i++)
+            __system_property_read_callback(__system_property_find_nth(i), print_prop, NULL);  /* whole names */
         return 0;
     }
     if (argc >= 3 && !strcmp(argv[1], "load")) {

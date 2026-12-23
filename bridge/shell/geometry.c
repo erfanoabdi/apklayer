@@ -194,6 +194,7 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t cw, int32_t c
                              resizing ? " resizing" : "", restored ? " restored" : "");
     if (constrained && !w->constrained && w->cfg_w > 0) { w->float_w = w->cfg_w; w->float_h = w->cfg_h; }
     w->state_changed |= fullscreen != w->fullscreen;
+    if (w->fullscreen && !fullscreen && w->keep_fullscreen) w->keep_fullscreen = w->want_fullscreen = 0;  /* the desktop left it: the app's own fullscreen from now on */
     w->fullscreen = fullscreen;  /* before the sizes below: a fullscreen window has no title bar */
     /* mobile style: the phone's shell sizes the window whatever its state (Lomiri drops maximized once the app is active, then sends the
      * turned screen's size when the phone rotates) */
@@ -203,6 +204,7 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t cw, int32_t c
     if (!injecting && cw > 0 && ch > 0) { w->comp_w = cw; w->comp_h = ch; }
     if (cw > 0 && ch > W_BAR(w) && (constrained || resizing || restored || !w->configured || w->mobile || moved)) { nw = cw; nh = ch - W_BAR(w); }
     else if (restored && w->float_w > 0) { nw = w->float_w; nh = w->float_h; }
+    else if (restored && !w->mobile) fit_size(w, w->open_w, w->open_h, 0, &nw, &nh);  /* opened maximized or fullscreen: it never had a floating size */
     if (!constrained && w->lock && nw > 0 && nh > 0 && (nw > nh) != (w->lock == 1)) {
         /* an activity fixed to one orientation keeps its shape in a floating window (as Android's desktop keeps a fixed app's aspect ratio on
          * a drag, DragPositioningCallbackUtility): the largest size of its last shape inside the box (a client may take less than offered) */
@@ -316,7 +318,7 @@ void window_request_size(struct window *w, int lw, int lh)
         w->float_w = fw;
         w->float_h = fh;
         /* fullscreen on a desktop has the output's shape: the other one asked for (NewPipe leaving its player) leaves it, the window turns */
-        if (w->fullscreen && !w->mobile) window_set_fullscreen(w, 0);
+        if (w->fullscreen && !w->mobile && !w->keep_fullscreen) window_set_fullscreen(w, 0);
         return;
     }
     if (fw == w->cfg_w && fh == w->cfg_h) return;

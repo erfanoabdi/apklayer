@@ -5,6 +5,47 @@
 - Fixed: a changed setting threw the app's page back to its General tab (any refresh did).
 - Tests (x86_64): UiBench in a virtual kwin with global values only and with its own over them (the display process gets 50 %/sgsr1/high/2x and 150 %/neural/medium/off); the manager's scripted input sets and clears an app's value; unit tests updater and downloads. Not run: the backend unit test (it uninstalls UiBench, shared by the instances), the VM groups.
 
+## 2026-12-23: Setting window-open: windows open normal, maximized or fullscreen
+- `apklayer config set window-open normal|maximized|fullscreen [--app <package>]`, on the manager's Settings page and in an app's Config tab; from the app's next start. Fullscreen has no title bar; F11 or the desktop leaves it, the app showing its bars or asking for portrait does not. A window opened so gets its normal size when it leaves the state.
+- Fixed: an app's own `apklayer config` value that equals the default did not override a different global one (any setting).
+- Test: new group `window-open` (the shell and the display client under a headless KWin, 9 checks pass). Not run: a real app, GNOME, a phone. `window-mode-test` does not load on this machine (PLT relocation error), before this change too.
+
+## 2026-12-23: aconfig flag storage
+- Exported flags (read through android.os.flagging.AconfigPackage) were all their defaults: Robolectric's ShadowAconfigPackage answers every package as empty, and there is no /metadata/aconfig. Both shadowed: the framework's reader runs, and PlatformAconfigPackage maps the build's own `etc/aconfig/{package.map,flag.map,flag.val}` under android-root. `tools/stage root` copies them (a whole-image build writes them; taken here from the server's out-haydn, read only); no `aconfig create-storage` run needed. The stage step itself has not been run.
+- Behaviour: 875 exported flags of system (1 of system_ext) are the device's (true) in apps' libraries (SettingsLib) and in 4 framework flag packages (android.app.appfunctions, android.app.privatecompute, android.net.platform, android.permission). Compiled-constant flags (com.android.settings, most of the framework) and native readers are unchanged. A package in no partition now throws ERROR_PACKAGE_NOT_FOUND as on a device (Settings logs it for android.xr).
+- Checked on UTM with the expressive property off: Settings has the old look without the files, the new one with them. system-apps, services, broadcasts, sysprov, view, activities, permissions, providers, files, pendingintents, binder, hub-services, keystore, properties, recreate, fragment pass with the files; webview fails, also with main's host code; gpu skipped (no UiBench in the tree).
+
+## 2026-12-23: Screen saver off
+- Settings' Display page read "On / null": there is no screen saver to name. `screensaver_enabled` is 0. Droidian: six main pages opened, no crash.
+
+## 2026-12-23: AOT recording no longer fills a small disk
+- Droidian mt6877 (7.9 GB root): seven recording spares left 780 MB of configurations and the disk at 100%. Spares record only with 1.5 GB free.
+
+## 2026-12-23: Settings' Internet page on a phone with Wi-Fi on
+- It ended on `WifiManager.getScanResults()` returning null (Robolectric's default); ShadowHostWifiManager answers an empty list. Checked on Droidian mt6877.
+
+## 2026-12-23: Settings looks as on a LineageOS 24 device; the Internet page and four more draw
+- Look: Android 16's expressive design (cards on every page, coloured round icons, round Back button). The framework flag that turns it on is read from aconfig storage, which the runtime has none of, so SettingsLib fell back to false and mixed both designs; `is_expressive_design_enabled=true` in apklayer.prop (SettingsLib asks the property first). Round icons: the framework is AOSP's (square `config_icon_mask`), LineageOS overlays a circle; system apps get that one string (HostIconMask).
+- Crashes fixed: Network & internet -> Internet (the wifi module's own ParceledListSlice), Passwords & passkeys (credential isServiceEnabled), Conversations (no "people" service), Language & region (IActivityManager.getConfiguration), Date & time (Robolectric's TimeManager); Notification history's load error. Contacts storage's null array is fixed too, but the page was not opened after the fix (Settings shows the row only sometimes).
+- Hidden: Wallpaper (its chooser is empty here; the picker activity is disabled), Unused apps (no permission controller; app_hibernation's flag off).
+- The walk of the subpages was stopped part way (the owner: not every page).
+
+## 2026-12-23: Manager: a page per instance, with the add-ons and "Wipe data…"
+- A click on an instance (Instances page) selects it and opens its page: the Apps page's add-ons (microG or Google Play, F-Droid; the same code and confirmations) and "Wipe data…". Add-ons are installed apps, so every instance has the same ones; the page says so.
+- `apklayer instance wipe <id>` (also `default`): stops the instance and deletes what it saved (app data, /storage, accounts, permissions, settings, properties, provider and GPU choices; an encrypted volume too). The instance, the installed apps, the logs and the always-on mark stay; the manager starts an always-on instance again. An add-on's failure text no longer runs past its card.
+
+## 2026-12-23: Settings: an app's "App info" page and Privacy draw
+- App info (APPLICATION_DETAILS_SETTINGS, All apps -> an app; also for a system app and Settings itself) and its Notifications, Storage & cache, App battery usage and Open by default pages. Causes: an activity finishing in onCreate into another one paused the activity under it twice (ActivityTask; All apps ended on it); AppGlobals' IPackageManager answered null arrays; missing services and shadows answered null.
+- Privacy hung: fake content_capture never answered its result receiver, 5 s of the main thread per question.
+- Battery's "Problem reading the battery meter" is the host having no battery (the UTM VM); with the state forced to present in a test build the page shows 100 %, Charged.
+- UTM, own tree: the 17 first-level pages draw; system-apps, sysprov, activities, permissions, hub-services, keystore pass.
+
+## 2026-12-23: AOSP Settings is a system app, hidden from the drawer
+- `tools/sysapps.list`, `nix/system-apps.nix`, docs/INSTALL.md step 6: Settings, LineageParts and LineageSettingsProvider (the Display page needs the last two). Prebuilts `<arch>/system-apps/`: Settings.apk (94.6 MB), LineageParts.apk (19.5 MB), LineageSettingsProvider.apk (62 KB); no native code, the same files on both; taken from the server's `out-haydn` LineageOS build of Dec 20 (same test key as the other system APKs; nothing was built, the gsi `out/` has none, so `tools/stage sysapps` needs `m Settings LineageParts LineageSettingsProvider` first). The system_ext permission XMLs are not staged: an android.uid.system system app now holds every permission in its own process, as the hub already had it.
+- Host fixes for pages that crashed (all generic): fake services answer lists, maps, ParceledListSlice and RoutingSessionInfo instead of null (media_router too), ZenModeConfig, notification policy, lock_settings CREDENTIAL_TYPE_NONE; services system_update, deviceidle, app_hibernation, task_continuity; getApplicationInfo(null) is NameNotFoundException. MAIN/HOME from an app is ignored (the desktop is the home; Settings' FallbackHome would have opened).
+- Cost (UTM): runtime bundle +114 MB, +157 MB installed, install 1.4 + 2.9 + 5.2 s; a small app's first frame unchanged (1.5-2.3 s, 4 runs each way); an always-on instance starts all three packages' processes at boot (BOOT_COMPLETED).
+- UTM, own tree: home, Network, Connected devices, Apps, Notifications, Sound, Modes, Display, Wallpaper, Storage, Battery, Accessibility, Safety, Security, Location, About phone, System draw; Privacy and an app's "App info" page fail (docs/PLAN.md). Groups system-apps, sysprov, activities, permissions, hub-services, keystore pass with it installed; not run: `settings` (flips the shared desktop's colour scheme), `notifications` (may sound).
+
 ## 2026-12-23: Memory while gaming: no spare JVM beside a game (branch memory-gaming)
 - While a game runs the instance keeps no spare JVM (~150 MB for a next launch that waits for the game's end); it is prepared again when the game ends. A game: `gamemode`, or a Unity, Unreal, Godot or Cocos library in the app's directory (Endfield, PGR and Crossy Road have libunity.so); setting `game-memory` auto|on|off, also per app. The game's launcher holds a lock (game.lock), so a crash leaves no state behind. An app or service started beside the game starts cold.
 - Measured (x86_64, own instances in a virtual kwin, warm AOT cache, UiBench with an empty libunity.so against plain UiBench, PSS + swap 5 s after the first frame, one run each): cold instance 835 -> 715 MB, warm 842 -> 727 MB; first frame the same (2.5 and 1.1 s).
@@ -34,6 +75,21 @@
 - `ut` is gone as the default name. A phone's data stays in `apklayer/ut` and is used as `default`; `--instance ut` is an alias; an always-on `ut` unit moves to `default`, a stack still running as `ut` is stopped. The default instance of a phone uses the userspace binder only (`/dev/binder` is the phone's own).
 - The manager shows the first-run screen again when the data home was marked (Skip writes the same marker as finishing) but has no apps and `apklayer setup --check` says the runtime is missing.
 - Checked on the UTM VM with fake Halium markers (9 checks) and a stand-in CLI for the manager. On haydn (UT), a copy of the `ut` data: `default` lists it and starts F-Droid (screenshot), userspace binder, kernel and `remove ut` refused. The live handover (running or always-on `ut`) not run on a phone.
+
+## 2026-12-23: Droidian on MediaTek mt6877 (Volla Quintus, Android 15 vendor)
+- SurfaceFlinger aborted in Mali's driver: the property store dropped names over 63 bytes, and Mali requires 74-byte `ro.vendor.arm.egl.configs.*` ones (names now 128 bytes).
+- Gralloc 5 vendors: the device's AIDL allocator (host binder) and stable-C `mapper.<name>.so` are declared and found.
+- An early-access JDK ("25-ea") started no app; the JDK image is now patched from the device's own JDK (Droidian's build lacked a class the shipped patch names).
+- camera = device with an AIDL provider: the device's `<hal>` block is declared to the instance, so apps see its cameras (mt6877: 4; before: none). `hello.camera` PASS.
+- Droidian timings: the 21 s cold start (Files 25-40 s) was measured with a stale android-all-instrumented (jars replaced by hand were newer, so every start instrumented ~3600 classes). Rebuilt on the phone (17 s): hello.system 13.4-16.6 s, Files 22 s.
+- AIDL Codec2 on mt6877, not shipped: with a c2.mtk.avc.decoder playing to a Surface, `apklayer screenshot` of the app never returns, so SurfaceFlinger seems blocked on the frames (a fence that never signals is the guess).
+- Manager on Droidian mt6877: segfaulted inside MediaTek's GL layer (libGLES_meow) under libhybris, every time in screenshot mode and now and then at launch; on Halium it uses Slint's software renderer (no GL library loaded).
+- Phosh's overview painted the navigation bar at the top of the window's thumbnail (it draws every surface at 0,0): there the bar's surface is now the whole window, transparent above the bar.
+- Regression from the IAllocator forwarding, found on the UBports haydn: with a HIDL allocator SurfaceFlinger waited for the host's AIDL one forever. It is forwarded only where the device declares it.
+- The shell's navigation bar asks the desktop portal for light or dark first, as Android does (phosh: portal dark, GNOME's key `default`: a light bar under the splash).
+- An AIDL Codec2 vendor no longer gets `media = device` by default: apps had no video decoder at all. apklayer's own store plays H.264 there (`PLAYER PASS`).
+- graphics = device: `eglinfo` is no longer probed (Droidian's segfaults, and a failed probe was repeated on every launch).
+- graphics = device: apps also read the device's other `ro.*` under apklayer's own (no serial numbers, boot state or renderer tuning).
 
 ## 2026-12-23: hub dialog ownership
 - Permission and installer prompts now name the requesting package in HELLO. The shell leaves the dialog unparented if that app has no window. Local Java socket and isolated C selection checks passed. VM configuration unavailable.

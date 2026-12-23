@@ -17,7 +17,7 @@ struct navbar {
     void *map;
     size_t map_len;
     int lw, lh, scale, dark, pressed;  /* what the current buffer shows */
-    int y;                             /* position under the window's content surface */
+    int y, top;                        /* position under the window's content surface; transparent rows above it in the buffer (Phosh) */
     int shown;                         /* a buffer is attached */
     /* no subsurface (Lipstick has no wl_subcompositor): the window's display owner composes the bar into its frames (a layer of the app's
      * virtual display, aosp/hals/graphics/vdisplay); each drawing goes to it as a memfd (fd, w x h px XRGB8888; fd -1, 0 x 0: hidden) */

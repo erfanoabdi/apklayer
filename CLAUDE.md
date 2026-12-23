@@ -3,6 +3,12 @@
 Goal and plan: `goal.md`, `docs/PLAN.md`. Status and local reference projects: `STATUS.md`. **A new session starts from `STATUS.md`** (state and the next task).
 This file is the single home of the binding rules; other docs point here instead of repeating them.
 
+## MUST: docs/PLAN.md stays short (owner, 2026-12-23)
+Read this before every edit of `docs/PLAN.md`, and check the plan when you finish a task:
+- One item, one short line in plain words: what is broken or missing. No measurements, stories or logs (those go to `CHANGELOG.md`).
+- Remove an item as soon as it is fixed or done. Never remove one that is not.
+- Merge duplicates.
+
 ## Builds in `~/los24` (the build server `aer_erfan_ubuntu`)
 Owner, 2026-12-04: build on the server, not on the Mac any more. `ssh aer_erfan_ubuntu` (Host entry in `~/.ssh/config`; user `ubuntu`, sudo needs a password); the tree is `~/los24` there. It replaces the OrbStack VM below: the rules of this section apply to that tree (also: do not touch `~/lineage_bass_android_a16` or other trees there). It is outside the LAN: the 1 GB upload limit applies. The disk-space limit ("at 90% ... stop and ask" below) was for the Mac setup and does not apply to this server (owner, 2026-12-04).
 - **MUST: never remove anything on the build server** (owner, 2026-12-06, after a task's build script deleted `~/los24` with its `out/`): no `rm`, `rm -rf`, `mv` away, `git clean`, `repo sync -d`/`--prune`, `m clean`/`installclean`/`clobber`, `docker`/volume prune, overwriting a file in place, or a script that does any of these, on any file or directory there, also your own scratch files and also when a task asks for cleanup. Only add or edit. Something that should go: list it with its `du` size in the report and leave it to the owner. Every agent brief that touches the server repeats this. (The general "Cleaning up after yourself" rule below does not apply to this server.)

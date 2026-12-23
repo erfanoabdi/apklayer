@@ -240,6 +240,7 @@ public class ShadowHostPackageManager extends ShadowApplicationPackageManager {
     @Implementation
     protected android.content.pm.ApplicationInfo getApplicationInfo(String packageName, int flags) throws PackageManager.NameNotFoundException {
         android.content.pm.ApplicationInfo info;
+        if (packageName == null) throw new PackageManager.NameNotFoundException();  // as the package service (Settings' app page: an app with no installer)
         try { info = super.getApplicationInfo(packageName, flags); }
         catch (PackageManager.NameNotFoundException unknown) { if (!registerInstalled(packageName)) throw unknown; info = super.getApplicationInfo(packageName, flags); }
         installedPaths(info);
@@ -260,6 +261,16 @@ public class ShadowHostPackageManager extends ShadowApplicationPackageManager {
 
     @Implementation
     protected java.util.List<android.content.pm.ApplicationInfo> getInstalledApplicationsAsUser(int flags, int userId) { return getInstalledApplications(flags); }
+
+    /** Apps cannot be moved: no volume to offer (Settings' app storage page took the shadow's null). */
+    @Implementation
+    protected java.util.List<android.os.storage.VolumeInfo> getPackageCandidateVolumes(android.content.pm.ApplicationInfo app) { return new java.util.ArrayList<>(); }
+
+    /** One user (SmsApplication's lookup, on Settings' app battery page, iterated the shadow's null). */
+    @Implementation
+    protected java.util.List<android.content.pm.ResolveInfo> queryBroadcastReceiversAsUser(android.content.Intent intent, int flags, android.os.UserHandle user) {
+        return queryBroadcastReceivers(intent, flags);
+    }
 
     /** The installed packages with their signatures as getPackageInfo has them (Robolectric's list skips it; F-Droid's update check refused a package without signers). */
     @Implementation

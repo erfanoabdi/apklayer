@@ -1,0 +1,61 @@
+// One instance's page, opened from the Instances list: the first run's optional apps (the Apps page's add-ons: microG or Google Play, F-Droid)
+// and the wipe of its data. It shows the selected instance.
+import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, IconButton, TonalButton } from "@material";
+import { Backend, AppIcons } from "backend.slint";
+import { Heading } from "widgets.slint";
+import { AddonsSection } from "addons.slint";
+
+component Note inherits VerticalLayout {
+    in property <string> text;
+    padding-left: MaterialStyleMetrics.padding_8;
+    padding-right: MaterialStyleMetrics.padding_8;
+    MaterialText { text: root.text; wrap: word-wrap; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant; }
+}
+
+export component InstancePage {
+    callback confirm(kind: string, target: string);
+    callback back();
+
+    scroll := ScrollView {
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+        viewport-width: self.visible_width;
+        viewport-y: -Backend.scroll-y;
+        HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                width: min(640px, scroll.visible_width);
+                padding: MaterialStyleMetrics.padding_8;
+                spacing: MaterialStyleMetrics.spacing_8;
+                alignment: start;
+                HorizontalLayout {
+                    spacing: MaterialStyleMetrics.spacing_8;
+                    VerticalLayout { alignment: center; horizontal-stretch: 0; IconButton { icon: AppIcons.back; tooltip: "Back"; clicked => { root.back(); } } }
+                    MaterialText {
+                        text: "Instance " + Backend.instance;
+                        style: MaterialTypography.title_large;
+                        color: MaterialPalette.on_surface;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                        horizontal-alignment: left;
+                        vertical-alignment: center;
+                    }
+                }
+                // add-ons are installed apps, which every instance has: said here, on a page about one instance
+                Note { text: "Choose Google's services and the app store. Installed apps are the same in every instance."; }
+                AddonsSection { confirm(k, t) => { root.confirm(k, t); } }
+                HorizontalLayout { padding-left: MaterialStyleMetrics.padding_8; Heading { text: "Data"; } }
+                Note { text: "If something goes wrong: delete everything this instance has saved. Installed apps stay."; }
+                HorizontalLayout {
+                    alignment: start;
+                    padding-left: MaterialStyleMetrics.padding_8;
+                    TonalButton {
+                        text: "Wipe data…";
+                        icon: AppIcons.delete;
+                        enabled: !Backend.busy && Backend.addon-running == "";
+                        clicked => { root.confirm("wipe-instance", Backend.instance); }
+                    }
+                }
+            }
+        }
+    }
+}
