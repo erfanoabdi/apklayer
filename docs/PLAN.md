@@ -48,6 +48,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - `~/.cache/apklayer/cds/*.aotconf.*` of an ended training of another key stay (1 GB seen).
 - UT smoothness (haydn, 2026-12-22): a few percent of scrolled frames a refresh late; F-Droid screen changes stall 100-280 ms (main thread + C1); SurfaceFlinger composites every frame (~20 % of a core); HWUI FrameMetrics never arrive (`-Dapklayer.perf`); Lipstick unchecked with the new vsync source.
 
+- Settings (2026-12-23): System draws, then crashes (no `system_update` service: SystemUpdateManagerExt NPE); Privacy stops answering the main thread; Battery says "Problem reading the battery meter". Pages below the ones listed in CHANGELOG are not walked.
+
 ## Checks still to run
 - AV1 through VA (needs a GPU with AV1 decode: Intel Arc/Xe, RDNA2+; the MacBook UHD 630 and Navi 14 have none) or the dav1ddec GStreamer element (Ubuntu 26.04 ships none: not in plugins-bad/good/libav; only gst-plugins-rs gst-plugin-dav1d, unpackaged, needs cargo build; only aom av1dec exists, not accepted by codec.c; unverified).
 - Game A/B for berberis 0304 and 0306.

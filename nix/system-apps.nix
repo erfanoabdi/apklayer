@@ -22,6 +22,9 @@
     "ExternalStorageProvider"
     "TelephonyProvider"
     "DocumentsUI"
+    "LineageSettingsProvider"
+    "LineageParts"
+    "Settings"
   ];
 in
   writeShellApplication {
