@@ -26,10 +26,14 @@ component AppDetail {
     callback back();
     callback confirm(kind: string, target: string);
     property <string> section: "General";
-    property <[string]> tabs: Backend.app-config.length > 0 ? ["General", "Display", "Upscale", "Perms", "Info", "Config"] : ["General", "Display", "Upscale", "Perms", "Info"];
+    property <bool> graphics: Backend.render-per-app;  // off (the Graphics tab): the instance's render scale, upscaling and frame generation only
+    property <[string]> tabs: root.graphics ? (Backend.app-config.length > 0 ? ["General", "Display", "Upscale", "Perms", "Info", "Config"] : ["General", "Display", "Upscale", "Perms", "Info"])
+                                            : (Backend.app-config.length > 0 ? ["General", "Display", "Perms", "Info", "Config"] : ["General", "Display", "Perms", "Info"]);
+    changed graphics => { if !root.graphics && root.section == "Upscale" { root.section = "General"; } }
     // the pane's width less the page padding (16 + 16) and the card padding (16 + 16)
     property <length> reserve: Metrics.short ? Metrics.content-width - body.width + 32px : 64px + (root.show-back ? 0px : 361px);
-    changed app => { root.section = "General"; }
+    property <string> package: root.app.package;  // a refresh replaces the entry: only another app goes back to the first tab
+    changed package => { root.section = "General"; }
     changed section => { pager.page = 0; }
     // paged like the lists: rows are 72, a settings card ~280, a setting of the Config tab ~220; the body is what the header and tabs leave
     // little height left (a turned phone, a small one): the cards drop their help text
@@ -37,7 +41,7 @@ component AppDetail {
     property <bool> rows: root.section == "Perms" || root.section == "Info";
     property <int> per-page: max(1, Math.floor((body.height - (root.section == "Config" ? (root.tight ? 0px : 70px) : root.rows ? 16px : 0px)) / (root.rows ? 72px : root.section == "Config" ? (root.tight ? 150px : 220px) : (root.tight ? 160px : 280px))));
     property <int> count: root.section == "Perms" ? Backend.app-permissions.length : root.section == "Info" ? Backend.app-info.length
-                        : root.section == "Config" ? Backend.app-config.length : root.section == "General" ? 0 : root.section == "Upscale" && root.tight ? 3 : 2;
+                        : root.section == "Config" ? Backend.app-config.length : root.section == "General" ? 0 : root.section == "Upscale" && root.tight ? 3 : root.section == "Display" && !root.graphics ? 1 : 2;
     function card(k: int) -> bool { k >= pager.first && k < pager.first + root.per-page; }
 
 holder := Rectangle {
@@ -171,10 +175,10 @@ Overlay {
                             chosen(v) => { Backend.set-setting("window-mode." + root.app.package, v); }
                         }
                     }
-                    if root.card(1) : SettingCard {
+                    if root.graphics && root.card(1) : SettingCard {
                         tight: root.tight;
                         title: "Render scale";
-                        help: "Share of the window's pixels the app renders: below 100% is faster, above is sharper. On the next start.";
+                        help: (Backend.app-render-scale-setting == "" ? "Follows the global scale" : "This app's own scale, instead of the global one") + " (\{Math.round(Backend.render-scale-pct)}%): the share of the window's pixels it renders. Move the slider to set its own. On the next start.";
                         MaterialText { text: Backend.app-resolution-text; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface; wrap: word-wrap; }
                         HorizontalLayout {
                             spacing: MaterialStyleMetrics.spacing_8;
@@ -191,7 +195,7 @@ Overlay {
                                 released(v) => { Backend.set-setting("render-scale." + root.app.package, "\{Math.round(v)}"); }
                             }
                             MaterialText { text: "\{Math.round(scale-slider.value)}%"; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; vertical-alignment: center; min-width: 52px; horizontal-alignment: right; }
-                            TonalButton { text: "Default"; enabled: !Backend.busy; clicked => { Backend.set-setting("render-scale." + root.app.package, ""); } }
+                            TonalButton { text: "Global"; enabled: !Backend.busy && Backend.app-render-scale-setting != ""; clicked => { Backend.set-setting("render-scale." + root.app.package, ""); } }
                         }
                     }
                 }
@@ -200,10 +204,10 @@ Overlay {
                     if root.card(0) : SettingCard {
                         tight: root.tight;
                         title: "Upscaling";
-                        help: "Sharpens a scaled picture instead of a soft stretch. On the next start.";
+                        help: "Sharpens a scaled picture instead of a soft stretch. Global: " + (Backend.render-filter-setting == "neural" ? "Neural" : Backend.render-filter-setting == "sgsr1" ? "SGSR 1" : "Off") + ". On the next start.";
                         ChoiceRow {
-                            labels: root.tight ? ["Off", "SGSR 1", "Neural"] : ["Off", "SGSR 1", "Neural (beta)"];
-                            values: ["off", "sgsr1", "neural"];
+                            labels: root.tight ? ["Global", "Off", "SGSR 1", "Neural"] : ["Global", "Off", "SGSR 1", "Neural (beta)"];
+                            values: ["", "off", "sgsr1", "neural"];
                             current: Backend.app-render-filter-setting;
                             enabled: !Backend.busy;
                             reserve: root.reserve;
@@ -214,10 +218,10 @@ Overlay {
                         if !root.tight : MaterialText { text: "Sharpness"; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; }
                         if !root.tight : VerticalLayout {
                         ChoiceRow {
-                            labels: root.tight ? ["Mid", "Off", "Low", "High"] : ["Medium", "Off", "Low", "High"];
-                            values: ["", "off", "low", "high"];
+                            labels: root.tight ? ["Global", "Off", "Low", "Mid", "High"] : ["Global", "Off", "Low", "Medium", "High"];
+                            values: ["", "off", "low", "medium", "high"];
                             current: Backend.app-render-sharpness-setting;
-                            enabled: !Backend.busy && Backend.app-render-filter-setting != "off";
+                            enabled: !Backend.busy && (Backend.app-render-filter-setting == "" ? Backend.render-filter-setting : Backend.app-render-filter-setting) != "off";
                             reserve: root.reserve;
                             cap: 1201px;
                             min-cell: root.tight ? 64px : 104px;
@@ -229,10 +233,10 @@ Overlay {
                         tight: root.tight;
                         title: "Sharpness";
                         ChoiceRow {
-                            labels: root.tight ? ["Mid", "Off", "Low", "High"] : ["Medium", "Off", "Low", "High"];
-                            values: ["", "off", "low", "high"];
+                            labels: root.tight ? ["Global", "Off", "Low", "Mid", "High"] : ["Global", "Off", "Low", "Medium", "High"];
+                            values: ["", "off", "low", "medium", "high"];
                             current: Backend.app-render-sharpness-setting;
-                            enabled: !Backend.busy && Backend.app-render-filter-setting != "off";
+                            enabled: !Backend.busy && (Backend.app-render-filter-setting == "" ? Backend.render-filter-setting : Backend.app-render-filter-setting) != "off";
                             reserve: root.reserve;
                             cap: 1201px;
                             min-cell: root.tight ? 64px : 104px;
@@ -242,10 +246,10 @@ Overlay {
                     if root.card(root.tight ? 2 : 1) : SettingCard {
                         tight: root.tight;
                         title: "Frame generation (beta)";
-                        help: "Adds in-between frames (at least 2, 4 or 6 pictures a frame; fewer where the screen or the GPU cannot keep up). About one frame more latency. On the next start.";
+                        help: "Adds in-between frames (at least 2, 4 or 6 pictures a frame; fewer where the screen or the GPU cannot keep up). About one frame more latency. Global: " + (Backend.framegen-setting == "off" ? "Off" : Backend.framegen-setting + "x") + ". On the next start.";
                         ChoiceRow {
-                            labels: ["Off", "2x", "4x", "6x"];
-                            values: ["off", "2", "4", "6"];
+                            labels: ["Global", "Off", "2x", "4x", "6x"];
+                            values: ["", "off", "2", "4", "6"];
                             current: Backend.app-framegen-setting;
                             enabled: !Backend.busy;
                             reserve: root.reserve;
