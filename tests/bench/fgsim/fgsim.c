@@ -153,7 +153,7 @@ int main(void)
     first_ms = env("SIM_FIRST", 4); other_ms = env("SIM_OTHER", 0.8); copy_ms = env("SIM_COPY", 0.3);
     load = env("SIM_LOAD", 1); load_at = env("SIM_LOAD_AT", 4); load_s = env("SIM_LOAD_S", 4); fail_at = (long)env("SIM_FAIL", 0);
     const char *mode = getenv("SIM_MODE") ? getenv("SIM_MODE") : "combat";
-    static struct window win; strcpy(win.title, "sim"); win.configured = 1; win.surface = (struct wl_surface *)&surf_dummy; win.w = 1280; win.h = 720;
+    static struct window win; strcpy(win.title, "sim"); win.configured = 1; win.surface = (struct wl_surface *)&surf_dummy; win.w = 1280; win.h = 720; win.plain_buf = -1;
     for (int i = 0; i < 16; i++) app_free[i] = 1;
     /* the game: content time c advances by its frame time; the frame arrives render ms after its content time */
     double c = 1e6, fps = 25, next_arr = 0, next_c = 0, next_vs = 1e6 + per;

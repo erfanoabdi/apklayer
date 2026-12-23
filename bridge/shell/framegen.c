@@ -64,7 +64,8 @@ static int framegen_n(void)
 
 static void give_back_app(struct window *w, int buf)
 {
-    if (buf >= 0) send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+    if (buf < 0 || buf == w->plain_buf) return;            /* on screen as it is too (the frame framegen started from): the compositor's release gives it back */
+    send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
 }
 
 /* a picture leaves framegen: an app buffer goes back to the app, an output slot back to the filter's ring */
@@ -627,6 +628,15 @@ int fgwin_frame(struct window *w, int buf)
     return 1;
 }
 
+/* framegen still needs app buffer buf (dmabuf.c: the compositor released it): it goes back when framegen is done with it */
+int fgwin_holds(const struct window *w, int buf)
+{
+    const struct fgwin *fg = w->fg;
+    if (!fg || fg->slots) return 0;
+    for (int i = 0; i < fg->nrel; i++) if (fg->rel[i] == buf) return 1;
+    return fg->pp == buf || fg->prev == buf || fg->cur == buf;
+}
+
 /* an app buffer the shell dropped (resize / rejected modifier): the caller releases it, so only clear our retention */
 void fgwin_forget(struct window *w, int buf)
 {
@@ -709,6 +719,7 @@ int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh) { (void
 int fgwin_frame(struct window *w, int buf) { (void)w; (void)buf; return 0; }
 int fgwin_upscales(const struct window *w) { (void)w; return 0; }
 void fgwin_forget(struct window *w, int buf) { (void)w; (void)buf; }
+int fgwin_holds(const struct window *w, int buf) { (void)w; (void)buf; return 0; }
 void fgwin_poll(struct window *w) { (void)w; }
 int fgwin_timeout(struct window *w) { (void)w; return -1; }
 int fgwin_idle_ms(const struct window *w) { (void)w; return -1; }

@@ -13,7 +13,7 @@ static void dbuf_release(void *data, struct wl_buffer *b)
     for (int i = 0; i < DBUF_MAX; i++)
         if (w->dbufs[i] == b) {
             if (w->plain_buf == i) w->plain_buf = -1;  /* no longer on screen as it is */
-            send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, i }, 2);
+            if (!fgwin_holds(w, i)) send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, i }, 2);
         }
 }
 static const struct wl_buffer_listener dbuf_listener = { dbuf_release };
@@ -75,6 +75,7 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
         for (int i = 0; i < nfds; i++)
             zwp_linux_buffer_params_v1_add(p, fds[i], i, (uint32_t)m[12 + i], (uint32_t)m[8 + i], (uint32_t)(modifier >> 32), (uint32_t)modifier);
         if (w->dbufs[buf]) wl_buffer_destroy(w->dbufs[buf]);
+        if (w->plain_buf == buf) w->plain_buf = -1;  /* the wl_buffer that was on screen: no release comes for it any more */
         if (m[3] > 0 && m[4] > 0 && (m[3] != w->w || m[4] != w->h)) {  /* the display changed size */
             /* the app's other buffers are of the old size and will not be shown again, yet the display sink keeps them acquired until their slots are replaced:
              * with the new buffers that passes its six ("max acquired buffer count reached: 7", the app then waits for ever: PGR going fullscreen). Given back now. */
