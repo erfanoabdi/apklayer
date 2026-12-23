@@ -14,6 +14,8 @@
 #define FG_DRAIN_MS 50        /* a cancelled draw: wait at most this for the GPU before its app buffers go back */
 #define FG_STRAY 8            /* callbacks in a row off the refresh grid before it starts anew */
 #define FG_LATE_WIN_MS 1000   /* the back-off looks at the pictures of so long at a time (fgc_backoff) */
+#define FG_RATE_MS 2000       /* the frame time the stride is picked from is smoothed over so long */
+#define FG_RATE_DIP 0.14      /* ... but follows at once a frame time shorter by more than this */
 #define FG_COARSE_MS 1000     /* a coarser stride is taken after so long of being asked for */
 #define FG_AHEAD_MAX 9        /* pictures drawn ahead: a pair's refreshes (4 at 30 fps on 120 Hz, 6 at 20 on 120 or 30 on 180, 9 at 20 on 180) */
 #define FG_Q (FG_AHEAD_MAX + 1)
@@ -52,6 +54,8 @@ struct fgwin {
     int gpu_none, gpu_fence_only;  /* fences without a timer result; 1: the driver gives none, the fence time is measured */
     int per_cnt;              /* refresh callbacks in a row that disagree with the rate in use (the switch waits for 64) */
     int stride_k;             /* the stride in use: stride_b, or the back-off's where that is larger */
+    double stride_r;          /* refreshes an app frame, smoothed, for the stride (fgc_pick_stride) */
+    int stride_far;           /* how many refreshes in a row the frame time was far below it */
     int stride_b, stride_new; /* the multiplier's stride, and how many refreshes in a row another one was asked for (fgc_pick_stride) */
     int back;                 /* the back-off: at least this many refreshes a picture (0, 1: none), while the GPU cannot draw them in time (fgc_backoff) */
     int due, due_late;        /* refreshes a picture was due for in this window, and those whose picture was late or never came */

@@ -219,13 +219,18 @@ void fgc_gpu_measure(struct fgwin *fg, double us)
  * The back-off (fgc_backoff) may ask for fewer pictures than n. */
 int fgc_pick_stride(struct fgwin *fg, double r)
 {
+    double raw = r;
+    fg->stride_far = r < fg->stride_r * (1 - FG_RATE_DIP) ? fg->stride_far + 1 : 0;
+    if (fg->stride_r <= 0 || fg->stride_far > 2 * r) { fg->stride_r = r; fg->stride_far = 0; }  /* the first, or a game really faster for two frames */
+    else fg->stride_r += (r - fg->stride_r) * fmin(1, fgc_period_us(fg) / (FG_RATE_MS * 1000.0));
+    if (fg->n == 2) r = fg->stride_r;  /* x2 only (x4 and x6 hardly change stride, and lose pictures in 18-30 fps combat): the median of 9 of an uneven game (10 %) wanders over the limits below: 20 changes in 100 s at 30 fps, x2, 240 Hz (fgsim) */
     int stride = (int)floor(r / fg->n + 0.1);
     if (stride < 1) stride = 1;
     if (stride < fg->stride_b && r / fg->n + 0.25 >= fg->stride_b) stride = fg->stride_b;  /* a short dip of the median */
     double wait = stride > fg->stride_b ? fmax(2 * r, FG_COARSE_MS * 1000.0 / fgc_period_us(fg)) : 2 * r;
     if (!fg->stride_b || stride == fg->stride_b || ++fg->stride_new > wait) { fg->stride_b = stride; fg->stride_new = 0; }
     fg->stride_k = fg->stride_b;
-    if (fg->back > fg->stride_b) fg->stride_k = (int)fmax(fg->stride_b, fmin(fg->back, floor(r / 2 + 0.1)));  /* never under two pictures a frame */
+    if (fg->back > fg->stride_b) fg->stride_k = (int)fmax(fg->stride_b, fmin(fg->back, floor(raw / 2 + 0.1)));  /* never under two pictures a frame */
     return fg->stride_k;
 }
 
