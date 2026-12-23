@@ -13,7 +13,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## Bugs
 - AIDL Codec2 vendors (mt6877, Android 15): no hardware codecs, `media` falls back to apklayer's. With the vintf fragment and `IComponentStore` forwarded, `c2.mtk.avc.decoder` is created but its frames never reach the Surface (black; error -38 without the poolmask), and the device's "software" store (AAC) is not found.
-- Droidian mt6877 (Volla Quintus): a cold start takes 25-40 s against 5 s warm: ~10 s between DocumentsUI's LauncherActivity finishing and FilesActivity starting while the boot-time system components start together.
+- Droidian mt6877 (Volla Quintus): a cold start of Files takes 25-40 s against 5 s warm: DocumentsUI blocks in `ProvidersCache.waitForFirstLoad` while every storage provider boots its own JVM (thread dumps, 2026-12-23).
 - Drag and drop: desktop -> app works; hover feedback (DRAG_LOCATION before the drop) and app -> desktop drags are not done.
 - X11: 150 % untried on a real 150 % desktop; hub dialogs without a requesting package still guess their owner. dialog parenting in mobile style is unchecked.
 - Shell HELLO is not verified: a client can name any package (also as the hub's dialog for another app).

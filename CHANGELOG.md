@@ -32,6 +32,7 @@
 - SurfaceFlinger aborted in Mali's driver: the property store dropped names over 63 bytes, and Mali requires 74-byte `ro.vendor.arm.egl.configs.*` ones (names now 128 bytes).
 - Gralloc 5 vendors: the device's AIDL allocator (host binder) and stable-C `mapper.<name>.so` are declared and found.
 - An early-access JDK ("25-ea") started no app; the JDK image is now patched from the device's own JDK (Droidian's build lacked a class the shipped patch names).
+- The shell's navigation bar asks the desktop portal for light or dark first, as Android does (phosh: portal dark, GNOME's key `default`: a light bar under the splash).
 - An AIDL Codec2 vendor no longer gets `media = device` by default: apps had no video decoder at all. apklayer's own store plays H.264 there (`PLAYER PASS`).
 - graphics = device: `eglinfo` is no longer probed (Droidian's segfaults, and a failed probe was repeated on every launch).
 - graphics = device: apps also read the device's other `ro.*` under apklayer's own (no serial numbers, boot state or renderer tuning).
