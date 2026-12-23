@@ -22,4 +22,6 @@ int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int 
 /* its pictures go back (made again by the next draw); the programs stay */
 void sflow_trim(struct sflow *f);
 GLuint sflow_static(struct sflow *f, long long ida, long long idb);  /* the static-content mask (a HUD) of the pair sflow_draw drew last, at the output size */
+GLuint sflow_static_before(struct sflow *f, long long ida);  /* the mask of the pair before, the one that ended on frame ida; 0: not kept */
+void sflow_motion(struct sflow *f, long long ida, long long idb, GLuint *mv, GLuint *gmv);  /* that pair's motion field and camera model (GLOB, sharpen_flow_enc.h) */
 #endif
