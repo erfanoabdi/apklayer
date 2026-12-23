@@ -117,6 +117,8 @@ private:
             if (changed) {
                 C2StreamPictureSizeInfo::output size(0u, width, height);
                 out.configUpdate.push_back(C2Param::Copy(size));
+                C2StreamCropRectInfo::output crop(0u, C2Rect(width, height));
+                out.configUpdate.push_back(C2Param::Copy(crop));
             }
         };
         if (last) fill(work);

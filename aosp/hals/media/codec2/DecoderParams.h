@@ -17,6 +17,12 @@ public:
             .withDefault(new C2StreamPictureSizeInfo::output(0u, 320, 240))
             .withFields({C2F(mSize, width).inRange(2, 4096), C2F(mSize, height).inRange(2, 4096)})
             .withSetter(SizeSetter).build());
+        // the output format's crop-left/top/right/bottom (ijkplayer, ExoPlayer read them: MediaFormat.getInteger throws on a missing key); the whole picture
+        addParameter(DefineParam(mCrop, C2_PARAMKEY_CROP_RECT)
+            .withDefault(new C2StreamCropRectInfo::output(0u, C2Rect(320, 240)))
+            .withFields({C2F(mCrop, width).inRange(2, 4096), C2F(mCrop, height).inRange(2, 4096),
+                C2F(mCrop, left).inRange(0, 4096), C2F(mCrop, top).inRange(0, 4096)})
+            .withSetter(CropSetter, mSize).build());
         if (info.type == DecoderInfo::VP9) {
             // AOSP C2SoftVpxDec profile/level vocabulary; 8-bit 4:2:0 only.
             addParameter(DefineParam(mProfile, C2_PARAMKEY_PROFILE_LEVEL)
@@ -87,6 +93,10 @@ private:
         C2R result = me.F(me.v.width).validatePossible(me.v.width);
         return result.plus(me.F(me.v.height).validatePossible(me.v.height));
     }
+    static C2R CropSetter(bool, C2P<C2StreamCropRectInfo::output>& me, const C2P<C2StreamPictureSizeInfo::output>& size) {
+        me.set().left = 0; me.set().top = 0; me.set().width = size.v.width; me.set().height = size.v.height;
+        return C2R::Ok();
+    }
     static C2R ProfileSetter(bool, C2P<C2StreamProfileLevelInfo::input>& me) {
         C2R result = me.F(me.v.profile).validatePossible(me.v.profile);
         return result.plus(me.F(me.v.level).validatePossible(me.v.level));
@@ -94,6 +104,7 @@ private:
     std::shared_ptr<C2PortActualDelayTuning::output> mDelay;
     const DecoderInfo& mInfo;
     std::shared_ptr<C2StreamPictureSizeInfo::output> mSize;
+    std::shared_ptr<C2StreamCropRectInfo::output> mCrop;
     std::shared_ptr<C2StreamProfileLevelInfo::input> mProfile;
     std::shared_ptr<C2StreamMaxBufferSizeInfo::input> mMaxInput;
     std::shared_ptr<C2StreamPixelFormatInfo::output> mPixelFormat;

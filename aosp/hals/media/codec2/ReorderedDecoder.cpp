@@ -190,6 +190,8 @@ class ReorderedDecoder final : public SimpleC2Component {
                 if (graphic.changed) {
                     C2StreamPictureSizeInfo::output size(0u, graphic.width, graphic.height);
                     out.configUpdate.push_back(C2Param::Copy(size));
+                    C2StreamCropRectInfo::output crop(0u, C2Rect(graphic.width, graphic.height));
+                    out.configUpdate.push_back(C2Param::Copy(crop));
                 }
             };
             if (intermediate) {
