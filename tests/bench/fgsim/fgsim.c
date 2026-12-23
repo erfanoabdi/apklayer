@@ -50,6 +50,7 @@ static long nd, npairs, ncopies, nunshown, ncommit, nlate, nmissed; static doubl
 struct cbk { const struct wl_callback_listener *l; void *data; int live, committed; };
 static struct cbk cbs[4096]; static int ncb;
 static long wakes;
+static double commit_t, latch_us, cb_late;  /* the last commit's time; SIM_LATCH, SIM_CB */
 static int commit_pending; static double pend_ct; static double iv_last, iv_sum, iv_sq; static long iv_n;  /* time between new pictures on screen */
 static int surf_dummy;
 uint32_t wl_proxy_get_version(struct wl_proxy *p) { (void)p; return 6; }
@@ -64,7 +65,7 @@ struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *p, uint32_t op, const s
     if (iface == &wl_callback_interface) {  /* wl_surface.frame */
         int i = ncb++ % 4096; cbs[i] = (struct cbk){ 0, 0, 1, 0 }; return (struct wl_proxy *)(long)(i + 1);
     }
-    if (op == 6) { commit_pending = 1; ncommit++; }  /* wl_surface.commit: the picture on screen again */
+    if (op == 6) { commit_pending = 1; commit_t = vt; ncommit++; }  /* wl_surface.commit: the picture on screen again */
     return NULL;
 }
 const struct wl_interface wl_callback_interface;
@@ -123,7 +124,7 @@ int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int 
 {
     (void)w; (void)fresh; (void)ow; (void)oh;
     if (shown_slot >= 0 && shown_slot != slot) slot_used[(int)shown_slot] = 0;
-    shown_slot = slot; slot_new[slot] = 0; ncommit++; commit_pending = 1; pend_ct = slot_ct[slot]; pend_pos = slot_pos[slot]; plain_next = -1;
+    shown_slot = slot; slot_new[slot] = 0; ncommit++; commit_pending = 1; commit_t = vt; pend_ct = slot_ct[slot]; pend_pos = slot_pos[slot]; plain_next = -1;
     return 0;
 }
 void sharpen_win_ep_add(int fd) { watched[fd - 1000] = 1; }
@@ -131,7 +132,7 @@ void sharpen_win_ep_del(int fd) { watched[fd - 1000] = 0; }
 void sharpen_win_trim(struct window *w) { (void)w; }
 int framegen_release(struct sharpen *s, int off) { (void)s; (void)off; return 0; }
 void sharpen_win_slot_unbind(struct window *w, int slot) { (void)w; (void)slot; }
-void window_dmabuf_attach(struct window *w, int buf, const int32_t *d) { (void)w; (void)d; commit_pending = 1; pend_ct = buf_ct[buf]; pend_pos = buf_pos[buf]; plain_next = buf; }
+void window_dmabuf_attach(struct window *w, int buf, const int32_t *d) { (void)w; (void)d; commit_pending = 1; commit_t = vt; pend_ct = buf_ct[buf]; pend_pos = buf_pos[buf]; plain_next = buf; }
 void window_output_px(const struct window *w, int lw, int lh, int *ow, int *oh) { (void)w; (void)lw; (void)lh; *ow = 1280; *oh = 720; }
 static int hz_mhz;
 int window_refresh_mhz(const struct window *w) { (void)w; return hz_mhz; }
@@ -146,6 +147,7 @@ int fgwin_timeout(struct window *w) __attribute__((weak));
 int main(void)
 {
     srand((unsigned)env("SIM_SEED", 1));
+    latch_us = 1000 * env("SIM_LATCH", 0); cb_late = env("SIM_CB", 0);
     still_p = env("SIM_STILL", 0);
     FILE *trace = getenv("SIM_TRACE") ? fopen(getenv("SIM_TRACE"), "w") : NULL;  /* the content's place on screen, per refresh */
     double hz = env("SIM_HZ", 120), per = 1e6 / hz, secs = env("SIM_SECS", 120);
@@ -169,6 +171,9 @@ int main(void)
         else { fps += 0.3 * gauss(); fps = fmin(30, fmax(18, fps)); dt = 1e6 / fps * exp(env("SIM_SIG", 0.18) * gauss()); \
                double u = rnd(); if (u < 0.03) dt += 30000 + 50000 * rnd(); else if (u < 0.033) dt += 300000; } \
         next_c = c + dt; next_arr = next_c + 1000 * (env("SIM_RENDER", 15) + env("SIM_RJ", burst ? 0 : 2) * fabs(gauss())); } while (0)
+    #define FIRE() do { int fire[64], nfi = 0; for (int i = 0; i < 4096 && nfi < 64; i++) if (cbs[i].live && cbs[i].l) fire[nfi++] = i; \
+                for (int k = 0; k < nfi; k++) { int i = fire[k]; if (!cbs[i].live) continue; cbs[i].live = 0; if (!k) wakes++; cbs[i].l->done(cbs[i].data, (struct wl_callback *)(long)(i + 1), 0); } } while (0)
+    double cb_t = 1e18;
     NEWFRAME();
     double shown_ct = 0, last_ct = -1, last_hitch = 0;
     int was_late = 0; long refreshes = 0, holds = 0, jumps = 0, nstep = 0; double jud = 0; double lats[200000]; int nl = 0;
@@ -179,17 +184,18 @@ int main(void)
         for (int i = fbase; i < nfence; i++) if (watched[i] && fdone[i] < fence_t) fence_t = fmax(vt, fdone[i]);  /* watched after it signalled: now */
         int to = fgwin_timeout ? fgwin_timeout(&win) : -1;  /* as sharpen_win_timeout hands it to poll */
         double wake_t = to < 0 ? 1e18 : vt + to * 1000.0;
-        double t = fmin(fmin(next_vs, wake_t), fmin(next_arr, fence_t));
+        double t = fmin(fmin(fmin(next_vs, wake_t), fmin(next_arr, fence_t)), cb_t);
         vt = t;
-        if (t != next_vs) wakes++;
-        if (t == next_arr) {
+        if (t != next_vs && t != cb_t) wakes++;
+        if (t == cb_t) { FIRE(); cb_t = 1e18; }
+        else if (t == next_arr) {
             int b = -1; for (int k = 0; k < bufs; k++) { int j = (buf + k) % bufs; if (app_free[j]) { b = j; break; } }
             if (b < 0 && burst) { next_arr = vt + 500; goto polled; }  /* the app waits for a buffer */
             if (next_c - c > 150000) last_hitch = next_arr;
             c = next_c;
             if (b < 0) { fprintf(stderr, "no free app buffer\n"); b = buf; }
             buf = (b + 1) % bufs; app_free[b] = 0; buf_ct[b] = c; buf_pos[b] = pos_of(c);
-            if (!fgwin_frame(&win, b)) { app_free[b] = 1; commit_pending = 1; pend_ct = c; pend_pos = buf_pos[b]; }
+            if (!fgwin_frame(&win, b)) { app_free[b] = 1; commit_pending = 1; commit_t = vt; pend_ct = c; pend_pos = buf_pos[b]; }
             if (b_c >= 0) BURST_END();  /* not shown before the next burst */
             if (burst && bi == bn) { b_c = c; b_arr = vt; }
             NEWFRAME();
@@ -198,12 +204,12 @@ int main(void)
             next_vs += per;
             if (pj > 0 && vt >= next_pj) { next_vs += per / 2; next_pj += pj; }  /* the display's phase jumps */
             if (win.fg && win.fg->late && !commit_pending) nmissed++;  /* a late picture that did not make its refresh either */
-            if (commit_pending) { shown_ct = pend_ct; shown_pos = pend_pos; commit_pending = 0;
+            if (commit_pending && commit_t <= vt - latch_us) { shown_ct = pend_ct; shown_pos = pend_pos; commit_pending = 0;
                 if (plain_on >= 0 && plain_on != plain_next) app_free[plain_on] = 1;
                 plain_on = plain_next;
                 if (b_c >= 0 && shown_ct == b_c) BURST_END();
-                int fire[64], nfi = 0; for (int i = 0; i < 4096 && nfi < 64; i++) if (cbs[i].live && cbs[i].l) fire[nfi++] = i;
-                for (int k = 0; k < nfi; k++) { int i = fire[k]; if (!cbs[i].live) continue; cbs[i].live = 0; if (!k) wakes++; cbs[i].l->done(cbs[i].data, (struct wl_callback *)(long)(i + 1), 0); }
+                cb_t = vt; if (cb_late > 0) cb_t += fmin(0.9 * per, 1000 * cb_late * fabs(gauss()));
+                if (cb_t <= vt) { FIRE(); cb_t = 1e18; }
             }
             if (vt > 3e6 && last_ct >= 0) {
                 refreshes++;

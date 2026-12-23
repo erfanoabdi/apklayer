@@ -21,7 +21,7 @@
  * done (a still, then a skip, at every app frame: fgsim 200 / 110 per 10 s at 30 fps on 120 Hz -> 0; Crossy Road on 60 Hz 60-76 -> 33-48).
  *
  * A frame that comes a little late must not hold the picture for a refresh (and then jump): the timeline runs a margin L behind the arrivals (4 x the
- * measured arrival jitter + 1 ms, at most two refreshes, followed smoothly: fgc_margin_us), and while the newest frame is not due yet the pair before it (pp,
+ * measured arrival jitter + 1 ms, or a picture's draw and half a refresh, at most three refreshes, followed smoothly: fgc_margin_us), and while the newest frame is not due yet the pair before it (pp,
  * prev) goes on. So three app buffers are held at most, and an app buffer goes back only when no queued draw reads it any more.
  *
  * Clocks (framegen_clock.c; us, CLOCK_MONOTONIC): the refresh grid is locked to the compositor's frame callbacks (a skipped refresh is recognised; an error
@@ -231,7 +231,7 @@ static void cancel_flight(struct fgwin *fg)
         if (fg->s) sharpen_slot_release(fg->s, fg->zq[i].slot);
     }
     fg->nz = 0;
-    fg->late = fg->asleep = 0;
+    fg->late = fg->asleep = 0; fg->wait_us = 0;
     if (fg->vs_us <= 0) fg->c_idx = -1;                    /* no callback came yet, so no grid: its number would keep every next picture back (plan) */
     flush_rel(fg, 1);
     fg->cycle_ms = 0;
@@ -402,7 +402,7 @@ static int commit_due(struct fgwin *fg, long long T)
     fg->shown = 1; fg->shown_a = p.a; fg->shown_b = p.b; fg->shown_t = p.t;
     fg->c_idx = fg->pic_idx = T;
     fgc_stats_motion(fg, p.pos, T);
-    fgc_stats_picture(fg, fgc_mono_us());
+    fgc_stats_picture(fg, fg->vs_us > 0 ? (long long)(fg->vs_us + (double)(T - fg->vs_n) * fgc_period_us(fg)) : fgc_mono_us());  /* its refresh: a commit's own time says nothing of the pace */
     return 1;
 }
 
@@ -417,18 +417,25 @@ static void step(struct fgwin *fg, long long now)
     double disp = fgc_next_display(fg, now, &T);
     if (fg->prev >= 0 && fg->ia_n >= FG_MIN_SAMPLES && fg->app_us > 0) {
         fgc_backoff(fg, fg->app_us / per);
-        for (long long k = fg->asleep && T - fg->c_idx < 32 ? T - fg->c_idx : 1; k > 0; k--) { fgc_margin_us(fg, per); fgc_pick_stride(fg, fg->app_us / per); }  /* once a refresh, those slept through too */
+        for (long long k = fg->wait_us ? 0 : fg->asleep && T - fg->c_idx < 32 ? T - fg->c_idx : 1; k > 0; k--) { fgc_margin_us(fg, per); fgc_pick_stride(fg, fg->app_us / per); }  /* once a refresh, those slept through too */
     }
-    fg->asleep = 0;
+    int waited = fg->wait_us != 0;
+    fg->asleep = 0; fg->wait_us = 0;
     fg->cycle_ms = now_ms();
     struct pick np = pick_at(fg, disp, fg->margin_s);
+    /* this refresh needs the next frame, which is due in time to be drawn for it: leave the refresh open (arrive steps again), at most until a picture of
+     * cur alone could still be drawn. Committed now, the frame's first picture had to wait a refresh, so the margin had to be one longer */
+    if (!waited && np.over && !fg->nq && fg->shown && T > fg->c_idx && T % (fg->stride_k > 0 ? fg->stride_k : 1) == 0 && !(fg->shown_a == fg->cur && fg->shown_b == fg->cur)) {
+        double end = disp - fgc_draw_us(fg) - fgc_slack_us(per) / 2;  /* half the slack: for a frame a little late */
+        if (end > (double)now + 500 && fg->arr_us + fg->app_us < end) { fg->wait_us = (long long)end; return; }
+    }
     if (fgc_debug() && np.over) fg->st_hold++;
     if (np.still) fg->idled = 1;                           /* the older frame stays up: no new picture is due this refresh */
     if (fg->pp >= 0 && np.a != fg->pp && np.b != fg->pp) { drop_app(fg, fg->pp); fg->pp = -1; }  /* the timeline has passed pp (back once no draw reads it) */
     plan(fg, now);
     if (fg->cur < 0) return;                               /* the plan stopped framegen */
     if (commit_due(fg, T)) { plan(fg, now); return; }
-    if (fg->nq && (fg->q[0].idx <= T || !fg->shown)) { fg->late = 1; if (fg->shown) { fg->due_late++; if (fgc_debug()) fg->st_miss++; } return; }  /* not drawn yet: its fence commits it */
+    if (fg->nq && (fg->q[0].idx <= T || !fg->shown)) { fg->late = 1; return; }  /* not drawn yet: its fence commits it */
     if (!fg->shown) return;                                /* nothing could be drawn yet: fgwin_poll tries again */
     if (!fg->nq && fg->shown_a == fg->cur && fg->shown_b == fg->cur) {  /* cur is on screen: idle until the next app frame */
         fg->cycle_ms = 0;
@@ -660,10 +667,12 @@ void fgwin_poll(struct window *w)
     }
     if (fg->late && fg->nq && fg->q[0].ready) {
         long long now = fgc_mono_us(), T;
-        fgc_next_display(fg, now, &T);
+        double disp = fgc_next_display(fg, now, &T), per = fgc_period_us(fg);
+        if (fg->shown && disp - (double)(T - fg->q[0].idx) * per - (double)now < fgc_slack_us(per)) { fg->due_late++; if (fgc_debug()) fg->st_miss++; }  /* done too late: in the slack, or past its refresh */
         if (T < fg->q[0].idx) T = fg->q[0].idx;            /* late: shown at the next refresh, whatever its number */
         if (commit_due(fg, T)) plan(fg, now);
     } else if (fg->asleep && fgc_mono_us() >= fgc_wake_us(fg)) step(fg, fgc_mono_us());
+    else if (fg->wait_us) { if (fgc_mono_us() >= fg->wait_us) step(fg, fgc_mono_us()); }  /* the frame did not come in time */
     else if (fg->cycle_ms && !fg->nq && !fg->cb && !fg->asleep) {  /* the late picture was dropped, or no slot was free: nothing else would wake us */
         long long c = fg->cycle_ms;
         fg->late = 0;
@@ -688,8 +697,8 @@ int fgwin_timeout(struct window *w)
     struct fgwin *fg = w->fg;
     if (!fg || !(fg->nq || fg->nz || fg->spb >= 0 || fg->cycle_ms)) return -1;
     if (fg->late && fg->nq && fg->q[0].ready) return 0;    /* drawn since the last poll (arrive's harvest took its fence out of the epoll): commit it now */
-    if (!fg->asleep) return 1000;
-    long long left = fgc_wake_us(fg) - fgc_mono_us();
+    if (!fg->asleep && !fg->wait_us) return 1000;
+    long long left = (fg->wait_us ? fg->wait_us : fgc_wake_us(fg)) - fgc_mono_us();
     return left <= 0 ? 0 : left > 999000 ? 1000 : (int)((left + 999) / 1000);
 }
 
