@@ -1,4 +1,6 @@
 #include "spare.h"
+
+#include "game_memory.h"
 #include "env.h"
 #include "run.h"
 #include "sandbox.h"
@@ -116,8 +118,8 @@ const char* const kKeyEnvPrefixes[] = {"APKLAYER_", "BIONIC_", "ANDROID_", "BERB
                                        "__GL", "__EGL", "__NV", "__VK", "EGL_", "VK_", "ANGLE_", "DRI_", "RADV_", "ANV_", "ZINK_", "TU_", "FD_", "PAN_", "LP_",
                                        "NV_", "GBM_", "PULSE_", "PIPEWIRE_", "GST_", "MALLOC_"};
 // What differs from launch to launch among those and the runtime never reads: the JOPTS (in argv, but the launch's own late ones), pipes of the
-// process that started the launch (the hub's ready pipe, a launch's started pipe)
-const std::set<std::string> kIgnoredEnv = {"APKLAYER_JOPTS", "APKLAYER_HUB_READY_FD", "APKLAYER_STARTED_FD"};
+// process that started the launch (the hub's ready pipe, a launch's started pipe), the launcher's own setting (cli/game_memory.h)
+const std::set<std::string> kIgnoredEnv = {"APKLAYER_JOPTS", "APKLAYER_HUB_READY_FD", "APKLAYER_STARTED_FD", "APKLAYER_GAME_MEMORY"};
 // APKLAYER_EXTRA_ETC (cli/env.cpp) is deliberately in the key: installing or removing Google's apps changes it, and that difference is what makes a
 // spare which loaded the old allowlists count as stale, so the next launch starts cold instead of serving a stale configuration.
 
@@ -232,6 +234,7 @@ void startAppSpare(const Layout& l, const Instance& inst, int afterFd, const std
 }
 
 void wakeAppSpare(const Layout& l, const Instance& inst) {
+    if (forwarded || gameRunning(inst)) return;  // told to stop (a game's launcher), or no spare beside a game
     int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;

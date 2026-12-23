@@ -4,6 +4,7 @@ app-spare holders alive after `stop <pkg>`): a launch that took the instance's s
 package name until it renamed itself: held certain with a SIGSTOPped spare), every `run` ends once its app is stopped, no holder outlives its launcher
 (apart from the instance's one idle spare), and a full `apklayer stop` then leaves no process of the instance. Python, not bash: the Sailfish phone has
 only busybox. `spare-race.py [PKG [CYCLES]]` (hello.input, 12) in the repo, or with APKLAYER=<the CLI of an installed package> anywhere (phones)."""
+import fcntl
 import os
 import signal
 import subprocess
@@ -64,6 +65,15 @@ def spare_log():
     except OSError: return ''
 
 
+def game_running():
+    """A game holds the instance's game.lock (cli/game_memory.cpp): no next spare is prepared until it ends."""
+    try:
+        with open(state / 'game.lock') as f: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError: return True
+    except OSError: pass
+    return False
+
+
 apk('stop')
 if procs(): fail('processes before the test: %s' % procs())
 os.environ['APKLAYER_JOPTS'] = SHORT
@@ -85,7 +95,7 @@ if not until(lambda: run.poll() is not None, 40): fail('stop %s did not end the 
 
 runs = []
 for i in range(cycles):
-    until(lambda: 'preloaded' in spare_log(), 30)  # the next spare, so that this launch takes it
+    until(lambda: 'preloaded' in spare_log() or game_running(), 30)  # the next spare, so that this launch takes it (none beside a game)
     run = subprocess.Popen([A, 'run', pkg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     runs.append(run)
     until(lambda: (state / ('run.%d' % run.pid)).exists() or run.poll() is not None, 20)  # recorded: it has its JVM (spare or cold)

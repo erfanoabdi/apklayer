@@ -45,7 +45,8 @@ public final class PreInstrument {
         Path out = Path.of(args[1]), partial = Path.of(args[1] + ".partial");
         AtomicInteger instrumented = new AtomicInteger(), kept = new AtomicInteger();
         try (JarFile in = new JarFile(args[0]);
-             JarOutputStream jar = new JarOutputStream(new BufferedOutputStream(Files.newOutputStream(partial), 1 << 20))) {
+             Counting written = new Counting(new BufferedOutputStream(Files.newOutputStream(partial), 1 << 20));
+             JarOutputStream jar = new JarOutputStream(written)) {
             ClassNodeProvider provider = new ClassNodeProvider() {
                 @Override
                 protected byte[] getClassBytes(String name) throws ClassNotFoundException { return classBytes(in, name); }
@@ -77,6 +78,8 @@ public final class PreInstrument {
                 copy.setCrc(crc.getValue());
                 return java.util.Map.entry(copy, bytes);
             }, made -> {
+                jar.closeEntry();
+                if (!made.getKey().getName().endsWith(".class")) align(made.getKey(), written.count);
                 jar.putNextEntry(made.getKey());
                 jar.write(made.getValue());
             });
@@ -84,6 +87,23 @@ public final class PreInstrument {
         Files.move(partial, out, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         System.out.printf("PreInstrument: %d classes instrumented, %d left as they are, %d shadow classes, %d delegators call their original directly, %d through invokedynamic, %.1f s -> %s%n",
                 instrumented.get(), kept.get(), shadows.shadowCount(), instrumentor.direct.get(), instrumentor.dynamic.get(), (System.nanoTime() - t0) / 1e9, out);
+    }
+
+    /**
+     * Pads an entry whose local header starts at offset so that its data starts at a multiple of 4, as zipalign does: AssetManager maps a stored, aligned
+     * resources.arsc from the file and copies any other to the heap, 20 MB of the framework's in every JVM.
+     */
+    private static void align(JarEntry entry, long offset) {
+        long data = offset + 30 + entry.getName().getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 4;
+        int padding = (int) (-data & 3);
+        entry.setExtra(java.util.Arrays.copyOf(new byte[] {0x35, (byte) 0xd9, (byte) padding, 0}, 4 + padding));  // field 0xd935: Android's alignment padding
+    }
+
+    private static final class Counting extends java.io.FilterOutputStream {
+        long count;
+        Counting(java.io.OutputStream out) { super(out); }
+        @Override public void write(int b) throws IOException { out.write(b); count++; }
+        @Override public void write(byte[] b, int off, int len) throws IOException { out.write(b, off, len); count += len; }
     }
 
     /** A class of the jar, else of the JDK (the hierarchy the instrumentor computes frames against). */
