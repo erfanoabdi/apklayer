@@ -56,6 +56,7 @@ public final class HostShadowProvider implements ShadowProvider {
                 Map.entry("android.drm.DrmManagerClient", ShadowHostDrmManagerClient.class.getName()),
                 Map.entry("android.app.StatsManager", ShadowHostStatsManager.class.getName()),
                 Map.entry("android.net.Network", ShadowHostNetwork.class.getName()),
+                Map.entry("android.net.wifi.WifiManager", ShadowHostWifiManager.class.getName()),
                 Map.entry("android.view.KeyEvent", ShadowHostKeyEvent.class.getName()),  // getDevice(): the device of the event's id (gamepads, docs/GAMEPAD.md)
                 Map.entry("android.view.MotionEvent", ShadowHostMotionEvent.class.getName()),
                 Map.entry("android.view.ViewRootImpl", ShadowHostViewRootImpl.class.getName()),  // pointer capture (HostMouse)
