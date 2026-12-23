@@ -96,6 +96,10 @@ void fgc_measure_refresh(struct fgwin *fg, long long now)
     }
 }
 
+/* how long before its refresh a picture must be committed: half a refresh, at least FG_SLACK_US, at most a whole one. A compositor takes the commits made up to
+ * about the next callback (KWin 6.3's virtual 60 Hz output: 94-100 % of those made up to 16 ms after one were on screen at the very next refresh) */
+double fgc_slack_us(double per) { return fmin(per, fmax(per / 2, FG_SLACK_US)); }
+
 /* a frame callback: the refresh grid follows it by an eighth of the error. One more than a third of a refresh off is a callback that came late or early (a busy
  * compositor), not another grid: that one goes on by itself, and starts anew only after FG_STRAY of them in a row (or after a second without one). Each new
  * start moved every coming refresh, so the queue was drawn again */
@@ -103,7 +107,9 @@ void fgc_lock_grid(struct fgwin *fg, long long now)
 {
     double per = fgc_period_us(fg);
     if (fg->vs_us > 0 && (double)now - fg->vs_us < 1e6) {
-        double k = floor(((double)now - fg->vs_us) / per + 0.5);  /* refreshes since the last grid point (more than one when one was skipped) */
+        /* refreshes since the last grid point (more than one when one was skipped). A callback half a refresh off is a late one, not an early one of the next
+         * refresh: early by at most half the slack. Taken for the next one, the refresh it still had time for went without a picture (KWin: a skip) */
+        double k = floor(((double)now - fg->vs_us) / per + fmin(0.5, fgc_slack_us(per) / 2 / per));
         double err = (double)now - (fg->vs_us + k * per);
         int stray = fabs(err) >= per / 3;
         fg->stray = stray ? fg->stray + 1 : 0;
@@ -143,6 +149,8 @@ void fgc_track(struct fgwin *fg, long long now)
     if (fg->arr_us > (double)now) fg->arr_us = (double)now;  /* never after the real arrival */
 }
 
+double fgc_draw_us(const struct fgwin *fg) { return fg->lat_us + 2.0 * fg->lat_dev + 500.0; }
+
 /* how far the timeline runs behind the smoothed arrivals: 4 x the mean arrival jitter + 1 ms, at least 0.5 ms, at most three refreshes and 0.6 of an app
  * frame (three pictures are held), followed smoothly (30% of the way a refresh up, 3% down: a margin that moves shifts the timeline). One refresh was
  * the cap before: Endfield on mp100 (30 fps, CPU-bound, uneven frames) held the picture ~12 times a second. Simulated 30 fps on 100 Hz, +-5 / +-8 ms
@@ -158,10 +166,10 @@ double fgc_margin_us(struct fgwin *fg, double per)
     static int latm = -1;
     if (latm < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_LATMARGIN"); latm = !(e && !strcmp(e, "0")); }
     if (latm && fg->lat_us > 0) {
-        /* a picture is committed at the callback of the refresh before the one that shows it, so its draw has the margin less one refresh: the margin is the draw
-         * (submit to done) plus two deviations plus that refresh. Navi 14 and UHD 630 (glbench 30 fps on 60 Hz, 1920x1080, first picture 13-15 ms): 275 late pictures
-         * a 10 s with the draw alone and 0.6 of a frame as the cap, 70-77 with this (margin 38-42 ms, ~20 ms more latency); the cap yields to it up to three refreshes */
-        double lt = fg->lat_us + 2.0 * fg->lat_dev + 500.0 + per;
+        /* the draw (submit to done) plus two deviations, and the slack its commit needs before the refresh: a frame may come, and its picture be done, after the
+         * callback of the refresh before (step waits for it, its fence commits it). Until 2026-12-23 a whole refresh stood here for the slack: 30 fps on 60 Hz
+         * 8 ms more latency (fgsim). The cap yields to it up to three refreshes */
+        double lt = fgc_draw_us(fg) + fgc_slack_us(per);
         tgt = fmax(tgt, lt);
         cap = fmax(cap, fmin(3.0 * per, lt));
     }

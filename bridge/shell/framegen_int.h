@@ -16,6 +16,7 @@
 #define FG_LATE_WIN_MS 1000   /* the back-off looks at the pictures of so long at a time (fgc_backoff) */
 #define FG_RATE_MS 2000       /* the frame time the stride is picked from is smoothed over so long */
 #define FG_RATE_DIP 0.14      /* ... but follows at once a frame time shorter by more than this */
+#define FG_SLACK_US 5000      /* a picture drawn after the callback is committed this long before the next one (fgc_slack_us) */
 #define FG_COARSE_MS 1000     /* a coarser stride is taken after so long of being asked for */
 #define FG_AHEAD_MAX 9        /* pictures drawn ahead: a pair's refreshes (4 at 30 fps on 120 Hz, 6 at 20 on 120 or 30 on 180, 9 at 20 on 180) */
 #define FG_Q (FG_AHEAD_MAX + 1)
@@ -81,6 +82,7 @@ struct fgwin {
     int late;                 /* a refresh came before its picture was drawn: commit it when its fence signals (fgwin_poll) */
     int idled;                /* no new picture was due: cur was on screen and nothing newer here, or a still pair held (fgc_backoff) */
     int asleep, slept;        /* no commit until the next picture's refresh: the main loop's timeout wakes us (fgc_wake_us); how often (fgc_may_sleep) */
+    long long wait_us;        /* the refresh needs a frame that is due before it: no commit until it is here, or until then (0: not waiting) */
     int no_stamp, tick;       /* the fences tell no signal time: a pair's first picture is watched; pictures drawn (FG_TIMED) */
     int depth;                /* pictures drawn ahead in use (the pacing line) */
     int still, still_run, still_skip;  /* nothing moves (two still pairs in a row); still pairs in a row; pairs since the last probe */
@@ -105,6 +107,8 @@ void fgc_measure_refresh(struct fgwin *fg, long long now);   /* a frame callback
 void fgc_lock_grid(struct fgwin *fg, long long now);         /* after it: the refresh grid */
 void fgc_track(struct fgwin *fg, long long now);             /* an app frame came at now */
 double fgc_margin_us(struct fgwin *fg, double per);          /* once a refresh */
+double fgc_slack_us(double per);                             /* a commit is made at least so long before its refresh */
+double fgc_draw_us(const struct fgwin *fg);                  /* what a pair's first picture takes at most, nearly always */
 int fgc_pick_stride(struct fgwin *fg, double r);             /* once a refresh */
 void fgc_backoff(struct fgwin *fg, double r);                /* once a step */
 double fgc_next_display(struct fgwin *fg, long long now, long long *idx);
