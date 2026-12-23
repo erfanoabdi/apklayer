@@ -282,3 +282,9 @@ int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int 
     glActiveTexture(GL_TEXTURE0);
     return 0;
 }
+
+GLuint sflow_static(struct sflow *f, long long ida, long long idb)
+{
+    for (int i = 0; i < 2; i++) if (f->c[i].ok && f->c[i].a == ida && f->c[i].b == idb) return f->c[i].sm.tex;
+    return 0;
+}

@@ -201,6 +201,9 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glUniform1i(glGetUniformLocation(s->zcas_prog, "tex2"), 1);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, ours ? sflow_static(s->flow, s->fg_ida, s->fg_idb) : 0);
+        glUniform1i(glGetUniformLocation(s->zcas_prog, "sm"), 2);
         glUniform2f(glGetUniformLocation(s->zcas_prog, "px2"), 1.0f / (float)o->w, 1.0f / (float)o->h);
         glUniform1f(glGetUniformLocation(s->zcas_prog, "w2"), ours ? hyb : 0.0f);
         glActiveTexture(GL_TEXTURE0);

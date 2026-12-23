@@ -37,13 +37,22 @@
 /* ZeroFG's picture sharpened (apklayer patch): AMD FidelityFX CAS at its lightest (peak -1/8, no scaling: px is the picture's own texel, the bilinear tap at the
  * output's uv scales), mixed back by amt. ZeroFG's pictures keep 0.76-0.78 of the real frames' detail (mean |Laplacian| on 1080p60 game recordings), ours 0.92;
  * amt 0.6 brings it to 0.94-0.95 (CHANGELOG 2026-12-09). The hybrid (w2 > 0): each tap is mix(ZeroFG's, our motion pass's picture in tex2, w2) first, the
- * two engines' errors are independent enough that their average beats either (Xiph game footage, CHANGELOG 2026-12-09) */
+ * two engines' errors are independent enough that their average beats either (Xiph game footage, CHANGELOG 2026-12-09).
+ * w2 is the weight where the two pictures agree. Where they differ, the average would show both at once: there it goes to ZeroFG's, except on static content
+ * (sm, the motion pass's mask: a HUD), which stays at w2 or goes to ours */
 static const char *FS_ZCAS =
     "precision highp float;\n"
-    "uniform sampler2D tex; uniform sampler2D tex2; uniform vec2 px; uniform vec2 px2; uniform float amt; uniform float w2; varying vec2 uv;\n"
-    "vec3 T(float x, float y) { vec3 z = texture2D(tex, uv + vec2(x, y) * px).rgb; return w2 > 0.0 ? mix(z, texture2D(tex2, uv + vec2(x, y) * px2).rgb, w2) : z; }\n"
+    "uniform sampler2D tex; uniform sampler2D tex2; uniform sampler2D sm; uniform vec2 px; uniform vec2 px2; uniform float amt; uniform float w2; varying vec2 uv; float w0;\n"
+    "vec3 T(float x, float y) { vec3 z = texture2D(tex, uv + vec2(x, y) * px).rgb; return w0 > 0.0 ? mix(z, texture2D(tex2, uv + vec2(x, y) * px2).rgb, w0) : z; }\n"
     "void main() {\n"
-    "  vec3 a = T(-1.0, -1.0), b = T(0.0, -1.0), c = T(1.0, -1.0), d = T(-1.0, 0.0), e = T(0.0, 0.0), f = T(1.0, 0.0), g = T(-1.0, 1.0), h = T(0.0, 1.0), i = T(1.0, 1.0);\n"
+    "  w0 = w2;\n"
+    "  if (w2 > 0.0) { float k = smoothstep(0.1, 0.275, dot(abs(texture2D(tex, uv).rgb - texture2D(tex2, uv).rgb), vec3(1.0 / 3.0)));\n"  /* the two disagree: one of them, not a double image: ZeroFG's, on static content (a HUD) ours */
+    "    if (k > 0.0) { float m0 = texture2D(sm, uv).r, m = m0;\n"
+    "      for (int i = 0; i < 12; i++) { float a = float(i) * 2.4; m += texture2D(sm, uv + sqrt((float(i) + 0.5) / 12.0) * 10.0 * vec2(cos(a), sin(a)) * px2).r; }\n"  /* a lone marked pixel in the moving world is no HUD */
+    "      m /= 13.0; w0 = mix(w2, w2 * smoothstep(0.1, 0.35, m) + (1.0 - w2) * smoothstep(0.25, 0.5, m) * m0, k); } }\n"
+    "  vec3 e = T(0.0, 0.0);\n"
+    "  if (amt <= 0.0) { gl_FragColor = vec4(e, 1.0); return; }\n"
+    "  vec3 a = T(-1.0, -1.0), b = T(0.0, -1.0), c = T(1.0, -1.0), d = T(-1.0, 0.0), f = T(1.0, 0.0), g = T(-1.0, 1.0), h = T(0.0, 1.0), i = T(1.0, 1.0);\n"
     "  vec3 mn = min(min(min(d, e), min(f, b)), h), mx = max(max(max(d, e), max(f, b)), h);\n"
     "  mn += min(mn, min(min(a, c), min(g, i))); mx += max(mx, max(max(a, c), max(g, i)));\n"
     "  vec3 w = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-5)), 0.0, 1.0)) * -0.125;\n"
