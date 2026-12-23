@@ -50,6 +50,9 @@ public final class Main extends Activity {
                 long asked = System.nanoTime();
                 Object tethering = ConnectivityManager.class.getMethod("isTetheringSupported").invoke(cm);
                 System.out.println("[dev] tethering supported=" + tethering + " in " + (System.nanoTime() - asked) / 1_000_000 + " ms");
+                // and it waits for the listener's "started" before answering what is tetherable (Settings' search index asks on a binder thread: it hung)
+                try { System.out.println("[dev] tethering wifi regexs=" + ((String[]) ConnectivityManager.class.getMethod("getTetherableWifiRegexs").invoke(cm)).length); }
+                catch (java.lang.reflect.InvocationTargetException refused) { System.out.println("[dev] tethering wifi regexs=" + refused.getCause()); }
                 LocationManager lm = getSystemService(LocationManager.class);
                 System.out.println("[dev] location enabled=" + lm.isLocationEnabled() + " gps=" + lm.isProviderEnabled(LocationManager.GPS_PROVIDER) + " network=" + lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER));
                 System.out.println("[dev] PASS");

@@ -32,9 +32,25 @@ Thirteen branches merged (fg-freeze, leaks, harness, latency, late, rates, nativ
 - Tests after merging (RTX 5060 Ti): full build, `sharpen.py`, `evalfilter.py --check`, `sharpen-win`, `shimmer.py`, `ghost.py` pass or run; fgsim old against new: steady 30/45/60 fps on 60/120/144/180 Hz, x2 and x4, identical (24 cases); combat, 5 seeds on each, identical in 18 of 20, the other two are the false back-offs. With the still pictures' fix after that: 32 cases without still phases (steady, combat, burst, overload; 60 to 180 Hz) identical to before it, no back-off in 14 with them.
 - Not run: a real game, the shell in a real window or on a real screen, any other GPU, the VM groups, neural's switch to SGSR 1 when it is too slow, a timing comparison of the merged build. `window-mode` does not start on this PC ("unexpected PLT reloc type"), before the change either.
 
+## 2026-12-23: release 0.5.26 prepared
+- Droidian phone, built 0.5.26 deb + bundle: Settings search (tap on a result raises the window), video, both cameras pass; apklayer data moved to /userdata.
+- runtime=0.5.26 (prebuilts 74cb3b56: Settings, SettingsIntelligence, flag storage, current Android libraries); meson version 0.5.26.
+
+## 2026-12-23: Settings search (SettingsIntelligence as a hidden system app)
+- APK from the server's existing out-haydn build (no new build). Its privapp-permissions XML is in `bridge/native/android-root` (READ_SEARCH_INDEXABLES).
+- Fixed: the search index stayed empty, TetheringManager waited for ever for an "onCallbackStarted" (in Settings' provider, on a binder thread).
+- Fixed: a tapped result crashed, `Activity.getLaunchedFromPackage` was not implemented (the hub now records who started an activity).
+- Fixed: a start the hub delivers to a running app now asks to raise its window (it stayed behind the caller's). Under headless sway with scripted input the window is only marked urgent; not seen with a real tap.
+- UTM, own tree: "dark" gives results, "Dark theme" opens Display. `tests/run activities devices pendingintents` PASS.
+
+## 2026-12-23: hardware video with an AIDL Codec2 vendor (Droidian mt6877)
+- Black picture: MediaTek's libgpu_aux (in SurfaceFlinger, sampling the decoder's buffers) asks for `vendor.mediatek.hardware.mms.IMms/default`; only the HIDL name was forwarded, so it waited forever. The AIDL name is forwarded where the vendor declares it.
+- `media` = device no longer refused for an AIDL Codec2: the store is forwarded and declared (with the "software" store) in the instance's VINTF.
+- Phone: red H.264 on screen through c2.mtk.avc.decoder (3 runs, one after a stop mid-decode), DEVICE PASS (H.264 encode/decode, AAC), software decoding still red.
+
 ## 2026-12-23: Render scale, upscaling, sharpness and frame generation for the whole instance in the manager
-- The manager's Properties page has a Graphics tab: the four settings for every app of the instance (the CLI had them: `settings set render-scale|render-filter|render-sharpness|framegen`). With the per-app settings on, an app's own setting comes first: its Display and Upscale tabs have "Global" (nothing stored for the app), which names the global value. An app's stored `off` stays off when the global one is on.
-- An app's own value counts only with the per-app settings on (Graphics tab, or `settings set render-per-app on`). Off is the default (owner): every app uses the global values; values stored for an app earlier are kept, not used and not offered until it is on.
+- The manager's Properties page has a Graphics tab: the four settings for every app of the instance (the CLI had them: `settings set render-scale|render-filter|render-sharpness|framegen`). With the app's switch on, its own setting comes first: its Display and Upscale tabs have "Global" (nothing stored for the app), which names the global value. An app's stored `off` stays off when the global one is on.
+- An app's own values count only with its switch "Own graphics settings" on (its General tab, or `settings set render-own.<package> on`). Off is the default (owner): the app uses the global values; values stored for it earlier are kept, not used and not offered until it is on.
 - FSR 1 is not offered any more in the manager (removed: the entry above).
 - Fixed: a changed setting threw the app's page back to its General tab (any refresh did).
 - Tests (x86_64): UiBench in a virtual kwin with global values only and with its own over them (the display process gets 50 %/sgsr1/high/2x and 150 %/neural/medium/off); the manager's scripted input sets and clears an app's value; unit tests updater and downloads. Not run: the backend unit test (it uninstalls UiBench, shared by the instances), the VM groups.
@@ -51,6 +67,9 @@ Thirteen branches merged (fg-freeze, leaks, harness, latency, late, rates, nativ
 
 ## 2026-12-23: Screen saver off
 - Settings' Display page read "On / null": there is no screen saver to name. `screensaver_enabled` is 0. Droidian: six main pages opened, no crash.
+
+## 2026-12-23: Droidian cold start with the AOT cache
+- `~/.cache/apklayer` linked to `/userdata/apklayer/cache` by hand on the test phone (218 GB free; the 7.9 GB root had no room to train): cache trained in 70 s, hello.system cold 10.6-11.2 s (13.4-16.6 s without).
 
 ## 2026-12-23: AOT recording no longer fills a small disk
 - Droidian mt6877 (7.9 GB root): seven recording spares left 780 MB of configurations and the disk at 100%. Spares record only with 1.5 GB free.

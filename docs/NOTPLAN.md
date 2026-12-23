@@ -20,3 +20,4 @@ Parked by the owner's decision (moved from PLAN.md, 2026-11-17):
 - Several phone instances as a product; a JRE for the Ubuntu Touch deb.
 - Confirm `sandbox` (runms 60000) and `window-geometry` under two parallel groups on a real 4-CPU host (only simulated with busy loops).
 - Game controllers (`docs/GAMEPAD.md`, group `gamepad`, tested with a uinput pad only): needs a real pad: udev permissions (uaccess/`input` group and the retry when they change), a real DS4/DualSense/Xbox pad over USB and Bluetooth (axis layout, rumble motors), Halium phones; limits: events go only to the focused window's app, no gyro/touchpad/LED/battery, one vibrator id per pad.
+- Settings permissions (owner, 2026-12-23: not to be done): no permission controller, so App info says "No permissions requested" and Default apps does nothing.

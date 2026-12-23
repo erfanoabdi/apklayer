@@ -200,11 +200,14 @@ public:
         appSharp_.clear();  // render-sharpness.<package>
         for (const auto& r : s.settings) if (field(r, 0).rfind("render-sharpness.", 0) == 0) appSharp_[field(r, 0).substr(17)] = field(r, 1);
         b.set_app_render_sharpness_setting(slint::SharedString(appSharp_[current_]));
-        for (const char* key : {"render-scale", "render-filter", "render-sharpness", "framegen", "render-per-app"}) {  // the Graphics tab: every app without a value of its own
+        for (const char* key : {"render-scale", "render-filter", "render-sharpness", "framegen"}) {  // the Graphics tab: every app without a value of its own
             std::string value;
             for (const auto& r : s.settings) if (field(r, 0) == key) value = field(r, 1);
             showGraphics(key, value);
         }
+        appOwn_.clear();  // render-own.<package>
+        for (const auto& r : s.settings) if (field(r, 0).rfind("render-own.", 0) == 0) appOwn_[field(r, 0).substr(11)] = field(r, 1);
+        b.set_app_render_own(appOwn_[current_] == "on");
         appFramegen_.clear();  // framegen.<package>
         for (const auto& r : s.settings) if (field(r, 0).rfind("framegen.", 0) == 0) appFramegen_[field(r, 0).substr(9)] = field(r, 1);
         b.set_app_framegen_setting(slint::SharedString(ownName(framegenName, appFramegen_[current_])));
@@ -267,6 +270,7 @@ public:
     std::map<std::string, std::string> appFilters_;  // render-filter.<package>
     std::map<std::string, std::string> appSharp_;    // render-sharpness.<package>
     std::map<std::string, std::string> appFramegen_; // framegen.<package> ("" the instance's, "off", "2"/"4"/"6"; an old "3"/"max" is shown as "4")
+    std::map<std::string, std::string> appOwn_;      // render-own.<package> ("on": the app's own values above are used)
     int globalScale_ = 100;  // the instance's render-scale
     std::map<std::string, std::pair<int, int>> windowPx_;  // the app's window pixels at its last start (`app <package> resolution`)
     std::function<void()> applied;  // the screenshot mode's event: a refresh begun after the scripted input reached the window
@@ -423,7 +427,6 @@ private:
             showResolution();
         } else if (key == "render-filter") b.set_render_filter_setting(slint::SharedString(filterName(value)));
         else if (key == "render-sharpness") b.set_render_sharpness_setting(slint::SharedString(value == "medium" ? "" : value));
-        else if (key == "render-per-app") b.set_render_per_app(value == "on");
         else if (key == "framegen") b.set_framegen_setting(slint::SharedString(framegenName(value)));
     }
 
@@ -631,6 +634,7 @@ private:
             b.set_app_render_filter_setting(slint::SharedString(ownName(filterName, appFilters_[current_])));
             b.set_app_render_sharpness_setting(slint::SharedString(appSharp_[current_]));
             b.set_app_framegen_setting(slint::SharedString(ownName(framegenName, appFramegen_[current_])));
+            b.set_app_render_own(appOwn_[current_] == "on");
             showDetail({});
             later([cli = cli_, p = current_] { return loadDetail(cli, p); }, [this, p = current_](const Detail& d) {
                 if (p != current_) return;
@@ -720,6 +724,7 @@ private:
             if (std::string(k).rfind("render-filter.", 0) == 0) { appFilters_[std::string(k).substr(14)] = std::string(v); ui_->global<Backend>().set_app_render_filter_setting(v); }
             if (std::string(k).rfind("render-sharpness.", 0) == 0) { appSharp_[std::string(k).substr(17)] = std::string(v); ui_->global<Backend>().set_app_render_sharpness_setting(v); }
             if (std::string(k).rfind("framegen.", 0) == 0) { appFramegen_[std::string(k).substr(9)] = std::string(v); ui_->global<Backend>().set_app_framegen_setting(v); }
+            if (std::string(k).rfind("render-own.", 0) == 0) { appOwn_[std::string(k).substr(11)] = std::string(v); ui_->global<Backend>().set_app_render_own(v == "on"); }
             if (std::string(k).rfind("render-scale.", 0) == 0) { appScales_[std::string(k).substr(13)] = std::string(v); ui_->global<Backend>().set_app_render_scale_setting(v); showResolution(); }
             showGraphics(std::string(k), std::string(v));
             if (v.empty()) action("Saving", {"settings", "unset", std::string(k)});

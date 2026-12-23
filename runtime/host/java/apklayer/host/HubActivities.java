@@ -43,7 +43,8 @@ final class HubActivities {
         if (info == null) return false;
         if (blocked(caller, info)) return true;  // answered with the "not available while driving" screen
         providers.grantFromIntent(caller, intent, info.packageName);
-        Intent resolved = new Intent(intent).setComponent(new ComponentName(info.packageName, info.name));
+        Intent resolved = new Intent(intent).setComponent(new ComponentName(info.packageName, info.name))
+                .putExtra(HubActivityClient.LAUNCHED_FROM, caller.name());  // always the hub's word, never the sender's
         String key = HubDirectory.key(info.packageName, HostProcessName.of(info));  // android:process: a window process of its own
         HubDirectory.Peer target = directory.windowPeer(key);
         if (target != null) {

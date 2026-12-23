@@ -9,6 +9,18 @@ import org.robolectric.shadows.ShadowActivity;
 @Implements(value = android.app.Activity.class, isInAndroidSdk = false)
 public class ShadowHostActivity extends ShadowActivity {
     @RealObject private android.app.Activity real;
+    String launchedFrom;
+    /** ActivityClient answers nothing here (SearchResultTrampoline threw on the null). As ActivityClientController: a system app sees its launcher, others only
+     *  themselves. shortcut: ActivityOptions.setShareIdentityEnabled is not carried, so a normal app never sees another one; carry it when an app needs that. */
+    @Implementation protected String getLaunchedFromPackage() {
+        boolean system = (real.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0;
+        return system || real.getPackageName().equals(launchedFrom) ? launchedFrom : null;
+    }
+    @Implementation protected int getLaunchedFromUid() {
+        String from = getLaunchedFromPackage();
+        try { return from == null ? -1 : real.getPackageManager().getPackageUid(from, 0); }
+        catch (android.content.pm.PackageManager.NameNotFoundException unknown) { return -1; }
+    }
     /** startActivityIfNeeded starts the activity (AnkiDroid's launcher trampoline): Robolectric's version records nothing. */
     @Implementation protected boolean startActivityIfNeeded(android.content.Intent intent, int requestCode) {
         if (requestCode >= 0) real.startActivityForResult(intent, requestCode); else real.startActivity(intent);

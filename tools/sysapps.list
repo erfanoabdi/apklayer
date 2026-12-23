@@ -12,6 +12,8 @@ com.android.documentsui	system/priv-app/DocumentsUI/DocumentsUI.apk
 com.android.settings	system/system_ext/priv-app/Settings/Settings.apk
 org.lineageos.lineageparts	system/system_ext/priv-app/LineageParts/LineageParts.apk
 org.lineageos.lineagesettings	system/system_ext/priv-app/LineageSettingsProvider/LineageSettingsProvider.apk
+# Settings' search bar and results (hidden without it); in handheld_product, like Settings not in the gsi outputs until built: m SettingsIntelligence
+com.android.settings.intelligence	system/product/priv-app/SettingsIntelligence/SettingsIntelligence.apk
 com.android.providers.media.module	apex/com.android.mediaprovider/priv-app/MediaProvider*/MediaProvider.apk
 com.android.webview	-
 org.apklayer.tts	-

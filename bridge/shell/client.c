@@ -251,7 +251,7 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
         if (len >= 4) window_gamemode(v[0]);
         break;
     case MSG_ACTIVATE:
-        activate_message(p, len);
+        activate_message(c, p, len);
         break;
     case MSG_TEST_INPUT:
         test_input(c, p, len);

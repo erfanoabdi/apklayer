@@ -470,7 +470,7 @@ void gamepad_client_hello(struct client *c);
 void gamepad_pollfds(struct pollfd *p);
 void gamepad_dispatch(struct pollfd *p);
 void gamepad_rumble(const int32_t *v, uint32_t len);
-void activate_message(const uint8_t *p, uint32_t len);  /* activation.c */
+void activate_message(struct client *c, const uint8_t *p, uint32_t len);  /* activation.c */
 extern struct xdg_activation_v1 *activation;  /* activation.c */
 extern struct zxdg_decoration_manager_v1 *deco_mgr;  /* decoration.c */
 void decoration_create(struct window *w);

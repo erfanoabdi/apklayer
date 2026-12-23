@@ -26,7 +26,7 @@ component AppDetail {
     callback back();
     callback confirm(kind: string, target: string);
     property <string> section: "General";
-    property <bool> graphics: Backend.render-per-app;  // off (the Graphics tab): the instance's render scale, upscaling and frame generation only
+    property <bool> graphics: Backend.app-render-own;  // off: the instance's render scale, upscaling and frame generation (the Graphics tab of Properties)
     property <[string]> tabs: root.graphics ? (Backend.app-config.length > 0 ? ["General", "Display", "Upscale", "Perms", "Info", "Config"] : ["General", "Display", "Upscale", "Perms", "Info"])
                                             : (Backend.app-config.length > 0 ? ["General", "Display", "Perms", "Info", "Config"] : ["General", "Display", "Perms", "Info"]);
     changed graphics => { if !root.graphics && root.section == "Upscale" { root.section = "General"; } }
@@ -41,7 +41,7 @@ component AppDetail {
     property <bool> rows: root.section == "Perms" || root.section == "Info";
     property <int> per-page: max(1, Math.floor((body.height - (root.section == "Config" ? (root.tight ? 0px : 70px) : root.rows ? 16px : 0px)) / (root.rows ? 72px : root.section == "Config" ? (root.tight ? 150px : 220px) : (root.tight ? 160px : 280px))));
     property <int> count: root.section == "Perms" ? Backend.app-permissions.length : root.section == "Info" ? Backend.app-info.length
-                        : root.section == "Config" ? Backend.app-config.length : root.section == "General" ? 0 : root.section == "Upscale" && root.tight ? 3 : root.section == "Display" ? (root.graphics ? 3 : 2) : 2;
+                        : root.section == "Config" ? Backend.app-config.length : root.section == "General" ? 0 : (root.section == "Display" && root.graphics) || (root.section == "Upscale" && root.tight) ? 3 : 2;
     function card(k: int) -> bool { k >= pager.first && k < pager.first + root.per-page; }
 
 holder := Rectangle {
@@ -131,6 +131,21 @@ Overlay {
                                         enabled: !Backend.busy;
                                         accessible-label: "Show in app drawer";
                                         checked-state-changed(on) => { Backend.set-drawer(root.app.package, on); }
+                                    }
+                                }
+                            }
+                            Row {
+                                text: "Own graphics settings";
+                                supporting-text: root.graphics ? "Set in the Display and Upscale tabs" : "Off: follows the global ones (Properties, Graphics)";
+                                clickable: false;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Switch {
+                                        width: MaterialStyleMetrics.size_52;
+                                        checked: root.graphics;
+                                        enabled: !Backend.busy;
+                                        accessible-label: "Own graphics settings";
+                                        checked-state-changed(on) => { Backend.set-setting("render-own." + root.app.package, on ? "on" : ""); }
                                     }
                                 }
                             }

@@ -181,6 +181,12 @@ final class ShellClient {
     }
 
     /** The app goes fullscreen (hides the status bar) or leaves it: the shell asks the compositor for a fullscreen window. */
+    /** MSG_ACTIVATE for this client's own window (activation.c). */
+    void sendActivate() {
+        try { send(12, buf(5).put((byte) 0).putInt(WINDOW_ID)); }
+        catch (IOException gone) { System.out.println("[apklayer] window not raised: " + gone); }
+    }
+
     void sendFullscreen(boolean on) {
         try {
             send(FULLSCREEN, buf(8).putInt(WINDOW_ID).putInt(on ? 1 : 0));
