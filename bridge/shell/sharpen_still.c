@@ -1,6 +1,6 @@
 /* Frame generation's stillness probe (apklayer patch; framegen.c still_begin): how much of the picture changed between two app buffers (or two filtered
  * pictures), read back without a stall. One small pass: a texel holds four 16x16 blocks, each the largest colour difference of its 16 bilinear samples
- * (every 4th pixel both ways, each the mean of 2x2: ~1/16 of the fetches of one full-size pass), read into a pixel buffer the CPU maps once the fence
+ * (every 4th pixel both ways, staggered, each the mean of 2x2: ~1/16 of the fetches of one full-size pass), read into a pixel buffer the CPU maps once the fence
  * signals. Needs GLES 3 (pixel buffers); without it nothing is ever still. */
 #include <GLES3/gl3.h>
 #include <stdio.h>
@@ -16,7 +16,7 @@ static const char *FS_STILL =
     "float D(vec2 o) {\n"
     "  float m = 0.0;\n"
     "  for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {\n"
-    "    vec2 c = (o + vec2(float(x), float(y)) * 4.0 + 2.0) * px;\n"
+    "    vec2 c = (o + vec2(float(x), float(y)) * 4.0 + 2.0 + 2.0 * mod(vec2(float(y), float(x)), 2.0)) * px;\n"  /* every second row and column 2 pixels on: no column or row of pixels is passed over */
     "    vec3 d = abs(texture2D(texA, c).rgb - texture2D(texB, c).rgb);\n"
     "    m = max(m, max(d.r, max(d.g, d.b)));\n"
     "  }\n"
