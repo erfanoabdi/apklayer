@@ -1,50 +1,32 @@
 #!/usr/bin/env python3
 """window-open: how a window opens (`apklayer settings set window-open normal|maximized|fullscreen`, APKLAYER_WINDOW_OPEN). The built shell and the
-graphics HAL's display client alone (no Android), under a KWin of its own (kwin_wayland --virtual, private runtime directory and D-Bus; the desktop is
-not touched). Checked in KWin and in the shell's configures: the three states; a maximized and a fullscreen window get a floating size when they
-leave the state; an app that shows its bars again or asks for portrait does not leave the setting's fullscreen, F11 does; the CLI's global and per-app
+graphics HAL's display client alone (no Android), under a KWin of its own (tests/lib/headless.py; the desktop is not touched). Checked
+in KWin and in the shell's configures: the three states; a maximized and a fullscreen window get a floating size when they leave the state; an app that shows its bars again or asks for portrait does not leave the setting's fullscreen, F11 does; the CLI's global and per-app
 values. BUILD=<meson build dir> (default b). Needs kwin_wayland, qdbus6, dbus-daemon."""
 import ctypes
 import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests/lib'))
+import headless  # noqa: E402
 import kwin  # noqa: E402
 if not shutil.which('kwin_wayland'): sys.exit('SKIP kwin_wayland is not installed')
 BUILD = Path(os.environ.get('BUILD', ROOT / 'b')).resolve()
 W, H = 1280, 800
-run = Path(tempfile.mkdtemp(prefix='apklayer-open-', dir='/run/user/%d' % os.getuid()))
-env = {k: v for k, v in os.environ.items() if not k.startswith('APKLAYER_') and k not in ('DISPLAY', 'WAYLAND_DISPLAY')}
-env.update({k: str(run / k.lower()) for k in ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME')}, XDG_RUNTIME_DIR=str(run), XDG_CURRENT_DESKTOP='KDE')
-failed, procs = [], []
+failed = []
 
 
 def case(name, ok, detail=''):
     if not ok: failed.append(name)
     print('%s %s %s' % ('OK  ' if ok else 'FAIL', name, detail), flush=True)
-
-
-def until(what, read, seconds=5):
-    """The first true value of read(), a bounded wait."""
-    end = time.monotonic() + seconds
-    while True:
-        value = read()
-        if value: return value
-        if time.monotonic() > end: raise SystemExit('FAIL no %s\n%s' % (what, log()[-3000:]))
-        time.sleep(0.05)
-
-
-def log(): return (run / 'shell.log').read_text(errors='replace') if (run / 'shell.log').exists() else ''
 
 
 def state(pkg, wanted):
@@ -79,22 +61,9 @@ def maxed(i): return i['maximize'] == 3 and not i['fullScreen']
 def floating(i): return i['maximize'] == 0 and not i['fullScreen'] and i['client'][2] < W * 0.9 and i['client'][3] < H * 0.95
 
 
+session = headless.Session(BUILD, W, H, 'open')
+run, env, log = session.run, session.env, session.log
 try:
-    # a bus that starts no services: the shell asks the desktop portal for the colour scheme (decor_draw.c), and one started here would hang without a desktop
-    (run / 'bus.conf').write_text('<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">'
-                                  '<busconfig><type>session</type><listen>unix:dir=%s</listen><policy context="default"><allow send_destination="*" eavesdrop="true"/>'
-                                  '<allow eavesdrop="true"/><allow own="*"/></policy></busconfig>' % run)
-    bus = subprocess.run(['dbus-daemon', '--config-file=%s' % (run / 'bus.conf'), '--fork', '--print-address=1', '--print-pid=1'], env=env, capture_output=True, text=True, check=True).stdout.split()
-    env['DBUS_SESSION_BUS_ADDRESS'] = os.environ['DBUS_SESSION_BUS_ADDRESS'] = bus[0]
-    kwin.LOG, kwin.ENV = run / 'kwin.log', dict(env, WAYLAND_DISPLAY='nest', QT_QPA_PLATFORM='wayland')
-    procs.append(subprocess.Popen(['kwin_wayland', '--virtual', '--no-lockscreen', '--width', str(W), '--height', str(H), '--socket', 'nest'], env=env,
-                                  stdout=open(run / 'kwin.log', 'w'), stderr=subprocess.STDOUT))
-    until('KWin socket', lambda: (run / 'nest').exists(), 15)
-    until('KWin on D-Bus', lambda: subprocess.run([kwin.QDBUS, 'org.kde.KWin', '/Scripting'], env=kwin.ENV, capture_output=True).returncode == 0, 15)
-    (run / 'apklayer').mkdir(exist_ok=True)
-    procs.append(subprocess.Popen([str(BUILD / 'bridge/shell/apklayer-shell')], env=dict(env, WAYLAND_DISPLAY='nest'), stdout=open(run / 'shell.log', 'w'), stderr=subprocess.STDOUT))
-    until('shell socket', lambda: (run / 'apklayer/shell.sock').exists(), 10)
-
     # the setting's variable through the real display client (bridge/hals/graphics/display.c)
     hal = ctypes.CDLL(str(BUILD / 'bridge/hals/graphics/libapklayer-hal-graphics.so'))
     hal.apklayer_display_open.restype = ctypes.c_void_p
@@ -128,7 +97,7 @@ try:
     f.send(18, struct.pack('2i', 1, 0))
     j = state('raw.full', floating)
     case('then the app\'s own fullscreen works both ways', full(i) and floating(j), '%s %s' % (i['client'], j['client']))
-    case('the shell still runs', procs[1].poll() is None)
+    case('the shell still runs', session.shell.poll() is None)
 
     # the CLI: an instance's value and an app's own, a wrong one refused
     cli = lambda *a: subprocess.run([str(BUILD / 'cli/apklayer'), '--no-daemon', 'settings', *a], env=dict(env, APKLAYER_ROOT=str(ROOT)), capture_output=True, text=True)
@@ -136,15 +105,6 @@ try:
     got = cli('list').stdout.split('\n')[:2]
     case('settings: the instance\'s and an app\'s own', got == ['window-open\tmaximized', 'window-open.a.b\tnormal'] and cli('set', 'window-open', 'huge').returncode != 0, '%s %s' % (got, r))
 finally:
-    for p in reversed(procs):
-        p.terminate()
-        try: p.wait(5)
-        except subprocess.TimeoutExpired: p.kill()
-    if 'bus' in globals(): os.kill(int(bus[1]), signal.SIGTERM)
     if failed: print(log()[-4000:])
-    for _ in range(40):  # the private bus's document portal unmounts <run>/doc as it ends
-        shutil.rmtree(run, ignore_errors=True)
-        if not run.exists(): break
-        time.sleep(0.05)
-    else: print('left behind: %s' % run)
+    session.close()
 sys.exit('FAIL ' + ', '.join(failed) if failed else print('PASS window-open'))
