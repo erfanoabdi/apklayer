@@ -134,6 +134,7 @@ bin/apklayer instance create work
 bin/apklayer --instance work run com.example.app
 bin/apklayer instances                    # every instance, whether it runs, whether its binder is ready (kernel binder: its devices exist)
 bin/apklayer --instance work stop
+bin/apklayer instance wipe work           # deletes what it saved; the instance and the installed apps stay (also: default)
 bin/apklayer instance remove work         # deletes its data
 ```
 

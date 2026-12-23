@@ -33,6 +33,7 @@ export component AddonsSection {
                         padding-left: MaterialStyleMetrics.padding_16;
                         padding-right: MaterialStyleMetrics.padding_16;
                         MaterialText {
+                            width: root.width - 3 * MaterialStyleMetrics.padding_16;  // known width: the card grows with the wrapped lines
                             text: a.detail;
                             style: MaterialTypography.body_medium;
                             color: MaterialPalette.on_surface_variant;

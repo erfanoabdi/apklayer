@@ -46,6 +46,16 @@ expect=()
 "$m" --screenshot "$shots/ui-5-new-instance.png" --size 400x840 --page 1 --dialog instance --type "Instance name=$spare" --click Create --wait-refresh 1 "${expect[@]}"
 "$cli" instances | grep -q "^$spare	" || { echo "FAIL the new instance is not listed"; exit 1; }
 echo "ok   instance created through its dialog (and the binder setup offered when its devices are missing)"
+# the instance's page (a click on its row): "Wipe data…" empties that instance only (the list is paged: a data home with few instances)
+data="${XDG_DATA_HOME:-$HOME/.local/share}/apklayer"
+keep="$data/$APKLAYER_INSTANCE/storage/emulated/0/wipe-keep" gone="$data/$spare/storage/emulated/0/wipe-gone"
+touch "$keep" "$gone"
+mkdir -p "$data/$spare/app-data/x/read-only" && touch "$data/$spare/app-data/x/read-only/f" && chmod 555 "$data/$spare/app-data/x/read-only"
+"$m" --screenshot "$shots/ui-5b-wipe.png" --size 400x1200 --page 1 --click "$spare" --click "Wipe data…" --click Wipe --wait-refresh 2
+[ ! -e "$gone" ] && [ ! -e "$data/$spare/app-data/x" ] && [ -e "$keep" ] || { echo "FAIL the wipe of $spare"; exit 1; }
+"$cli" instances | grep -q "^$spare	" || { echo "FAIL the wiped instance is gone from the list"; exit 1; }
+rm -f "$keep"
+echo "ok   an instance's data wiped from its page, the other instance's stays"
 "$cli" instance remove "$spare" >/dev/null
 # the Hardware page lists a card per domain (only what is on screen is found: the later ones after --scroll) and a domain whose host has no device says so
 "$m" --screenshot "$shots/ui-6-domains.png" --size 1100x2600 --page 4 --expect "Apply sensors" --expect "Apply gnss"
