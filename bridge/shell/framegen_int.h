@@ -81,6 +81,7 @@ struct fgwin {
     int late;                 /* a refresh came before its picture was drawn: commit it when its fence signals (fgwin_poll) */
     int idled;                /* no new picture was due: cur was on screen and nothing newer here, or a still pair held (fgc_backoff) */
     int asleep, slept;        /* no commit until the next picture's refresh: the main loop's timeout wakes us (fgc_wake_us); how often (fgc_may_sleep) */
+    int waits; long long wake_idx;  /* asleep with nothing queued: the next app frame goes on at once, else the refresh after this one does */
     int no_stamp, tick;       /* the fences tell no signal time: a pair's first picture is watched; pictures drawn (FG_TIMED) */
     int depth;                /* pictures drawn ahead in use (the pacing line) */
     int still, still_run, still_skip;  /* nothing moves (two still pairs in a row); still pairs in a row; pairs since the last probe */
@@ -102,7 +103,7 @@ int fgc_debug(void);                                         /* the pacing line:
 long long fgc_mono_us(void);
 double fgc_period_us(struct fgwin *fg);                      /* the refresh period in use (the output's, or the measured one) */
 void fgc_measure_refresh(struct fgwin *fg, long long now);   /* a frame callback came at now */
-void fgc_lock_grid(struct fgwin *fg, long long now);         /* after it: the refresh grid */
+void fgc_lock_grid(struct fgwin *fg, long long now, int next);  /* after it: the refresh grid (next: the callback before was the refresh before) */
 void fgc_track(struct fgwin *fg, long long now);             /* an app frame came at now */
 double fgc_margin_us(struct fgwin *fg, double per);          /* once a refresh */
 int fgc_pick_stride(struct fgwin *fg, double r);             /* once a refresh */

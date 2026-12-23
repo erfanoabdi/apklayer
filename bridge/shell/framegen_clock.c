@@ -99,11 +99,12 @@ void fgc_measure_refresh(struct fgwin *fg, long long now)
 /* a frame callback: the refresh grid follows it by an eighth of the error. One more than a third of a refresh off is a callback that came late or early (a busy
  * compositor), not another grid: that one goes on by itself, and starts anew only after FG_STRAY of them in a row (or after a second without one). Each new
  * start moved every coming refresh, so the queue was drawn again */
-void fgc_lock_grid(struct fgwin *fg, long long now)
+void fgc_lock_grid(struct fgwin *fg, long long now, int next)
 {
     double per = fgc_period_us(fg);
     if (fg->vs_us > 0 && (double)now - fg->vs_us < 1e6) {
-        double k = floor(((double)now - fg->vs_us) / per + 0.5);  /* refreshes since the last grid point (more than one when one was skipped) */
+        double d = ((double)now - fg->vs_us) / per, k = floor(d + 0.5);  /* refreshes since the last grid point (more than one when one was skipped) */
+        if (next && d > 0.25 && d < 1.75) k = 1;           /* the callback of the refresh after the last one's: one more, also when it is up to 3/4 of a refresh off */
         double err = (double)now - (fg->vs_us + k * per);
         int stray = fabs(err) >= per / 3;
         fg->stray = stray ? fg->stray + 1 : 0;
@@ -190,10 +191,12 @@ int fgc_may_sleep(struct fgwin *fg)
     return fg->slept <= 1000;
 }
 
-/* asleep: when to commit the next queued picture, half a ms after the refresh before its own (where a frame callback would have come); nothing queued: now */
+/* asleep: when to commit the next queued picture: a quarter of a refresh after the one before its own (nothing queued: after wake_idx). Half a ms after it
+ * (until 2026-12-23) lay where the compositor composes: a ms of jitter there put the picture on screen a refresh early or late (hidden KWin, x2 at 15 fps on
+ * 60 Hz: 1 and 3 refreshes in turn instead of 2) */
 long long fgc_wake_us(struct fgwin *fg)
 {
-    return fg->nq ? (long long)(fg->vs_us + (double)(fg->q[0].idx - 1 - fg->vs_n) * fgc_period_us(fg)) + 500 : 0;
+    return (long long)(fg->vs_us + (double)((fg->nq ? fg->q[0].idx - 1 : fg->wake_idx) - fg->vs_n + 1.0 / 4) * fgc_period_us(fg));
 }
 
 /* a picture's GPU time, measured for the pacing line (every picture is drawn: the app shares the GPU with them) */
