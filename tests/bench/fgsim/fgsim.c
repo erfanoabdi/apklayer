@@ -143,6 +143,9 @@ int send_msg(struct client *c, uint32_t type, const int32_t *a, int n) { (void)c
 
 static double rnd(void) { return (rand() + 0.5) / ((double)RAND_MAX + 1); }
 static double gauss(void) { return sqrt(-2 * log(rnd())) * cos(2 * M_PI * rnd()); }
+/* SIM_STEPS: what each phase showed in its first second [0] and after it [1]; settled: ms after the step until the stride's last change */
+struct phase { double fps, hz; long n; struct { double secs, longest, lat, jud, back_ms; long refr, pics, back; } p[2]; double settle, settle_max; long changes; };
+static struct phase phs[16]; static int nphs;
 static double env(const char *n, double d) { const char *e = getenv(n); return e ? atof(e) : d; }
 
 int fgwin_timeout(struct window *w) __attribute__((weak));
@@ -153,7 +156,7 @@ int main(void)
     still_p = env("SIM_STILL", 0);
     FILE *trace = getenv("SIM_TRACE") ? fopen(getenv("SIM_TRACE"), "w") : NULL;  /* the content's place on screen, per refresh */
     double hz = env("SIM_HZ", 120), per = 1e6 / hz, secs = env("SIM_SECS", 120);
-    hz_mhz = (int)(hz * 1000);
+    hz_mhz = (int)(env("SIM_SAYS", hz) * 1000);
     first_ms = env("SIM_FIRST", 4); other_ms = env("SIM_OTHER", 0.8); copy_ms = env("SIM_COPY", 0.3);
     load = env("SIM_LOAD", 1); load_at = env("SIM_LOAD_AT", 4); load_s = env("SIM_LOAD_S", 4); fail_at = (long)env("SIM_FAIL", 0);
     pass_ms = env("SIM_PASS", 0);
@@ -165,13 +168,20 @@ int main(void)
     int buf = 0, bufs = (int)env("SIM_BUFS", 8), burst = !strcmp(mode, "burst"), bn = (int)env("SIM_BN", 2), bi = 0;  /* bi: the frames of this burst so far */
     double pj = env("SIM_PJ", 0) * 1e6, next_pj = 1e6 + pj;
     double cj = env("SIM_CJ", 0) * 1000, cjn = 0, grid = next_vs, skip = env("SIM_SKIP", 0) / 100;  /* the compositor composes (takes the commit, calls back) this unevenly round its refreshes; SIM_SKIP: and not at all for some */
+    double step_s = env("SIM_STEP_S", 8) * 1e6, step_t = 1e18, step_chg = 0, step_new = 0, step_ct = -1; long nstp = 0; int stride_was = 0;  /* the current step's start, its last stride change, new picture */
+    for (char *q = getenv("SIM_STEPS"); q && *q && nphs < 16; nphs++) {  /* fps[@hz],... */
+        phs[nphs].fps = strtod(q, &q); phs[nphs].hz = *q == '@' ? strtod(q + 1, &q) : hz; if (*q == ',') q++;
+    }
+    struct phase *ph = phs;
+    if (nphs) { mode = "steps"; step_t = 1e6 + step_s; hz = ph->hz; per = 1e6 / hz; hz_mhz = (int)(env("SIM_SAYS", hz) * 1000); }
+    #define STEP_END() do { ph->n++; ph->settle += step_chg / 1000; ph->settle_max = fmax(ph->settle_max, step_chg / 1000); } while (0)
     double b_c = -1, b_arr = 0, b_max = 0; long nburst = 0, nslow = 0;  /* the last burst's last frame until it is on screen */
     #define BURST_END() do { double d = (vt - b_arr) / 1000; nburst++; nslow += d > 100; b_max = fmax(b_max, d); b_c = -1; } while (0)
     int nback = 0, was_back = 0;
     vt = 1e6;
     #define NEWFRAME() do { double dt; \
         if (burst) { if (bi == bn) bi = 0; dt = bi++ ? 1000 * env("SIM_BD", 8) : 1e6 * env("SIM_GAP", 3) * (0.8 + 0.4 * rnd()); } \
-        else if (!strcmp(mode, "steady")) dt = 1e6 / env("SIM_FPS", 30) * (1 + env("SIM_DJ", 0.02) * gauss()); \
+        else if (nphs || !strcmp(mode, "steady")) dt = 1e6 / (nphs ? ph->fps : env("SIM_FPS", 30)) * (1 + env("SIM_DJ", 0.02) * gauss()); \
         else { fps += 0.3 * gauss(); fps = fmin(30, fmax(18, fps)); dt = 1e6 / fps * exp(env("SIM_SIG", 0.18) * gauss()); \
                double u = rnd(); if (u < 0.03) dt += 30000 + 50000 * rnd(); else if (u < 0.033) dt += 300000; } \
         next_c = c + dt; next_arr = next_c + 1000 * (env("SIM_RENDER", 15) + env("SIM_RJ", burst ? 0 : 2) * fabs(gauss())); } while (0)
@@ -180,6 +190,7 @@ int main(void)
     double cb_t = 1e18;
     NEWFRAME();
     double shown_ct = 0, last_ct = -1, last_hitch = 0;
+    long nbackw = 0; double backw = 0;  /* the content went back in time */
     int was_late = 0; long refreshes = 0, holds = 0, jumps = 0, nstep = 0; double jud = 0; double lats[200000]; int nl = 0;
     int fbase = 0;  /* the fences before it are long done */
     while (vt < 1e6 + secs * 1e6) {
@@ -191,6 +202,12 @@ int main(void)
         double t = fmin(fmin(fmin(next_vs, wake_t), fmin(next_arr, fence_t)), cb_t);
         vt = t;
         if (t != next_vs && t != cb_t) wakes++;
+        if (vt >= step_t) {  /* the next phase: the game's rate, the display's */
+            if (nstp >= nphs) STEP_END();  /* the first round is the start-up */
+            ph = &phs[++nstp % nphs]; step_t += step_s; step_chg = 0;
+            if (ph->hz != hz) { hz = ph->hz; per = 1e6 / hz; hz_mhz = (int)(env("SIM_SAYS", hz) * 1000); }
+        }
+        if (nphs && win.fg && win.fg->stride_k != stride_was) { stride_was = win.fg->stride_k; step_chg = vt - (step_t - step_s); if (nstp >= nphs) ph->changes++; }
         if (t == cb_t) { FIRE(); cb_t = 1e18; }
         else if (t == next_arr) {
             int b = -1; for (int k = 0; k < bufs; k++) { int j = (buf + k) % bufs; if (app_free[j]) { b = j; break; } }
@@ -219,6 +236,7 @@ int main(void)
             if (vt > 3e6 && last_ct >= 0) {
                 refreshes++;
                 double step = shown_ct - last_ct;
+                if (step < 0) { nbackw++; backw = fmax(backw, -step / 1000); }
                 int hitch = vt - last_hitch < 600000;
                 if (!hitch) {
                     if (step < 0.2 * per) holds++;
@@ -227,6 +245,17 @@ int main(void)
                     if (nl < 200000) lats[nl++] = vt - shown_ct;
                 }
             }
+            if (nphs && nstp >= nphs) {
+                int late = vt - (step_t - step_s) >= 1e6; double d = shown_ct - step_ct;
+                ph->p[late].refr++; ph->p[late].secs += per / 1e6; ph->p[late].lat += (vt - shown_ct) / 1000;
+                if (d < 0) { ph->p[late].back++; ph->p[late].back_ms = fmax(ph->p[late].back_ms, -d / 1000); }
+                if (d) {  /* a new picture: how far its motion is off the time the last one stood */
+                    ph->p[late].pics++;
+                    if (step_new > 0) { ph->p[late].longest = fmax(ph->p[late].longest, (vt - step_new) / 1000); ph->p[late].jud += fabs(d - (vt - step_new)) / 1000; }
+                    step_new = vt;
+                }
+            }
+            step_ct = shown_ct;
             if (vt > 3e6 && last_ct >= 0 && vt - last_hitch >= 600000) {
                 if (shown_ct != last_ct) { if (iv_last > 0) { double d = (vt - iv_last) / 1000; iv_sum += d; iv_sq += d * d; iv_n++; } iv_last = vt; }
             } else iv_last = 0;
@@ -247,9 +276,15 @@ int main(void)
     qsort(lats, nl, sizeof(double), cmpd);
     printf("%s %.0f Hz: refreshes %ld, holds %.1f/10s, jumps %.1f/10s, judder %.3f, latency p50 %.1f ms p95 %.1f ms, wakeups %.1f/s, commits %.1f/s\n", mode, hz, refreshes,
            holds * 10.0 / secs, jumps * 10.0 / secs, jud / nstep, lats[nl / 2] / 1000, lats[nl * 95 / 100] / 1000, wakes / secs, ncommit / secs);
-    printf("  new pictures: every %.2f ms, sd %.2f\n", iv_sum / iv_n, sqrt(fmax(0, iv_sq / iv_n - iv_sum / iv_n * (iv_sum / iv_n))));
+    printf("  new pictures: every %.2f ms, sd %.2f, backwards %.2f/10s (at most %.1f ms)\n", iv_sum / iv_n, sqrt(fmax(0, iv_sq / iv_n - iv_sum / iv_n * (iv_sum / iv_n))), nbackw * 10 / secs, backw);
     printf("  per 10 s: drawn %.1f (%.1f pairs estimated, %.1f copies), never shown %.1f, GPU %.1f ms (%.1f never shown), late %.1f (%.1f missed the refresh), commits %.1f, stillness probes %.1f\n",
            nd * 10 / secs, npairs * 10 / secs, ncopies * 10 / secs, nunshown * 10 / secs, gpu_ms * 10 / secs, waste_ms * 10 / secs, nlate * 10 / secs, nmissed * 10 / secs, ncommit * 10 / secs, n_probe * 10 / secs);
+    for (int i = 0; i < nphs; i++) {
+        ph = &phs[i];
+        printf("  %5.1f fps on %3.0f Hz: stride settled after %4.0f ms (at most %.0f), %.1f changes a phase;", ph->fps, ph->hz, ph->settle / ph->n, ph->settle_max, (double)ph->changes / ph->n);
+        for (int k = 0; k < 2; k++) printf(" %s: %.1f pictures/s, longest %.1f ms, motion off by %.2f ms, latency %.1f ms, backwards %.2f/s (%.1f ms)%s", k ? "then" : "first second", ph->p[k].pics / ph->p[k].secs,
+            ph->p[k].longest, ph->p[k].jud / ph->p[k].pics, ph->p[k].lat / ph->p[k].refr, ph->p[k].back / ph->p[k].secs, ph->p[k].back_ms, k ? "\n" : ";");
+    }
     printf("  back-offs %d, at the end a picture every %d refreshes\n", nback, win.fg ? win.fg->stride_k : 0);
     return 0;
 }

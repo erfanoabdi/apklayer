@@ -100,6 +100,19 @@ void fgc_measure_refresh(struct fgwin *fg, long long now)
  * about the next callback (KWin 6.3's virtual 60 Hz output: 94-100 % of those made up to 16 ms after one were on screen at the very next refresh) */
 double fgc_slack_us(double per) { return fmin(per, fmax(per / 2, FG_SLACK_US)); }
 
+/* the output's mode changed, the window went to another output, or the measured rate was taken: 1. The queued pictures lie on refreshes that now come at other
+ * times (48 to 165 Hz, 25 fps: the picture went back by up to 39 ms), and the smoothed frame time counts refreshes */
+int fgc_rate_changed(struct fgwin *fg)
+{
+    double per = fgc_period_us(fg), was = fg->per_was;
+    if (was > 0 && fabs(per - was) < 0.1 * was) return 0;  /* the measured rate drifts a little */
+    fg->per_was = per;
+    if (was <= 0) return 0;
+    fg->stride_r *= was / per;
+    fg->stride_b = fg->stride_new = fg->back = 0;
+    return 1;
+}
+
 /* a frame callback: the refresh grid follows it by an eighth of the error. One more than a third of a refresh off is a callback that came late or early (a busy
  * compositor), not another grid: that one goes on by itself, and starts anew only after FG_STRAY of them in a row (or after a second without one). Each new
  * start moved every coming refresh, so the queue was drawn again */
@@ -127,9 +140,18 @@ void fgc_lock_grid(struct fgwin *fg, long long now, int next)
     fg->vs_us = (double)now; fg->stray = 0;
 }
 
+/* The timeline runs one app frame behind (pick_at). A game that goes from 60 to 30 fps moves that by 17 ms at once: the picture went back in time by 4 to 7 ms
+ * at each such step, or forward by as much the other way (fgsim, SIM_STEPS). So a change is followed over time, the motion at 1 -+ FG_EASE of its speed meanwhile */
+double fgc_ease(const struct fgwin *fg, double disp)
+{
+    double left = fabs(fg->ease_us) - FG_EASE * fmax(0, disp - fg->ease_t);
+    return left > 0 ? copysign(left, fg->ease_us) : 0;
+}
+
 /* the app's clock: median inter-arrival over the ring, and cur's arrival smoothed onto it (a gap over half a second restarts both) */
 void fgc_track(struct fgwin *fg, long long now)
 {
+    double was = fg->app_us;
     if (fg->last_us) {
         long long d = now - fg->last_us;
         if (d > 0 && d < 500000) {
@@ -143,6 +165,11 @@ void fgc_track(struct fgwin *fg, long long now)
         } else { fg->ia_n = 0; fg->ia_head = 0; fg->app_us = 0; }
     }
     fg->last_us = now;
+    if (was <= 0 || fg->app_us <= 0) fg->ease_us = 0;
+    else if (fabs(fg->app_us - was) > fgc_period_us(fg) / 2) {  /* a smaller one cannot turn the motion back. From the third refresh on: the next two keep their pictures (revalidate) */
+        double t = (double)now + 2 * fgc_period_us(fg);
+        fg->ease_us = fgc_ease(fg, t) + fg->app_us - was; fg->ease_t = t;
+    }
     double pred = fg->arr_us + fg->app_us, err = (double)now - pred;
     if (fg->app_us > 0 && fg->arr_us > 0 && fabs(err) < fg->app_us / 2) {
         fg->arr_us = pred + err / 4; fg->jit_us = 0.9 * fg->jit_us + 0.1 * fabs(err);
@@ -233,7 +260,8 @@ int fgc_pick_stride(struct fgwin *fg, double r)
 {
     double raw = r;
     fg->stride_far = r < fg->stride_r * (1 - FG_RATE_DIP) ? fg->stride_far + 1 : 0;
-    if (fg->stride_r <= 0 || fg->stride_far > 2 * r) { fg->stride_r = r; fg->stride_far = 0; }  /* the first, or a game really faster for two frames */
+    fg->stride_slow = r > fg->stride_r * (1 + FG_RATE_DIP) ? fg->stride_slow + 1 : 0;
+    if (fg->stride_r <= 0 || fg->stride_far > 2 * r || fg->stride_slow * fgc_period_us(fg) > FG_RATE_SLOW_MS * 1000.0) { fg->stride_r = r; fg->stride_far = fg->stride_slow = 0; }  /* the first, or a game really faster for two frames, slower for longer */
     else fg->stride_r += (r - fg->stride_r) * fmin(1, fgc_period_us(fg) / (FG_RATE_MS * 1000.0));
     if (fg->n == 2) r = fg->stride_r;  /* x2 only (x4 and x6 hardly change stride, and lose pictures in 18-30 fps combat): the median of 9 of an uneven game (10 %) wanders over the limits below: 20 changes in 100 s at 30 fps, x2, 240 Hz (fgsim) */
     int stride = (int)floor(r / fg->n + 0.1);

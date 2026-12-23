@@ -15,7 +15,9 @@
 #define FG_STRAY 8            /* callbacks in a row off the refresh grid before it starts anew */
 #define FG_LATE_WIN_MS 1000   /* the back-off looks at the pictures of so long at a time (fgc_backoff) */
 #define FG_RATE_MS 2000       /* the frame time the stride is picked from is smoothed over so long */
-#define FG_RATE_DIP 0.14      /* ... but follows at once a frame time shorter by more than this */
+#define FG_RATE_DIP 0.14      /* ... but follows at once a frame time shorter by more than this, and one longer by as much */
+#define FG_RATE_SLOW_MS 500   /* ... after so long: a game that slowed down kept the finer stride for up to 8 s */
+#define FG_EASE 0.5           /* a new frame time moves the timeline by at most this part of the time that passes (fgc_ease) */
 #define FG_SLACK_US 5000      /* a picture drawn after the callback is committed this long before the next one (fgc_slack_us) */
 #define FG_COARSE_MS 1000     /* a coarser stride is taken after so long of being asked for */
 #define FG_AHEAD_MAX 9        /* pictures drawn ahead: a pair's refreshes (4 at 30 fps on 120 Hz, 6 at 20 on 120 or 30 on 180, 9 at 20 on 180) */
@@ -49,6 +51,8 @@ struct fgwin {
     long long ia[FG_WIN];
     int ia_n, ia_head;
     double app_us;            /* median inter-arrival */
+    double ease_us, ease_t;   /* what the timeline still has to follow of the frame time's last changes, from ease_t on (fgc_ease) */
+    double per_was;           /* the refresh period the queue and the stride were made for (fgc_rate_changed) */
     double arr_us;            /* smoothed arrival of cur */
     double jit_us;            /* mean |arrival - prediction| (the margin) */
     double margin_s;          /* the margin in use (margin_us) */
@@ -56,7 +60,7 @@ struct fgwin {
     int per_cnt;              /* refresh callbacks in a row that disagree with the rate in use (the switch waits for 64) */
     int stride_k;             /* the stride in use: stride_b, or the back-off's where that is larger */
     double stride_r;          /* refreshes an app frame, smoothed, for the stride (fgc_pick_stride) */
-    int stride_far;           /* how many refreshes in a row the frame time was far below it */
+    int stride_far, stride_slow;  /* how many refreshes in a row the frame time was far below it, far above it */
     int stride_b, stride_new; /* the multiplier's stride, and how many refreshes in a row another one was asked for (fgc_pick_stride) */
     int back;                 /* the back-off: at least this many refreshes a picture (0, 1: none), while the GPU cannot draw them in time (fgc_backoff) */
     int due, due_late;        /* refreshes a picture was due for in this window, and those whose picture was late or never came */
@@ -107,6 +111,8 @@ double fgc_period_us(struct fgwin *fg);                      /* the refresh peri
 void fgc_measure_refresh(struct fgwin *fg, long long now);   /* a frame callback came at now */
 void fgc_lock_grid(struct fgwin *fg, long long now, int next);  /* after it: the refresh grid (next: the callback before was the refresh before) */
 void fgc_track(struct fgwin *fg, long long now);             /* an app frame came at now */
+double fgc_ease(const struct fgwin *fg, double disp);        /* added to the timeline at display time disp */
+int fgc_rate_changed(struct fgwin *fg);                      /* a callback: 1 = the display runs at another rate now, the queue fits no more */
 double fgc_margin_us(struct fgwin *fg, double per);          /* once a refresh */
 double fgc_slack_us(double per);                             /* a commit is made at least so long before its refresh */
 double fgc_draw_us(const struct fgwin *fg);                  /* what a pair's first picture takes at most, nearly always */
