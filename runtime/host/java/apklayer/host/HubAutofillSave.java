@@ -60,7 +60,7 @@ final class HubAutofillSave {
         String app = HubInstaller.labelOf(caller.name(), caller.name()), provider = HubInstaller.labelOf(session.service().getPackageName(), session.service().getPackageName());
         CharSequence description = session.info().getDescription();
         try {
-            boolean yes = autofill.dialog(() -> HubInstallDialog.ask("Save to " + provider + "?", (description == null ? "The sign-in of " + app : description) + " (" + caller.name() + ")", "Save", "Not now"));
+            boolean yes = autofill.dialog(caller.name(), () -> HubInstallDialog.ask("Save to " + provider + "?", (description == null ? "The sign-in of " + app : description) + " (" + caller.name() + ")", "Save", "Not now"));
             System.out.println("[apklayer-hub] autofill save for " + caller.name() + ": " + (yes ? "saving" : "not saved"));
             if (!yes) return;
             try (HubAutofill.Link link = autofill.new Link(session.service())) {

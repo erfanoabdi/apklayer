@@ -13,7 +13,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## Bugs
 - Drag and drop: desktop -> app works; hover feedback (DRAG_LOCATION before the drop) and app -> desktop drags are not done.
-- X11: 150 % untried on a real 150 % desktop; a hub dialog's owner app is guessed (HubInstallDialog should name it), untried in mobile style.
+- X11: 150 % untried on a real 150 % desktop; hub dialogs without a requesting package still guess their owner. Verify scoped prompts in mobile style and with two apps open.
 - X11: PRIMARY not bridged.
 - Ubuntu Touch haydn: release the camera/codec libs (av 0001-0009); X23 recheck (also its codec list with the CLI's `ro.media.xml_variant.` copy).
 - videoview passes on the MacBook with APKLAYER_GPU=renderD129 (AMD LINEAR path, 2026-12-16); the test does not assert which GPU ran.
