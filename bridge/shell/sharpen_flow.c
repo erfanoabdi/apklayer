@@ -31,7 +31,7 @@
  * the nearer frame's warped sample by the part of the miss a one-pixel shift does not explain; where standing still explains the pixel clearly
  * better, the plain blend with the anti-ghost snap takes over (FS_MIX's rule).
  * Static content over a moving world (a HUD): the mask marks pixels about the same in a and b whose patch neither their own motion nor the camera's
- * carries, and translucent text pixels that no motion explains as well as standing still; the picture takes the layer there and on its ring: the
+ * carries, and pixels (translucent text, thin lines over a flat world) that no motion explains as well as standing still; the picture takes the layer there and on its ring: the
  * plain blend plus the moving world's share of the pixel (1 - alpha, from a - b against the world's own change) moved along the motion.
  * The two samples are bilinear, or sharp (sflow_draw's sharp: Catmull-Rom, clamped, bilinear on hard thin edges) where the GPU budget allows.
  * Light (sflow_draw's sharp < 0, the half averaged with ZeroFG's picture): no step 8 and no occlusion fill: the average hides what they gain. Its samples
@@ -286,5 +286,16 @@ int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int 
 GLuint sflow_static(struct sflow *f, long long ida, long long idb)
 {
     for (int i = 0; i < 2; i++) if (f->c[i].ok && f->c[i].a == ida && f->c[i].b == idb) return f->c[i].sm.tex;
+    return 0;
+}
+
+void sflow_motion(struct sflow *f, long long ida, long long idb, GLuint *mv, GLuint *gmv)
+{
+    for (int i = 0; i < 2; i++) if (f->c[i].ok && f->c[i].a == ida && f->c[i].b == idb) { *mv = f->c[i].mv.tex; *gmv = f->c[i].gf.tex; return; }
+}
+
+GLuint sflow_static_before(struct sflow *f, long long ida)
+{
+    for (int i = 0; i < 2; i++) if (f->c[i].ok && f->c[i].b == ida) return f->c[i].sm.tex;
     return 0;
 }

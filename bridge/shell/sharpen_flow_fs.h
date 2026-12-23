@@ -3,9 +3,7 @@
 #define SHARPEN_FLOW_FS_H
 
 /* the encoding of one component in [-1/(2 VSCALE), 1/(2 VSCALE)] uv as two bytes */
-#define ENC \
-    "vec2 enc(float v) { float u = clamp(v * " "4.0" " + 0.5, 0.0, 1.0) * 255.0; float hi = floor(u); return vec2(hi, fract(u) * 255.0) / 255.0; }\n" \
-    "float dec(vec2 e) { return ((e.x * 255.0 + e.y) / 255.0 - 0.5) / " "4.0" "; }\n"
+#include "sharpen_flow_enc.h"  /* ENC, GLOB */
 
 static const char *FS_DOWN =  /* Y, Cb, Cr of the source round one texel of the target: a [1 3 3 1] tent over 8 x 8 source pixels (4 x 4 bilinear taps, each the
                                 * average of 2 x 2), not the 4 x 4 box: less aliasing of fine patterns, and a smoother cost for the sub-texel fits */
@@ -113,11 +111,6 @@ static const char *FS_GFIN =
     "  if (abs(a.x) < 0.0005 && abs(a.y) < 0.0005) a = vec2(0.0);\n"
     "  float i = floor(uv.x * 3.0);\n"
     "  gl_FragColor = i < 0.5 ? vec4(enc(g.x), enc(g.y)) : i < 1.5 ? vec4(enc(a.x * 0.5), enc(a.y * opx.x / opx.y * 0.5)) : vec4(enc(a.y * opx.y / opx.x * 0.5), enc(0.0)); }\n";
-
-#define GLOB "vec2 gt(float x) { vec4 e = texture2D(gmv, vec2(x, 0.5)); return vec2(dec(e.xy), dec(e.zw)); }\n" \
-    "vec2 globat(vec2 p) { vec2 g = gt(1.0 / 6.0), a = gt(0.5) * 2.0, q = p - 0.5; float ry = dec(texture2D(gmv, vec2(5.0 / 6.0, 0.5)).xy) * 2.0;\n" \
-    "  return g + vec2(a.x * q.x - a.y * q.y, ry * q.x + a.x * q.y); }\n" \
-    "vec2 glob() { return globat(uv); }\n"
 
 /* the camera model refit to the finished field, once per pair (for FS_OCC, the static mask and the picture): a least-squares similarity (translation, zoom,
  * roll about the centre, in pixels) over 16x12 field texels, reweighted four times (the vectors within 12, 3, 1.5, 1, 0.6 pixels of the model before it:
@@ -291,7 +284,7 @@ static const char *FS_GAIN =
 
 /* the static mask of a pair, once per pair at the output size: 1 where a pixel is about the same in a and b and its 3x3 patch (taps 2 pixels
  * apart) is carried, within a pixel, neither by its own motion nor by the camera's (refit; also tested where its own vector is ~0); a flat area
- * that moves is carried; or translucent text (ovl). FS_INTERP reads it for the pixel, its ring and the two sample positions (no copies of a HUD) */
+ * that moves is carried; or translucent text and thin lines (ovl). FS_INTERP reads it for the pixel, its ring and the two sample positions (no copies of a HUD) */
 static const char *FS_SMASK =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
@@ -310,14 +303,14 @@ static const char *FS_SMASK =
     "vec2 nb(int j) { vec2 q = vec2(0.125) / msz; return j == 0 ? vec2(0.0) : j == 1 ? vec2(q.x, 0.0) : j == 2 ? vec2(-q.x, 0.0) : j == 3 ? vec2(0.0, q.y) : vec2(0.0, -q.y); }\n"
     "float pc(vec3 x, vec2 r) { float m = 1.0; for (int j = 0; j < 5; j++) m = min(m, lum(abs(x - texture2D(texB, r + nb(j)).rgb))); return m; }\n"  /* how far colour x (of a) is from b at r or 1 pixel round it */
     "float pa(vec3 y, vec2 r) { float m = 1.0; for (int j = 0; j < 5; j++) m = min(m, lum(abs(kg * texture2D(texA, r + nb(j)).rgb - y))); return m; }\n"  /* the same for y (of b) in a */
-    "float ovl(vec2 p, vec2 d, vec3 x, vec3 y, float e) {\n"  /* thin anti-aliased HUD text is translucent: the world shows through, so a and b differ there (e); pixel by pixel,
+    "float ovl(vec2 p, vec2 d, vec3 x, vec3 y, float e) {\n"  /* thin anti-aliased HUD text is translucent: the world shows through, so a and b differ there (e, 0 on an opaque line); pixel by pixel,
                                                                 * no motion (its own, the camera's, either way) explains it as well as standing does */
     "  float c = pc(x, p + d); if (c - e < 0.02) return 0.0; c = min(c, pa(y, p - d)); if (c - e < 0.02) return 0.0;\n"  /* stop at the first motion that explains it (most of a moving world) */
     "  vec2 g = glob(); if (g != d) { c = min(c, pc(x, p + g)); if (c - e < 0.02) return 0.0; c = min(c, pa(y, p - g)); }\n"
     "  return smoothstep(0.02, 0.06, c - e); }\n"
     "float stat(vec2 p) { vec2 d = at(floor(p * msz)), dp = d * msz * 8.0; if (dot(dp, dp) < 2.25) { d = glob(); dp = d * msz * 8.0; if (dot(dp, dp) < 2.25) return 0.0; }\n"  /* p holds static content: about the same in a and b, and its patch carried by neither its own vector nor the camera's */
     "  vec3 x = kg * texture2D(texA, p).rgb, y = texture2D(texB, p).rgb; float e = lum(abs(x - y));\n"  /* a * k: a flash is not a change */
-    "  float o = e >= 0.015 && e < 0.2 ? ovl(p, d, x, y, e) : 0.0;\n"  /* (below 0.015 a flat moving area would pass; above 0.2 it is the world) */
+    "  float o = e < 0.2 ? ovl(p, d, x, y, e) : 0.0;\n"  /* above 0.2 it is the world. Exactly the same (e ~ 0) counts too: a thin line over a flat world, whose patch is mostly that world (car: carried) */
     "  if (e >= 0.06) return o;\n"  /* not the same in a and b: no patch carry search (most pixels of a moving world) */
     "  float c = car(p, p + d); if (c < SE0) return o;\n"  /* a's content at p carried forward */
     "  c = min(c, car(p - d, p)); if (c < SE0) return o;\n"  /* b's content at p carried from a */
