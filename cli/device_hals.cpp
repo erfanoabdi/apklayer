@@ -61,9 +61,6 @@ DeviceHal probeDeviceHal(const Layout& l, const std::string& domain) {
     }
     if (domain == "media") {
         if (!declares("android.hardware.media.c2") && !declares("android.hardware.media.omx")) return {-1, "the device declares no Codec2 or OMX store"};
-        // An AIDL Codec2 (an Android 15 vendor) is not wired up: its hardware decoder's frames never reach the Surface (docs/PLAN.md)
-        if (!deviceAidlHals("android.hardware.media.c2").empty())
-            return {-1, "the device's Codec2 is AIDL, not supported yet"};
         // docs/HALIUM.md "Hardware providers": the default on Halium (owner, 2026-11-09), hardware H.264 decode and encode on the Volla X23;
         // it takes its output buffers from the device's gralloc, so automatic only with graphics = device (cli/providers.cpp deviceDomain)
         return {30, "the device's Codec2 store (with graphics = device)"};
