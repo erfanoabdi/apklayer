@@ -23,9 +23,11 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Settings App info: "No permissions requested" (no permission controller); its buttons untested.
 - Drag and drop: no hover feedback, no app to desktop.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
+- Hub dialogs without a requesting package guess their owner.
 - Shell HELLO not verified: a client can name any package.
 - Flaky tests: autofill, credentials, spare-race, native-surface.
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
+- UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
 - UT: `apklayer stop` leaves always-on dead until next login.
 - Old AOT configuration files stay in the cache; two builds delete each other's cache.
 - AIDA64 aborts at render scale 200 (NVIDIA PC).
@@ -50,6 +52,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - videoview: assert which GPU ran.
 - NewPipe fullscreen player.
 - `ut` to `default` handover on a phone.
+- X23 recheck (codec list too); Lipstick with the new vsync source.
+- MacBook: 25 stale dbus sessions (owner's).
 - Input: real wheel, stylus, mouse capture; RTL and layouts; text-input-v3 on GNOME, KWin, Phosh.
 - Packaging: double-click APK, Flatpak portal, deb via pkexec, NVIDIA sandbox, a day with the sandbox, JDK 25 speed on phones, system-app reinstall.
 - Hardware: NFC, Bluetooth pairing, USB serial, push.
