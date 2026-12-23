@@ -426,6 +426,8 @@ final class AppEnvironment {
                 android.provider.DeviceConfig.setProperty("app_hibernation", "app_hibernation_enabled", "false", false);
                 // no screen saver is shipped: off, or Settings' Display page reads "On / null"
                 android.provider.Settings.Secure.putInt(app.getContentResolver(), "screensaver_enabled", 0);
+                // on an instance's first start this process reads 0 though the hub has written 1 (cause unknown), and Settings closes
+                android.provider.Settings.Global.putInt(app.getContentResolver(), android.provider.Settings.Global.DEVICE_PROVISIONED, 1);
             }
             // Robolectric's TimeManager throws until a configuration is set (Settings' Date & time page)
             if (app.getSystemService(android.app.time.TimeManager.class) instanceof android.app.time.TimeManager time)

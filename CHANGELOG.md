@@ -1,5 +1,6 @@
 ## 2026-12-23: release 0.5.26 prepared
 - Droidian phone, built 0.5.26 deb + bundle: Settings search (tap on a result raises the window), video, both cameras pass; apklayer data moved to /userdata.
+- Settings closed at its first launch in a new instance ("Device is not provisioned"): it writes the flag itself now.
 - runtime=0.5.26 (prebuilts 74cb3b56: Settings, SettingsIntelligence, flag storage, current Android libraries); meson version 0.5.26.
 
 ## 2026-12-23: Settings search (SettingsIntelligence as a hidden system app)
