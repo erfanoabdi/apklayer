@@ -3,6 +3,7 @@
 #include "apps.h"
 
 #include "config.h"
+#include "game_memory.h"
 #include "gamemode.h"
 #include "gpus.h"
 #include "logs.h"
@@ -234,6 +235,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
         teeLaunchOutput(inst, process.empty() ? package : process);
         own.push_back("-Dapklayer.applog=" + appLogPath(inst, process.empty() ? package : process));
     }
+    int game = mode == RunMode::App && isGame(l, package) ? holdGame(inst) : -1;  // before the hub, whose start asks for a spare
     if (mode == RunMode::App) {
         // the hub's JVM boots alongside the app's instead of after its Application.onCreate (HubStartup then finds it); an `apklayer hub` that finds
         // hub.lock taken (the hub is up) returns at once
@@ -355,7 +357,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
     app.blockSigpipe = true;
     if (sandboxOn()) sandboxSpawn(l, inst, app, package);  // the JVM as the app's own uid in its own view (cli/sandbox.cpp)
     if (jvmPid <= 0 && started[1] >= 0) { fcntl(started[1], F_SETFD, 0); app.env["APKLAYER_STARTED_FD"] = std::to_string(started[1]); }
-    if (started[0] >= 0) { startAppSpare(l, inst, started[0], sandboxPackage); close(started[0]); }
+    if (started[0] >= 0) { if (!gameRunning(inst)) startAppSpare(l, inst, started[0], sandboxPackage); close(started[0]); }
     if (mode == RunMode::Component && jvmPid <= 0) {
         // a cold service host has no window sink to clean up: become the JVM, so the launcher dies exactly when the host does (the hub restarts
         // a killed host as soon as its launcher is gone)
@@ -385,6 +387,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
     }
     unlink(record.c_str());
     if (vdisplay > 0) kill(vdisplay, SIGTERM);
+    if (game >= 0) { close(game); if (!sandboxOn()) wakeAppSpare(l, inst); }  // the spare the game's start did not leave behind (a sandboxed one is its package's)
     if (!appShell.empty()) unlink(appShell.c_str());  // the shell itself ends with this process (its parent)
     return status;
 }
