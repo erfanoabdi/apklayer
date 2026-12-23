@@ -519,7 +519,10 @@ std::vector<std::string> hostJvmArgs(const Layout& l, const Instance& inst, Nati
                                   // memory of the always-on JVMs (docs/history/PLAN-2026-11-10.md "app start speed on phones" 8): SerialGC never shrinks below the initial heap
                                   // (1/64 of RAM: 90 MB on a 6 GB phone, ~45 MB live in the hub), and the Android natives' freed malloc stays in glibc's
                                   // arenas (a trim gave back 3-25 MB a JVM). Measured on the phone: no slower start
-                                  "-XX:InitialHeapSize=32m", "-XX:TrimNativeHeapInterval=60000",
+                                  // 64m and not the earlier 32m: an app's young generation was ~10 MB and collected every 100 ms while it drew (haydn, F-Droid's
+                                  // first 17 s: 62 pauses 0.9 s -> 42 pauses 0.63 s, +8 MB RSS). MetaspaceSize: the default 21m was crossed twice while an app
+                                  // opened its first screens, each a full collection of 100-170 ms; a threshold only, nothing is committed for it
+                                  "-XX:InitialHeapSize=64m", "-XX:MetaspaceSize=128m", "-XX:TrimNativeHeapInterval=60000",
                                   // no /tmp/hsperfdata_<user>/<pid> per JVM (a 32 KB file written while it runs; jstat/jps only, jcmd <pid> needs none)
                                   "-XX:-UsePerfData",
                                   // a JVM defines ~5400 framework classes at start: with the default 32K buckets the symbol lookups of their constant pools
