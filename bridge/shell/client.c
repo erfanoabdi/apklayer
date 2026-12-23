@@ -129,14 +129,24 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
 {
     const int32_t *v = (const int32_t *)p;
     switch (type) {
-    case MSG_HELLO:
+    case MSG_HELLO: {
         if (len < 4) return;
         c->pid = v[0];
         snprintf(c->pkg, sizeof c->pkg, "%.*s", (int)(len - 4), (const char *)p + 4);
         fprintf(stderr, "[shell] %s (pid %d) connected\n", c->pkg, c->pid);
+        const uint8_t *sep = memchr(p + 4, 0, len - 4);
+        c->dialog_app[0] = 0;
+        if (sep && !strcmp(c->pkg, "apklayer.installer")) {
+            size_t n = (p + len) - (sep + 1);
+            if (n < sizeof c->dialog_app) {
+                memcpy(c->dialog_app, sep + 1, n);
+                c->dialog_app[n] = 0;
+            }
+        }
         display_refresh_changed();
         gamepad_client_hello(c);
         break;
+    }
     case MSG_WINDOW_CREATE: {
         if (len < 13 || len - 12 >= 1024) return;
         char text[1024];                        /* "path\0title", copied by length */

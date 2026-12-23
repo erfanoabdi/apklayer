@@ -10,7 +10,7 @@
  * handed to the compositor without copying. A buffer goes back to the app on wl_buffer.release.
  *
  * Wire format: little-endian {u32 type, u32 payload_len, payload}.
- *   app -> shell   1 HELLO          {i32 pid} utf8 package
+ *   app -> shell   1 HELLO          {i32 pid} utf8 package [\0 requesting package for hub dialogs]
  *                  2 WINDOW_CREATE  {i32 id, i32 w, i32 h} utf8 "shm-path\0title"
  *                  3 FRAME          {i32 id, i32 buf, i32 x, i32 y, i32 w, i32 h}  (damage rect)
  *                  4 WINDOW_DESTROY {i32 id}
@@ -152,6 +152,7 @@ struct client {
     size_t pend_len, pend_cap;
     int refresh_mhz;           /* last output rate sent to this client */
     char pkg[128];
+    char dialog_app[256];
     size_t last_clipboard_len;
     char *last_clipboard; /* per receiving JVM; focus changes must not suppress delivery */
     uint64_t last_rich_sig; /* clip_sig of the last rich clip exchanged with this JVM (echo suppression), 0 after plain text */
@@ -377,6 +378,7 @@ void window_frame(struct window *w, int buf, const int32_t *damage);  /* window.
 void client_vsync_request(struct client *c, int id); /* vsync.c */
 void client_vsync_forget(struct client *c);
 void vsync_source_changed(void);
+void vsync_buffer_commit(struct window *w);
 int vsync_timeout(void);  /* vsync.c: the main loop's wait for requests the compositor leaves unanswered */
 void vsync_due(void);
 void display_refresh_changed(void);

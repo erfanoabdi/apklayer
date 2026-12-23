@@ -68,6 +68,7 @@ static void show_initial(struct window *w)
 static void show(struct window *w, int buf, const int32_t *d)
 {
     w->framed = 1;
+    vsync_buffer_commit(w);
     wl_surface_attach(w->surface, w->buffers[buf], 0, 0);
     surface_damage(w->surface, d[0], d[1], d[2], d[3]);
     wl_surface_commit(w->surface);
@@ -155,14 +156,24 @@ void window_gamemode(int on)
             if (windows[i].client && windows[i].toplevel) window_set_fullscreen(&windows[i], 1);
 }
 
-/* The app window the hub's dialog belongs to: the focused one, else any other app's. NULL for every other client.
- * shortcut: a guess; with two apps open a background app's question can attach to the other one, have the hub name the package then. */
+/* Display HAL windows identify the app in their title. Direct clients use HELLO. */
+static int dialog_candidate(const struct window *candidate, const char *app)
+{
+    if (!candidate || !candidate->client || !candidate->toplevel ||
+        !strcmp(candidate->client->pkg, "apklayer.installer")) return 0;
+    if (!*app) return 1;  /* legacy or unscoped dialog */
+    if (candidate->proxy) return !strcmp(app, candidate->proxy->pkg);
+    const char *pkg = appinfo_package(candidate->title);
+    return !strcmp(app, pkg == candidate->title ? candidate->client->pkg : pkg);
+}
+
 static struct window *dialog_owner(const struct window *w)
 {
     if (strcmp(w->client->pkg, "apklayer.installer")) return NULL;
-    if (keyboard_focus && keyboard_focus->toplevel && strcmp(keyboard_focus->client->pkg, w->client->pkg)) return keyboard_focus;
+    const char *app = w->client->dialog_app;
+    if (dialog_candidate(keyboard_focus, app)) return keyboard_focus;
     for (int i = 0; i < MAX_WINDOWS; i++)
-        if (windows[i].client && windows[i].toplevel && strcmp(windows[i].client->pkg, w->client->pkg)) return &windows[i];
+        if (dialog_candidate(&windows[i], app)) return &windows[i];
     return NULL;
 }
 
@@ -198,19 +209,21 @@ void window_create(struct client *c, int id, int width, int height, const char *
     w->nav.pressed = NAV_NONE;
     w->dark = decor_dark();
     struct window *owner = dialog_owner(w);
-    const char *package = owner ? appinfo_package(owner->title[0] ? owner->title : owner->client->pkg) : appinfo_package(title[0] ? title : c->pkg);
+    const char *package = c->dialog_app[0] ? c->dialog_app : owner ? appinfo_package(owner->title[0] ? owner->title : owner->client->pkg) : appinfo_package(title[0] ? title : c->pkg);
     char label[256];
     appinfo_label(package, label, sizeof label);   /* apklayer patch: the window carries the app's real name, and the app id is its package (the desktop entry's StartupWMClass) */
     snprintf(w->label, sizeof w->label, "%s", label);
     if (wm_base) {
         w->xdg_surface = xdg_wm_base_get_xdg_surface(wm_base, w->surface);
         w->toplevel = xdg_surface_get_toplevel(w->xdg_surface);
-        xdg_toplevel_set_title(w->toplevel, owner ? title : label);  /* a dialog: its question */
+        xdg_toplevel_set_title(w->toplevel, (owner || c->dialog_app[0]) ? title : label);  /* a dialog: its question */
         const char *prefix = getenv("APKLAYER_APP_ID_PREFIX");  /* Lomiri: its app id is the desktop entry's name (cli/stack.cpp ensureShell) */
         char app_id[300];
         snprintf(app_id, sizeof app_id, "%s%s", prefix ? prefix : "", package);
         xdg_toplevel_set_app_id(w->toplevel, app_id);
-        if (owner) xdg_toplevel_set_parent(w->toplevel, owner->toplevel);  /* a dialog of that app's window, not a task of its own */
+        /* a dialog of that app's window, not a task of its own. Not in a Lomiri launch's shell (APP_ID): Lomiri shows a child off-centre, its buttons
+         * beyond the screen (haydn 2026-12-22); as a plain window of the app's process it fills the screen over the app */
+        if (owner && !getenv("APP_ID")) xdg_toplevel_set_parent(w->toplevel, owner->toplevel);
     } else wlshell_create(w, label, package);
     window_geometry_init(w);
     decoration_create(w);  /* asked before the first commit: its configure comes with the first one */

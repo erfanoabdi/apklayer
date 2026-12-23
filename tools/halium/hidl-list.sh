@@ -3,7 +3,7 @@
 # (listManifestByInterface, listByInterface) must name the device's instances inside a RUNNING stack (libhidl 0005: with the instance's own
 # hwservicemanager running, the stand-in must still forward to the host). Prints PASS or FAIL per HAL; the stack is stopped at the end.
 A=${APKLAYER:-$(command -v apklayer || echo /opt/click.ubuntu.com/apklayer.erfanoabdi/current/usr/bin/apklayer)}
-I="$A --instance ${1:-ut}"
+I="$A --instance ${1:-default}"
 fail=0
 $I permissions grant hello.camera android.permission.CAMERA >/dev/null 2>&1  # a fresh instance has none: the app would die at once and the wait below never end
 APKLAYER_JOPTS="-Dapklayer.runms=60000" $I run hello.camera >/dev/null 2>&1 &  # any app: it starts the stack

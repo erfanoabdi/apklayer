@@ -4,7 +4,7 @@ executable('apklayer', ['main.cpp', 'config.cpp', 'keymap.cpp', 'car.cpp', 'keym
   # APKLAYER_PLUGINDIR: where third-party hardware plugins install (apklayer-plugin.pc's plugindir, docs/PLUGINS.md)
   cpp_args: ['-DAPKLAYER_VERSION="@0@"'.format(version), '-DAPKLAYER_LIB="@0@"'.format(pkg_lib), '-DAPKLAYER_PLUGINDIR="@0@"'.format(plugin_dir)],
   # libutil: openpty (adb.cpp's pty shell) is libutil's before glibc 2.34 (Sailfish OS 5's 2.30); later it is libc's and libutil an empty stub
-  dependencies: [meson.get_compiler('cpp').find_library('util', required: false)],
+  dependencies: [meson.get_compiler('cpp').find_library('util', required: false), dependency('threads')],
   include_directories: include_directories('../bridge/hals/include', '../common'), install: true, install_dir: pkg_lib / 'cli')
 
 # the root half of the host-wide VPN (docs/VPN.md): run through pkexec where NetworkManager cannot make the TUN; polkit action names its path

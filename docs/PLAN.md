@@ -12,8 +12,12 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
+- Droidian, MediaTek Mali phone (0.5.25, 2026-12-23): SurfaceFlinger aborts in libGLES_mali.so (`bad_optional_access`) after `Failed to setpriority : mali-cmar-backend`; 155 restarts in one 30 s hub run. SoC not known yet.
 - Drag and drop: desktop -> app works; hover feedback (DRAG_LOCATION before the drop) and app -> desktop drags are not done.
-- X11: 150 % untried on a real 150 % desktop; a hub dialog's owner app is guessed (HubInstallDialog should name it), untried in mobile style.
+- X11: 150 % untried on a real 150 % desktop; hub dialogs without a requesting package still guess their owner. dialog parenting in mobile style is unchecked.
+- Shell HELLO is not verified: a client can name any package (also as the hub's dialog for another app).
+- `autofill` save checks and `credentials` (passkey, timeouts) fail at times beside 3 other groups, pass alone.
+- The handover of a running or always-on `ut` to `default` is untried on a phone.
 - X11: PRIMARY not bridged.
 - Ubuntu Touch haydn: release the camera/codec libs (av 0001-0009); X23 recheck (also its codec list with the CLI's `ro.media.xml_variant.` copy).
 - videoview passes on the MacBook with APKLAYER_GPU=renderD129 (AMD LINEAR path, 2026-12-16); the test does not assert which GPU ran.
@@ -35,6 +39,12 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
   reproduced in 11 + 8 sequential + 8 four-way parallel runs; the
   per-tree APKLAYER_NATIVE is not shared (tests/lib/vm.py), alone
   groups run serially. Next time: keep the app log at once.
+- Build server (`tools/aosp check`): the owner removes `vendor/apklayer/.find-ignore` and `vendor/apklayer-wgpu` (one source directory), then `tools/aosp setup`; the codec2 crop rect is only in the server's `vendor/apklayer` (commit 0d38958), not in `aosp/`.
+
+- UT cold start (haydn, 2026-12-22): F-Droid 13 s, DocumentsUI 17 s after `apklayer stop` (8 s and 6 s with the stack up): every JVM spends 0.65-0.9 s in the bionic linker loading libandroid_runtime and ~2 s on the framework before the app; F-Droid waits ~3 s for the hub's registration; boot broadcasts and restored jobs start other apps during an on-demand start of an always-on instance (~0.5-1 s); `apklayer stop` leaves the always-on unit dead until the next login.
+- UT screen changes (haydn, 2026-12-22): C1 still compiles 130-690 new methods (Compose, framework) after each F-Droid screen change, even on the 5th visit; `CompileThresholdScaling=0.2` gave no clear gain; app and framework classes come from custom loaders, outside the AOT cache. Touch to first buffer: median 21-29 ms before and after the vsync change (too noisy to call).
+- `~/.cache/apklayer/cds/*.aotconf.*` of an ended training of another key stay (1 GB seen).
+- UT smoothness (haydn, 2026-12-22): a few percent of scrolled frames a refresh late; F-Droid screen changes stall 100-280 ms (main thread + C1); SurfaceFlinger composites every frame (~20 % of a core); HWUI FrameMetrics never arrive (`-Dapklayer.perf`); Lipstick unchecked with the new vsync source.
 
 ## Checks still to run
 - AV1 through VA (needs a GPU with AV1 decode: Intel Arc/Xe, RDNA2+; the MacBook UHD 630 and Navi 14 have none) or the dav1ddec GStreamer element (Ubuntu 26.04 ships none: not in plugins-bad/good/libav; only gst-plugins-rs gst-plugin-dav1d, unpackaged, needs cargo build; only aom av1dec exists, not accepted by codec.c; unverified).

@@ -10,6 +10,11 @@ namespace apklayer {
 static std::string compositorKey(const Layout& l);  // below: the compositor socket's identity
 
 namespace {
+// The shell's exit status when the compositor answered and has none to give (bridge/shell/feedback.c). Cached as kNone: Lomiri never gives any, and
+// asking again cost 0.56 s in every process of a launch, some 5 s of a 10 s start on a Xiaomi haydn (2026-12-22).
+constexpr int kNothingToGive = 3;
+const char* const kNone = "none";
+
 // The compositor's GPU as a sysfs device path: the shell asks linux-dmabuf v4 for its main device (bridge/shell/feedback.c). Cached per compositor
 // (its socket's identity on the first line, compositorKey), and only an answer: a failed query is asked again at the next launch. Before, the first
 // answer held for the whole session, a failure ("-") too: mp100's always-on instance asked 9 s after boot, before KWin was up, and every app of that
@@ -23,6 +28,7 @@ std::string compositorDevice(const Layout& l) {
     std::string cache = join(l.runtimeHome, "apklayer-compositor-gpu");
     if (auto cached = readFile(cache)) {
         std::vector<std::string> lines = split(*cached, '\n');
+        if (lines.size() >= 2 && lines[0] == key && trim(lines[1]) == kNone) return "";
         if (lines.size() >= 2 && lines[0] == key && !trim(lines[1]).empty() && trim(lines[1]) != "-") return trim(lines[1]);
     }
     std::string device;
@@ -33,8 +39,9 @@ std::string compositorDevice(const Layout& l) {
         int status = 0;
         device = trim(runCapture(q, &status));
         if (status != 0) device.clear();
+        if (status == kNothingToGive) writeFile(cache, key + "\n" + kNone + "\n");
     }
-    if (!device.empty()) writeFile(cache, key + "\n" + device + "\n");  // no Wayland yet, or no dmabuf feedback (v3 compositor): asked again next time
+    if (!device.empty()) writeFile(cache, key + "\n" + device + "\n");  // no Wayland yet, or the query failed: asked again next time
     return device;
 }
 
@@ -94,6 +101,7 @@ std::string compositorModifiers(const Layout& l) {
     std::string cache = join(l.runtimeHome, "apklayer-compositor-modifiers");
     if (auto cached = readFile(cache)) {
         std::vector<std::string> lines = split(*cached, '\n');
+        if (lines.size() >= 2 && lines[0] == key && trim(lines[1]) == kNone) return "";
         if (lines.size() >= 2 && lines[0] == key && modifierList(trim(lines[1]))) return trim(lines[1]);
     }
     std::string mods;
@@ -106,6 +114,7 @@ std::string compositorModifiers(const Layout& l) {
         int status = 0;
         mods = trim(runCapture(q, &status));
         if (status != 0 || !modifierList(mods)) mods.clear();  // no feedback, or an older shell: the HAL keeps such buffers LINEAR
+        if (status == kNothingToGive) writeFile(cache, key + "\n" + kNone + "\n");
     }
     if (!mods.empty()) writeFile(cache, key + "\n" + mods + "\n");  // a failed query is not cached: the next launch asks again
     return mods;

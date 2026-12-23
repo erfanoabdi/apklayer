@@ -3,6 +3,7 @@
 #include "stack.h"
 
 #include <algorithm>
+#include <fstream>
 #include <sstream>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -19,7 +20,20 @@ std::string waylandSocket(const Layout& l) {
     return name[0] == '/' ? name : join(l.runtimeHome, name);
 }
 
+// The kernel's table first, without a connection: Lomiri takes new ones in turn, about 0.6 s each, and the window shell's waited behind every
+// process's probe (haydn, 2026-12-22). Not listed (another network namespace: a Flatpak), a connection still tells.
+bool listed(const std::string& path) {
+    std::ifstream table("/proc/net/unix");
+    for (std::string line; std::getline(table, line);) {
+        std::istringstream fields(line);
+        std::string num, refs, protocol, flags, type, state, inode, name;
+        if (fields >> num >> refs >> protocol >> flags >> type >> state >> inode >> name && name == path && (strtoul(flags.c_str(), nullptr, 16) & 0x10000)) return true;  // __SO_ACCEPTCON
+    }
+    return false;
+}
+
 bool listening(const std::string& path) {
+    if (listed(path)) return true;
     sockaddr_un a{};
     a.sun_family = AF_UNIX;
     if (path.size() >= sizeof a.sun_path) return false;

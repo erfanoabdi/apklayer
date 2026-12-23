@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""tools/aosp: what apklayer needs in a LineageOS tree (docs/AOSP-BUILDS.md).
+  tools/aosp check     what is missing or stale (reads the tree, writes nothing there); exit 1 if something is
+  tools/aosp setup     apply the missing patches/aosp patches, mirror aosp/ into vendor/apklayer (tools/sync-aosp.sh)
+  tools/aosp off       reverse those patches and hide vendor/apklayer from Soong, for a phone ROM build of the same tree.
+                       Deletes the files the patches add: the owner's command, agents do not run it on the build server.
+  tools/aosp modules   the module names of aosp/**/Android.bp, for `m`
+The tree is AOSP_TREE (default los24) on AOSP_HOST (default aer_erfan_ubuntu; empty: this machine), relative to home."""
+import base64
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+HOST = os.environ.get("AOSP_HOST", "aer_erfan_ubuntu")
+TREE = os.environ.get("AOSP_TREE", "los24")
+DEST = "vendor/apklayer"
+# Not reproducible from patches/aosp on every tree (docs/PATCHES.md "binary_translation rounds 7-13"): reported only.
+SPECIAL = ("frameworks/libs/binary_translation",)
+LOCKS = ("deps/android-tree-files.lock", "deps/android-tree-files-x86_64.lock")
+
+# Runs on the tree's host, from stdin; reads only.
+GATHER = r'''
+import base64, hashlib, json, os, subprocess, sys
+req = json.loads(base64.b64decode(REQ))
+os.chdir(os.path.expanduser(req["tree"]))
+def git(p, *a):
+    r = subprocess.run(["git", "-C", p, *a], capture_output=True, text=True)
+    return r.returncode, r.stdout.strip()
+def sha(f):
+    h = hashlib.sha256()
+    with open(f, "rb") as s:
+        for b in iter(lambda: s.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+def blob(f):
+    with open(f, "rb") as s:
+        data = s.read()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+def listing(d):
+    out = {}
+    for root, dirs, files in os.walk(d):
+        dirs[:] = [x for x in dirs if x != ".git"]
+        for f in files:
+            p = os.path.join(root, f)
+            out[os.path.relpath(p, d)] = blob(p)
+    return out
+res = {"projects": {}, "vendor": {}, "outputs": {}}
+for name, p in req["projects"].items():
+    info = {"files": {}, "exists": os.path.isdir(name)}
+    if info["exists"]:
+        info["head"] = git(name, "rev-parse", "HEAD")[1]
+        info["based"] = git(name, "merge-base", "--is-ancestor", p["rev"], "HEAD")[0] == 0
+        info["stash"] = sum("apklayer" in l for l in git(name, "stash", "list")[1].splitlines())
+        for f in p["files"]:
+            path = os.path.join(name, f)
+            if os.path.isfile(path):
+                with open(path, "rb") as s:
+                    info["files"][f] = base64.b64encode(s.read()).decode()
+    res["projects"][name] = info
+for d in sorted(os.listdir("vendor")):
+    if d.startswith("apklayer"):
+        res["vendor"][d] = {"files": listing("vendor/" + d), "hidden": os.path.exists("vendor/%s/.find-ignore" % d)}
+for f in req["outputs"]:
+    if os.path.isfile(f):
+        res["outputs"][f] = sha(f)
+res["building"] = subprocess.run(["pgrep", "-af", "[s]oong_ui|[n]inja"], capture_output=True, text=True).stdout
+s = os.statvfs(".")
+res["disk"] = [100 - 100 * s.f_bavail // s.f_blocks, s.f_bavail * s.f_frsize >> 30]
+json.dump(res, sys.stdout)
+'''
+
+
+def on_host(command, **kw):
+    """command (a shell string) on the tree's host."""
+    return subprocess.run(["ssh", "-o", "BatchMode=yes", HOST, command] if HOST else ["sh", "-c", command], **kw)
+
+
+def patch_sets():
+    """{project: [patch files]} from patches/aosp."""
+    root = REPO / "patches/aosp"
+    sets = {}
+    for f in sorted(root.rglob("*.patch")):
+        sets.setdefault(str(f.parent.relative_to(root)), []).append(f)
+    return sets
+
+
+def touched(patches):
+    names = set()
+    for p in patches:
+        for m in re.finditer(r"^(?:---|\+\+\+) [ab]/(\S+)", p.read_text(errors="replace"), re.M):
+            names.add(m.group(1))
+    return sorted(names)
+
+
+def sources():
+    """What vendor/apklayer holds: aosp/ plus the host HALs' C headers (as tools/sync-aosp.sh lays them out)."""
+    out = {}
+    for f in (REPO / "aosp").rglob("*"):
+        if f.is_file():
+            out[str(f.relative_to(REPO / "aosp"))] = f
+    shared = REPO / "bridge/hals/include"
+    for include in sorted(REPO.glob("bridge/hals/*/include")):
+        for d in (include, shared):
+            for f in d.rglob("*"):
+                if f.is_file():
+                    out[f"hals/{include.parent.name}/host-include/{f.relative_to(d)}"] = f
+    return out
+
+
+def blob(f):
+    data = f.read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def unknown_to_repo(files):
+    """Files of the tree's vendor/apklayer whose content no commit here has: work that exists only on the tree."""
+    want = sources()
+    return sorted(k for k, v in files.items() if k in want and v != blob(want[k])
+                  and subprocess.run(["git", "-C", REPO, "cat-file", "-e", v], capture_output=True).returncode)
+
+
+def lock_rows():
+    """{tree output path: released sha256} of the files apklayer changes."""
+    rows = {}
+    for lock in LOCKS:
+        for line in (REPO / lock).read_text().splitlines():
+            c = line.split()
+            if len(c) >= 5 and not c[0].startswith("#") and c[4] in ("apklayer", "patched"):
+                rows[c[3]] = c[0]
+    return rows
+
+
+def modules():
+    kinds = r"cc_library_shared|cc_library|cc_binary|rust_ffi_shared|java_library"
+    names = []
+    for bp in sorted((REPO / "aosp").rglob("Android.bp")):
+        for m in re.finditer(rf'^(?:{kinds})\s*\{{.*?^\s+name:\s*"([^"]+)"', bp.read_text(), re.M | re.S):
+            names.append(m.group(1))
+    return names
+
+
+def gather(outputs=True):
+    req = {"tree": TREE, "outputs": sorted(lock_rows()) if outputs else [],
+           "projects": {name: {"rev": (p[0].parent / "REVISION").read_text().strip(),
+                               "files": [] if name in SPECIAL else touched(p)} for name, p in patch_sets().items()}}
+    script = "REQ = %r\n" % base64.b64encode(json.dumps(req).encode()).decode() + GATHER
+    r = on_host("python3 -", input=script, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit("tools/aosp: cannot read the tree: " + r.stderr.strip())
+    return json.loads(r.stdout)
+
+
+def applied_count(patches, files):
+    """How many patches of the series these file contents carry: (count, None) or (None, error).
+    patches/apply decides, on a throwaway local copy of the touched files."""
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, data in files.items():
+            f = Path(tmp, name)
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(base64.b64decode(data))
+        r = subprocess.run([REPO / "patches/apply", *patches, tmp], capture_output=True, text=True)
+    if r.returncode:
+        return None, (r.stderr.strip().splitlines() or ["patches/apply failed"])[-1].replace(tmp, "<tree>")
+    return sum(line.startswith("already applied") for line in r.stdout.splitlines()), None
+
+
+def states(data):
+    """{project: (applied count or None, total, note)} of the projects patches/apply can judge."""
+    out = {}
+    for name, patches in patch_sets().items():
+        info = data["projects"][name]
+        if name in SPECIAL:
+            continue
+        if not info["exists"]:
+            out[name] = (None, len(patches), "project is not in the tree")
+            continue
+        n, error = applied_count(patches, info["files"])
+        out[name] = (n, len(patches), error or "")
+    return out
+
+
+def check():
+    data = gather()
+    bad = []
+
+    def report(ok, text):
+        print(("  ok   " if ok else "  MISS ") + text)
+        if not ok:
+            bad.append(text)
+
+    print(f"tree {HOST or 'local'}:{TREE}, disk {data['disk'][0]}% used ({data['disk'][1]} GB free)")
+    if data["building"]:
+        print("a build is running:\n" + data["building"])
+    print("patches/aosp:")
+    for name, (n, total, note) in states(data).items():
+        info = data["projects"][name]
+        stash = f", {info['stash']} apklayer stash(es) kept" if info.get("stash") else ""
+        base = "" if info.get("based", True) else ", HEAD does not contain the pinned REVISION"
+        report(n == total, f"{name}: " + (note if n is None else f"{n}/{total} applied") + base + stash)
+    for name in SPECIAL:
+        info = data["projects"][name]
+        print(f"  --   {name}: not judged (docs/PATCHES.md), HEAD {info.get('head', '-')[:10]}, "
+              f"{info.get('stash', 0)} apklayer stash(es)")
+
+    print("sources:")
+    want = {k: blob(f) for k, f in sources().items()}
+    have = data["vendor"].get(Path(DEST).name, {"files": {}, "hidden": False})
+    differ = sorted(k for k in want if k in have["files"] and have["files"][k] != want[k])
+    missing = sorted(set(want) - set(have["files"]))
+    extra = sorted(set(have["files"]) - set(want) - {".find-ignore"})
+    for label, names in (("differ from aosp/", differ), ("missing", missing), ("not in the repo", extra)):
+        if names:
+            report(False, f"{DEST}: {len(names)} files {label}: {' '.join(names[:6])}{' ...' if len(names) > 6 else ''}")
+    if not (differ or missing or extra):
+        report(True, f"{DEST} matches aosp/")
+    only = unknown_to_repo(have["files"])
+    if only:
+        report(False, f"{DEST}: content no commit here has, bring it into aosp/ before setup: {' '.join(only)}")
+    if have["hidden"]:
+        report(False, f"{DEST}/.find-ignore hides it from Soong (tools/aosp off, or by hand): remove it to build")
+    for d in data["vendor"]:
+        if d != Path(DEST).name:
+            report(False, f"vendor/{d} is a second source directory: Soong builds whatever is visible there; remove it")
+
+    print("outputs (against the released deps locks; a difference is a newer or a stale build):")
+    rows = lock_rows()
+    stale = sorted(k for k, v in data["outputs"].items() if v != rows[k])
+    print(f"  {len(data['outputs'])} of {len(rows)} built, {len(stale)} differ from the lock")
+    for k in stale:
+        print("       " + k)
+    print(f"\n{len(bad)} problem(s)" + ("; `tools/aosp setup` applies patches and mirrors aosp/" if bad else ""))
+    return 1 if bad else 0
+
+
+def git_apply(project, patch, reverse):
+    cmd = f"git -C {shlex.quote(TREE + '/' + project)} apply --whitespace=nowarn {'-R' if reverse else ''}"
+    r = on_host(cmd, input=patch.read_bytes(), capture_output=True)
+    if r.returncode:
+        sys.exit(f"tools/aosp: {patch.name} in {project}: {r.stderr.decode().strip()}")
+    print(("reversed " if reverse else "applied ") + f"{project}: {patch.name}")
+
+
+def change(reverse):
+    data = gather(outputs=False)
+    if data["building"]:
+        sys.exit("tools/aosp: a build is running, not touching the tree:\n" + data["building"])
+    state = states(data)
+    # all projects must be judged before the first one is written
+    broken = [f"{name}: {note}" for name, (n, _, note) in state.items() if n is None]
+    if broken:
+        sys.exit("tools/aosp: nothing changed, these need a look first:\n  " + "\n  ".join(broken))
+    sets = patch_sets()
+    for name, (n, total, _) in state.items():
+        for p in reversed(sets[name][:n]) if reverse else sets[name][n:]:
+            git_apply(name, p, reverse)
+
+
+def setup():
+    only = unknown_to_repo(gather(outputs=False)["vendor"].get(Path(DEST).name, {"files": {}})["files"])
+    if only and os.environ.get("AOSP_OVERWRITE") != "1":
+        sys.exit(f"tools/aosp: nothing changed. {DEST} holds content this repo never had (sync would write over it):\n  "
+                 + "\n  ".join(only) + "\nbring it into aosp/, or AOSP_OVERWRITE=1 (it stays in that directory's git history)")
+    change(False)
+    env = dict(os.environ, SYNC_RUN=f"ssh {HOST}" if HOST else "env", SYNC_DEST=f"{TREE}/{DEST}")
+    subprocess.run([REPO / "tools/sync-aosp.sh", "tools/aosp setup"], env=env, check=True)
+    data = gather(outputs=False)
+    if data["vendor"][Path(DEST).name]["hidden"]:
+        print(f"\n{DEST}/.find-ignore still hides the modules from Soong: remove it before building.")
+    print(f"\nbuild (in {TREE}, after patches/aosp and the CHANGELOG build log line):\n"
+          "  source build/envsetup.sh && breakfast gsi_arm64 userdebug && m " + " ".join(modules()))
+    return 0
+
+
+def off():
+    change(True)
+    r = on_host(f"touch {shlex.quote(TREE + '/' + DEST + '/.find-ignore')}")
+    print(f"{DEST} is hidden from Soong; `tools/aosp setup` after removing {DEST}/.find-ignore brings it back")
+    return r.returncode
+
+
+if __name__ == "__main__":
+    commands = {"check": check, "setup": setup, "off": off, "modules": lambda: print(" ".join(modules())) or 0}
+    if len(sys.argv) != 2 or sys.argv[1] not in commands:
+        sys.exit(__doc__)
+    sys.exit(commands[sys.argv[1]]())

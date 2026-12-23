@@ -126,6 +126,7 @@ void dshm_show(struct window *w, int buf, const int32_t *damage)
     ioctl(s->in[buf].fd, DMA_BUF_IOCTL_SYNC, &sync);
     s->out[o].busy = 1;
     w->framed = 1;
+    vsync_buffer_commit(w);
     wl_surface_attach(w->surface, s->out[o].b, 0, 0);
     surface_damage(w->surface, damage[0], damage[1], damage[2], damage[3]);
     wl_surface_commit(w->surface);

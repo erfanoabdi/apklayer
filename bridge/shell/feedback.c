@@ -118,7 +118,8 @@ void dmabuf_bind(struct wl_registry *r, uint32_t name, uint32_t ver)
 /* The compositor's GPU as its sysfs device directory (the same for its primary and render node); 1 when unknown. */
 int print_compositor_gpu(void)
 {
-    if (!dmabuf_have_main_device) { fprintf(stderr, "[shell] the compositor gives no dmabuf feedback (linux-dmabuf v4)\n"); return 1; }
+    /* 3: the compositor answered and has none to give (Lomiri), which the CLI keeps; 1 is a failure, asked again (cli/gpus.cpp) */
+    if (!dmabuf_have_main_device) { fprintf(stderr, "[shell] the compositor gives no dmabuf feedback (linux-dmabuf v4)\n"); return 3; }
     char link[64], path[PATH_MAX];
     snprintf(link, sizeof link, "/sys/dev/char/%u:%u/device", major(dmabuf_main_device), minor(dmabuf_main_device));
     if (!realpath(link, path)) { fprintf(stderr, "[shell] %s: %s\n", link, strerror(errno)); return 1; }
@@ -132,5 +133,5 @@ int print_compositor_modifiers(void)
 {
     for (int i = 0; i < dmabuf_pairs_n; i++) printf("%s%x:%llx", i ? " " : "", dmabuf_pairs[i].format, (unsigned long long)dmabuf_pairs[i].modifier);
     printf("\n");
-    return dmabuf_pairs_n ? 0 : 1;
+    return dmabuf_pairs_n ? 0 : 3;  /* 3: as above */
 }

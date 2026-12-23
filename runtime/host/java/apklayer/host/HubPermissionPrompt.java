@@ -79,7 +79,7 @@ final class HubPermissionPrompt {
             Boolean yes = place ? null : answered.get(group);
             if (place && location == null && !fine && packages.holds(pkg, FINE)) yes = true;  // precise includes approximate
             else if (place) {
-                if (location == null) location = askLocation(label, Arrays.asList(names).contains(FINE));
+                if (location == null) location = askLocation(pkg, label, Arrays.asList(names).contains(FINE));
                 yes = location[0] != 2 && (!fine || location[1] == 0);
                 once = location[0] == 1;
                 approximate = location[0] != 2 && fine && !yes;
@@ -89,7 +89,7 @@ final class HubPermissionPrompt {
                 String question = "Allow " + label + " to " + group + "?";
                 String body = group.equals(BACKGROUND_LOCATION) ? label + " can use your location while you use it. Allow it also when you do not?" : "You can change this later in the apklayer manager.";
                 boolean background = group.equals(BACKGROUND_LOCATION);
-                try { yes = dialogs.submit(() -> HubInstallDialog.ask(question, body, background ? "Allow all the time" : "Allow", background ? "Only while using the app" : "Don't allow")).get(); }
+                try { yes = dialogs.submit(() -> HubInstallDialog.forApp(pkg, () -> HubInstallDialog.ask(question, body, background ? "Allow all the time" : "Allow", background ? "Only while using the app" : "Don't allow"))).get(); }
                 catch (Exception interrupted) { yes = false; }
             }
             answered.put(group, yes);
@@ -107,12 +107,12 @@ final class HubPermissionPrompt {
     }
 
     /** The location screen: {button, radio}: button 0 "While using the app", 1 "Only this time", 2 "Don't allow"; radio 0 "Precise", 1 "Approximate". */
-    private int[] askLocation(String label, boolean preciseAsked) {
+    private int[] askLocation(String pkg, String label, boolean preciseAsked) {
         int[] picked = {0};
         String[] radios = preciseAsked ? new String[] {"Precise", "Approximate"} : new String[] {"Approximate"};
         try {
-            int button = dialogs.submit(() -> HubInstallDialog.choose("Allow " + label + " to " + LOCATION + "?", "", radios, picked,
-                    new String[] {"While using the app", "Only this time", "Don't allow"}, new String[] {"yes", "once", "no"})).get();
+            int button = dialogs.submit(() -> HubInstallDialog.forApp(pkg, () -> HubInstallDialog.choose("Allow " + label + " to " + LOCATION + "?", "", radios, picked,
+                    new String[] {"While using the app", "Only this time", "Don't allow"}, new String[] {"yes", "once", "no"}))).get();
             return new int[] {button, preciseAsked ? picked[0] : 1};
         }
         catch (Exception interrupted) { return new int[] {2, 0}; }
@@ -129,7 +129,7 @@ final class HubPermissionPrompt {
         String channels = HubNotificationChannels.list(pkg).stream().map(c -> c.getName() + " (" + levels[Math.max(0, Math.min(c.getImportance(), 4))] + ")").collect(java.util.stream.Collectors.joining(", "));
         String body = "Notifications are " + (off ? "off" : "on") + "." + (channels.isEmpty() ? "" : "\nChannels: " + channels);  // one switch per visit: the app asks again to see the page
         try {
-            if (!dialogs.submit(() -> HubInstallDialog.ask("Notifications of " + label, body, off ? "Turn on" : "Turn off", "Close")).get()) return;
+            if (!dialogs.submit(() -> HubInstallDialog.forApp(pkg, () -> HubInstallDialog.ask("Notifications of " + label, body, off ? "Turn on" : "Turn off", "Close"))).get()) return;
         }
         catch (Exception interrupted) { return; }
         if (off) HostRuntimePermissions.answer(pkg, post, true);
@@ -141,7 +141,7 @@ final class HubPermissionPrompt {
         String name = role.substring(role.lastIndexOf('.') + 1).replace('_', ' ').toLowerCase();
         String question = "Set " + HubInstaller.labelOf(pkg, pkg) + " as your default " + name + " app?";
         try {
-            boolean yes = dialogs.submit(() -> HubInstallDialog.ask(question, "", "Set as default", "Cancel")).get();
+            boolean yes = dialogs.submit(() -> HubInstallDialog.forApp(pkg, () -> HubInstallDialog.ask(question, "", "Set as default", "Cancel"))).get();
             if (yes) HostRoles.record(pkg, role);
             return yes;
         }

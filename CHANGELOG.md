@@ -6,6 +6,67 @@
 - fgsim (it now prints the interval of new pictures): 30 fps with 5 % frame-time spread on 60 to 240 Hz, x2 and x4: sd 0.00 everywhere (before up to 3.2). x4 where a game goes between 18 and 30 fps on 180 Hz shows fewer pictures than max did (every 2nd refresh in the slow parts).
 - Not run: a real game, and a real screen (the tablet's was locked).
 
+## 2026-12-23: Halium's default instance is `default`; Skip no longer hides setup for good
+- `ut` is gone as the default name. A phone's data stays in `apklayer/ut` and is used as `default`; `--instance ut` is an alias; an always-on `ut` unit moves to `default`, a stack still running as `ut` is stopped. The default instance of a phone uses the userspace binder only (`/dev/binder` is the phone's own).
+- The manager shows the first-run screen again when the data home was marked (Skip writes the same marker as finishing) but has no apps and `apklayer setup --check` says the runtime is missing.
+- Checked on the UTM VM with fake Halium markers (9 checks) and a stand-in CLI for the manager. On haydn (UT), a copy of the `ut` data: `default` lists it and starts F-Droid (screenshot), userspace binder, kernel and `remove ut` refused. The live handover (running or always-on `ut`) not run on a phone.
+
+## 2026-12-23: hub dialog ownership
+- Permission and installer prompts now name the requesting package in HELLO. The shell leaves the dialog unparented if that app has no window. Local Java socket and isolated C selection checks passed. VM configuration unavailable.
+- Checked on the UTM VM before merging (#19): `permissions`, `credentials`, `installer` pass, `autofill` passes alone (13/13); fake clients against the built shell: a background app's dialog is parented to its own window. `x11` skipped (tools missing). Follow-up fix: an over-long dialog app name no longer skips the rest of HELLO.
+
+## 2026-12-22: the Files app opens about 5 s sooner on a cold phone (documents providers start together)
+- DocumentsUI draws nothing until it has the roots of every documents provider, asks one after another, and each needed a process (a JVM) started first; it gave up after its timeout on top. When a window app holding `MANAGE_DOCUMENTS` registers, the hub now starts all documents providers at once (`HubProviders.createDocumentProviders`, as on a data home's first boot).
+- haydn (UT, big cores capped at 1.08 GHz), cold start after `apklayer stop` to the first frame: 22.0-23.8 s with "Timeout waiting for first update" (3 runs) -> 16.6-18.0 s without (5 runs). F-Droid unchanged (13.1 s). Not run: the `providers` test group (no VM here).
+
+## 2026-12-22: Ubuntu Touch: no full GCs while an app opens its screens
+- Initial Java heap 32 -> 64 MB, metaspace threshold 128 MB (`cli/env.cpp`, every platform). haydn, F-Droid's first 17 s: 62 collections, 870-900 ms, 2 full (165-170 ms) -> 42, 630-660 ms, none (longest 36 ms); resident memory 477 -> 469 MB.
+- Measured and left alone on haydn: Lomiri runs the panel at 60 Hz only (`wl_output` 1080x2400@60; DRM mode 60); Android's thermal daemon capped both big clusters at 1.08 GHz while testing (phone 44 °C battery, 49 °C skin, charging); a screen change in F-Droid stalls 100-280 ms with its main thread and C1 compiler threads busy; uclamp on all processes changed nothing there.
+
+## 2026-12-22: Ubuntu Touch: apps get one vsync a refresh again (scrolling and animations judder less)
+- Lomiri (Mir) answers a frame request that rides a commit without a buffer at once (0.06 ms; the shell's way to ask), so apps, their Choreographers and SurfaceFlinger's vsync timeline got a few hundred vsyncs a second and frame times that jumped. The shell now notices such a compositor and takes its frame callbacks from the commits that attach the app's buffers, with the clock in phase for the rest (`bridge/shell/vsync.c`).
+- haydn (panel in 60 Hz: Lomiri offers no other mode), vsync interval the app is told in a UiBench animation: 11-12 ms, sd 6.6 -> 16.7-16.9 ms, sd 2.4-2.7; F-Droid, a 5 s window: 2399 answers 2.1 ms apart -> 296, 16.9 ms apart. CPU of the stack over 20 s of scrolling: UiBench RecyclerView 13.0 -> 11.7 s, F-Droid 14.5 -> 12.8-14.5 s. Frames at the shell stay 60 a second; a few more of them are late than with the old queue of frames (>20 ms: 1.1 -> 1.4 % scrolling, 1.8 -> 3.2 % animating).
+
+## 2026-12-22: Sailfish build of 0.5.25 failed to link (no Sailfish packages in that release)
+- `keepLomiriAppShellRunning` uses a thread; glibc 2.30 needs libpthread linked (`cli/meson.build`). Not yet built on Sailfish: the next release's job is the check.
+
+## 2026-12-22: one command for the AOSP side (`tools/aosp`)
+- `tools/aosp check|setup|off|modules` (docs/AOSP-BUILDS.md). `tools/sync-aosp.sh` removes nothing by default and defaults to the build server.
+- Found on `aer_erfan_ubuntu` (read only, nothing changed there, no build): the apklayer patches were stashed on 2026-12-20 for a phone build ("apklayer: stashed 2026-12-20 for clean haydn build", same content as `patches/aosp`); only `frameworks/av` has them again. `vendor/apklayer` is hidden by `.find-ignore`; builds used the copy `vendor/apklayer-wgpu`.
+- `setup` + `check` + `off` round trip on a local copy of the server's unpatched files: 11 projects applied, then clean again. Not run on the server.
+
+## 2026-12-22: release 0.5.25 (runtime 0.5.23, prebuilts c145027e)
+- Ubuntu Touch: apps start faster; no more stuck splash when the screen goes off during a start, black cards after closing and reopening, or popups as a separate "Unknown app". A failed system app install says why.
+
+## 2026-12-22: Ubuntu Touch: dead black switcher cards reproduced and verified fixed (no code change)
+- Unfixed build, haydn: swipe F-Droid's card away and tap the launcher icon at once. 3 of 8 tries left a black card (with no apklayer process, or beside the live window); one more reopen started nothing. The closed copy was still ending (once 10 s, killed at its exit deadline); a launch that ends without a window leaves Lomiri's splash card.
+- With `closedLaunchEnded()` (9971a039) and the other fixes, the same steps 8 times: one card with content each time.
+
+## 2026-12-22: Ubuntu Touch: dead switcher cards, repeat checks on haydn (no code change)
+- 8 random rounds of launcher taps, close, quick reopen, screen off and unlock: one F-Droid card with content after each. Closing the card 0.8-4.5 s into a launch: no card, no process left.
+- The two black cards with no process seen before the fixes were not reproduced on purpose; a replay of the screen-off launches on the unfixed build made none.
+- Only from a terminal: two `lomiri-app-launch` calls within a second start two copies (two cards); closing one can leave a copy running with no card. The launcher only focuses the running app.
+
+## 2026-12-22: Ubuntu Touch: apps start about 2 s faster again (the CLI no longer connects to see whether the compositor listens)
+- Every `apklayer` process connected twice to the Wayland socket to choose its backend; Lomiri takes connections in turn (about 0.6 s each) and the window shell's waited. `/proc/net/unix` now answers, a connection only where the socket is not listed (`cli/nested.cpp`).
+- haydn, `lomiri-app-launch` to F-Droid's activity: 6.5 s -> 4.6 s (8 runs; 9 display connections -> 1); screenshots: its screen at 5 s, the list filled at 6 s. What is left is mostly F-Droid's own start.
+
+## 2026-12-22: Ubuntu Touch: permission and install questions belong to the asking app, not an "Unknown app"
+- A drawer launch links its shell as `app-<package>.sock` (`cli/halium.cpp`); the hub asks there (`HubInstallDialog.forApp`: permissions, role, notification page, install and install-source questions), else on the shared shell. In a launch's shell (`APP_ID`) the dialog gets no xdg parent: Lomiri shows a child off-centre with its buttons beyond the screen (`bridge/shell/window.c`).
+- haydn: F-Droid's "Allow ... to install apps?" fills the screen; while open it is a second card named F-Droid, gone once answered. Checked with that question only. The changed classes and the shell were built on the phone.
+
+## 2026-12-22: Ubuntu Touch: closing an app and opening it again at once left nothing running
+- The closed launch takes about 2.4 s to end (closed while loading). A new drawer launch found its record, handed itself to it (`activate ... no such window`) and exited; then the old one ended. It now waits for the earlier drawer launch to end and starts normally (`cli/halium.cpp`).
+- haydn, `lomiri-app-launch`, Alt+F4 1-5 s into the start, reopened 0.1-0.3 s later: 11 of 11 end with the app running (before: the first such try left nothing).
+
+## 2026-12-22: Ubuntu Touch: screen off while an app loads left it stuck for good
+- The drawer launch's window shell lives in Lomiri's app unit; Lomiri SIGSTOPs it at screen off and does not resume an app it stopped while still starting: splash for good, the card ignores close, the icon only returns to it. The launch's parent process now resumes its shell whenever it is stopped (`cli/halium.cpp`).
+- haydn, screen off 2, 3.5 and 5 s into an F-Droid start: before, stuck every time (shell state T); after, loads all three times.
+- Build log (server, `gsi_arm64`, `m libapklayer_vdisplay` twice, a change that was then reverted): the server installs this library from `vendor/apklayer-wgpu`, so neither build held the change; `out/target/product/generic_arm64/system/lib64/libapklayer_vdisplay.so` is now that tree's build (373cb310), the released one (578d8c91) is still in `vendor/apklayer`'s intermediates.
+
+## 2026-12-22: Ubuntu Touch app start 8.6 s to 6.1 s (Lomiri was asked about dmabuf in every process)
+- Lomiri gives no dmabuf feedback; the CLI cached only answers, so each process of a launch ran the query again (0.56 s each). The shell now exits 3 for "nothing to give" and the CLI keeps that for the compositor's socket (`bridge/shell/feedback.c`, `cli/gpus.cpp`).
+- haydn, F-Droid from the drawer to `started MainActivity`, 3 runs each: 8.5-8.7 s before (14 display connections), 6.0-6.2 s after in runs 2-3 (9), 9.2 s in the first run after the swap (nothing cached yet). Built on the phone (CLI and shell only); no test group run.
 ## 2026-12-22: frame generation costs 42 % less GPU time on an integrated GPU (36 % at 1080p)
 - 13 changes merged, then corrected after three reviews (docs/PATCHES.md "Lighter frame generation"); left out: the frame-rate governor (opt-in, no gain by default). All figures without sharpening of the generated pictures, the default now (`APKLAYER_FRAMEGEN_ZFG_SHARP`; before 0.6), unless they say so.
 - Adreno 732 tablet, a new pair every 2 pictures, interleaved, against the old defaults (with their sharpening; its GL pass is not in the old GPU figure): 1280x720 GPU 3.71 -> 2.14 ms a picture, wall 5.50 -> 3.55; 1920x1080 (the same footage scaled up) GPU 5.98 -> 3.83, wall 8.56 -> 5.10. Against the old build without sharpening, 1280x720: wall 5.15 -> 3.59. CPU (sharpen-test, user + system) about 1.8 -> 0.54 ms. Drawn at 1280x720 and shown at 1080p with SGSR 1 after it: wall 7.10 -> 4.58 ms a shown picture.

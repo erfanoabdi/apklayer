@@ -47,7 +47,7 @@ int usage() {
           "                         --system: a system app (FLAG_SYSTEM, not in the app drawer unless shown)\n"
           "  setup [--check] [--update] [--bundle <file|file://|URL>] [--microg | --gapps] [--fdroid]  first run and runtime updates in one command (the manager runs it):\n"
           "                         binder check, the Android runtime (releases.json; --bundle or APKLAYER_RUNTIME_BUNDLE offline), the device providers of a Halium\n"
-          "                         device (Ubuntu Touch: default instance \"ut\"), the system apps, optional microG and F-Droid; prints `step <id> <state> <detail>`\n"
+          "                         device (Ubuntu Touch), the system apps, optional microG and F-Droid; prints `step <id> <state> <detail>`\n"
           "                         lines; --check changes nothing\n"
           "  setup --move-data <dir>  move ~/.local/share/apklayer (runtimes, apps, instances) to <dir> on a bigger file system, a symlink in its place\n"
           "  keymap <package> list | clear | unset <key> | set tap|hold|swipe|joystick|look|stick|macro|pinch|toggle|auto ... | template <pkg> <name> | profile | export | import  the key mapping of a touch-only game (docs/KEYMAP.md)\n"
@@ -132,10 +132,10 @@ int main(int argc, char** argv) {
     bool inDaemon = !args.empty() && args[0] == "--no-daemon";  // apklayerd's own child: runs here
     if (inDaemon) args.erase(args.begin());
     std::vector<std::string> full = args;
-    std::string id = getenvOr("APKLAYER_INSTANCE", defaultInstanceId());
+    std::string id = getenvOr("APKLAYER_INSTANCE", "default");
     if (args.size() >= 2 && args[0] == "--instance") { id = args[1]; args.erase(args.begin(), args.begin() + 2); }
     if (args.empty()) return usage();
-    if (args[0] == "--version") {  // defaultInstance: the instance commands without --instance use (a Halium device's is "ut", cli/halium.cpp)
+    if (args[0] == "--version") {  // defaultInstance: the instance commands without --instance use
         printf("version\t%s\nconverterAbi\t%d\ndataFormat\t%d\ndefaultInstance\t%s\n", kVersion, kConverterAbi, kDataFormat, id.c_str());
         return 0;
     }
@@ -164,12 +164,13 @@ int main(int argc, char** argv) {
             setenv("XDG_RUNTIME_DIR", ("/run/user/" + std::string(uid)).c_str(), 1);
         }
     Layout layout = Layout::detect(args[0] != "setup" && args[0] != "config" && args[0] != "keymap");  // setup sets the runtime up itself, after replacing a broken one; config needs none
+    if (id == "ut" && hasUtData(layout.dataHome)) id = "default";  // old launchers, units and habits
     // a command runs in apklayerd when it runs (its processes are then the daemon's); the internal ones and the daemon itself stay here
     bool autostart = (args.size() >= 3 && args[0] == "instance" && args[1] == "autostart")  // systemctl --user is the user's, not apklayerd's
                      || (args[0] == "hub" && currentUnit().rfind("apklayer-instance@", 0) == 0);  // the always-on unit's hub is its main process, not apklayerd's child
     static const std::set<std::string> kLocal = {"daemon", "stack-daemon", "stack", "exec", "sandbox-exec", "app-spare", "env", "setup", "config", "keymap", "vpn-guard", "adb", "encrypt"};
     static const std::set<std::string> kStarts = {"run", "open", "component-host", "hub", "stack-daemon", "stack", "exec", "app-spare", "install", "clear-data"};
-    if (kStarts.count(args[0]) && encryptedLocked(join(layout.dataHome, "apklayer/" + (id == "default" ? std::string("0") : id))))
+    if (kStarts.count(args[0]) && encryptedLocked(instanceRoot(layout.dataHome, id)))
         die("instance " + id + " is locked (encrypted data): `apklayer --instance " + id + " encrypt unlock`");
     bool opens = args[0] == "open" && (args.size() == 2 || args.size() == 3);  // run with a host file as the intent's data (cli/open.cpp)
     if ((opens || (args[0] == "run" && args.size() == 2)) && !inDaemon) startLomiriAppShell(layout, id, args[0] == "run" ? args[1] : "");  // in the drawer launch's unit, before it is left
@@ -184,7 +185,9 @@ int main(int argc, char** argv) {
     else if (what == "app-spare" && args.size() == 3) enterOwnUnit("apklayer-" + id + "-spare");
     else if (what == "hub" || what == "stack-daemon") enterOwnUnit("apklayer-" + id + (what == "hub" ? "-hub" : "-stack"), true);
     else if (what == "setup" && std::find(args.begin(), args.end(), "--check") == args.end()) enterOwnUnit("apklayer-setup");
+    keepLomiriAppShellRunning();  // the drawer launch's shell, if this is its parent
     migrateData(layout);
+    if (hasUtData(layout.dataHome)) retireUtInstance(layout);
     Instance inst = Instance::open(layout, id);
     const std::string& cmd = args[0];
     size_t n = args.size();

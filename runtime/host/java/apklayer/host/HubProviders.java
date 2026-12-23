@@ -47,18 +47,20 @@ final class HubProviders {
     IBinder system(String authority) { return find(new HubDirectory.Peer(android.os.Process.myPid(), 1000, "android", null, null, true, 1000, null, "system"), authority); }
 
     /**
-     * A data home's first boot: every documents provider is created at once, each in its process (its database too), as a device's first boot has
-     * them running before the Files app opens. DocumentsUI loads the providers' roots one after another under one lock and gives up after 5 s
-     * (ProvidersCache.FIRST_LOAD_TIMEOUT_MS), then closes when its default root is missing: cold hosts creating their databases took longer.
+     * Every documents provider is created at once, each in its process (its database too). On a data home's first boot, as a device has them running
+     * before the Files app opens; and when a window app that manages documents registers (the Files app): DocumentsUI loads the providers' roots one
+     * after another under one lock, so it waited for one process start after the other (~10 s on a phone), its window empty. The caller's own
+     * package is left out: it is starting.
      */
-    void createDocumentProviders() {
+    void createDocumentProviders(String except) {
         for (android.content.pm.PackageParser.Provider provider : components()) {
+            if (provider.info.packageName.equals(except)) continue;
             if (provider.intents.stream().noneMatch(filter -> filter.hasAction(android.provider.DocumentsContract.PROVIDER_INTERFACE))) continue;
             String authority = provider.info.authority.split(";")[0];
             Thread create = new Thread(() -> {
                 try { system(authority); }
-                catch (RuntimeException failed) { System.out.println("[apklayer-hub] first boot: " + authority + " not created: " + failed); }
-            }, "hub-first-boot-" + authority);
+                catch (RuntimeException failed) { System.out.println("[apklayer-hub] documents provider " + authority + " not created: " + failed); }
+            }, "hub-documents-" + authority);
             create.setDaemon(true);
             create.start();
         }

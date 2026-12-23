@@ -25,8 +25,9 @@ const char* const kBinder[] = {"anbox-binder", "puddlejumper", "bonder", "binder
 bool haveBinderfs() { return exists("/dev/binderfs/binder-control"); }
 
 std::string binderDevice(const std::string& id) {
+    if (id == "default" && isHalium()) return "";  // /dev/binder and /dev/binderfs/binder are the phone's own Android's
     if (haveBinderfs()) return "/dev/binderfs/" + (id == "default" ? std::string("binder") : "binder-" + id);
-    if (id != "default" || isHalium()) return "";  // fixed nodes: one instance, and not on a device whose Android owns them
+    if (id != "default") return "";  // fixed nodes: one instance
     for (const char* const* n = kBinder; *n; n++)
         if (exists(std::string("/dev/") + *n)) return std::string("/dev/") + *n;
     return "";
@@ -46,6 +47,9 @@ std::string binderSetupCommand(const std::string& id) {
 }
 
 bool userspaceBinder(const std::string& instanceRoot) {
+    // a Halium phone's default instance (apklayer/0, or apklayer/ut from before 0.5.26) has no kernel devices of its own
+    const std::string dir = instanceRoot.substr(instanceRoot.rfind('/') + 1);
+    if ((dir == "0" || dir == "ut") && isHalium()) return true;
     std::string mode = getenvOr("APKLAYER_BINDER", "");
     if (mode == "userspace" || mode == "kernel") return mode == "userspace";
     auto setting = readFile(binderChoiceFile(instanceRoot));
@@ -65,6 +69,7 @@ void recordStackBinder(const Instance& inst) { writeFile(join(inst.runtimeDir, "
 
 int binderCommand(const Instance& inst, const std::vector<std::string>& args) {
     if (args.size() == 1 && (args[0] == "userspace" || args[0] == "kernel")) {
+        if (args[0] == "kernel" && inst.id == "default" && isHalium()) die("the default instance of a phone uses the userspace binder only");
         writeFile(binderChoiceFile(inst.root), args[0] + "\n");
         printf("apklayer: instance %s uses the %s binder from its next start (apklayer stop)\n", inst.id.c_str(), args[0].c_str());
         if (getenv("APKLAYER_BINDER") && getenvOr("APKLAYER_BINDER", "") != args[0]) printf("apklayer: APKLAYER_BINDER=%s in this environment overrides it\n", getenv("APKLAYER_BINDER"));
@@ -75,7 +80,8 @@ int binderCommand(const Instance& inst, const std::vector<std::string>& args) {
     // rows: the instance's binder and where that comes from; whether its kernel devices exist, else what makes them
     std::string from = getenv("APKLAYER_BINDER") ? "environment" : exists(binderChoiceFile(inst.root)) ? "instance" : "default";
     printf("binder\t%s\t%s\n", userspaceBinder(inst.root) ? "userspace" : "kernel", from.c_str());
-    if (exists(binderDevice(inst.id))) puts("kernel\tready");
+    if (inst.id == "default" && isHalium()) puts("kernel\tunavailable");  // no command to offer: there are no nodes it could make
+    else if (exists(binderDevice(inst.id))) puts("kernel\tready");
     else printf("kernel\tmissing\t%s\n", binderSetupCommand(inst.id).c_str());
     return 0;
 }

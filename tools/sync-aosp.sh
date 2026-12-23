@@ -1,30 +1,24 @@
 #!/bin/sh
 # sync-aosp: mirror apklayer's AOSP-side sources (aosp/) into the tree at ~/los24/vendor/apklayer (OrbStack), where
 # `m <module>` builds them, and commit the change there (vendor/apklayer has its own git history).
-# Usage: tools/sync-aosp.sh "commit message" [path under aosp/ ...].  Only that directory is written; never touches out/.
-# With paths, only those subtrees are replaced (parallel worktrees: a whole-tree sync deletes another worktree's new modules mid-build).
+# Usage: tools/sync-aosp.sh "commit message" [path under aosp/ ...].  Writes only there (never out/) and removes nothing
+# (CLAUDE.md: never remove anything on the build server): a file deleted under aosp/ stays on the tree, `tools/aosp check`
+# names it. SYNC_REMOVE=1 (a private tree only) empties the synced paths first. No paths: all of aosp/.
+# SYNC_RUN / SYNC_DEST: the tree's host and directory (default the build server; SYNC_RUN=env and SYNC_DEST for a local tree).
 set -e
 cd "$(dirname "$0")/.."
 msg="${1:-sync from apklayer $(git rev-parse --short HEAD)}"
-# SYNC_NO_REMOVE=1 (the build server, CLAUDE.md: never remove anything there): paths are written over, nothing is deleted first; a
-# whole-tree sync is refused. A file deleted under aosp/ then stays on the server: name it in the report.
-# SYNC_RUN / SYNC_DEST: another host (e.g. SYNC_RUN="ssh -p 20018 ubuntu@167.235.95.147" SYNC_DEST=/home/ubuntu/los24/vendor/apklayer)
-run() { if [ -n "$SYNC_RUN" ]; then $SYNC_RUN "$@"; else orb -m ubuntu22-x86 "$@"; fi; }
-runsh() { if [ -n "$SYNC_RUN" ]; then $SYNC_RUN "$1"; else orb -m ubuntu22-x86 sh -c "$1"; fi; }
-dest=${SYNC_DEST:-/home/erfanabdi/los24/vendor/apklayer}
+run() { ${SYNC_RUN:-ssh aer_erfan_ubuntu} "$@"; }
+runsh() { if [ "${SYNC_RUN:-}" = env ]; then sh -c "$1"; else run "$1"; fi; }
+dest=${SYNC_DEST:-los24/vendor/apklayer}
 run mkdir -p "$dest"
 shift || true
-if [ $# -gt 0 ]; then
-    for p in "$@"; do
-        [ -e "aosp/$p" ] || { echo "sync-aosp: no aosp/$p" >&2; exit 1; }
-        [ "${SYNC_NO_REMOVE:-}" = 1 ] || run rm -rf "$dest/$p"
-        tar cf - -C aosp "$p" | run tar xf - -C "$dest"
-    done
-else
-    [ "${SYNC_NO_REMOVE:-}" != 1 ] || { echo "sync-aosp: SYNC_NO_REMOVE=1 needs paths (a whole-tree sync deletes first)" >&2; exit 1; }
-    run find "$dest" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
-    tar cf - -C aosp . | run tar xf - -C "$dest"
-fi
+[ $# -gt 0 ] || set -- $(ls -A aosp)
+for p in "$@"; do
+    [ -e "aosp/$p" ] || { echo "sync-aosp: no aosp/$p" >&2; exit 1; }
+    [ "${SYNC_REMOVE:-}" != 1 ] || run rm -rf "$dest/$p"
+    tar cf - -C aosp "$p" | run tar xf - -C "$dest"
+done
 # the host HALs' C headers, which the Android-side code includes (the host side is the single source)
 for hal in bridge/hals/*/include; do
     d=$(basename "$(dirname "$hal")")

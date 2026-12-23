@@ -2,6 +2,10 @@
 
 Read first: `CLAUDE.md` (rules), `goal.md`, this file. Open work: `docs/PLAN.md`. History: `CHANGELOG.md`.
 
+## Next task (2026-12-22)
+- Owner's goal, still open: Halium apps as fast and smooth as they should be. Left: cold start (13-18 s on haydn), 100-300 ms stalls on screen changes (docs/PLAN.md). Merged after v0.5.25 and unreleased: Lomiri vsync, fewer GCs, documents providers, the Sailfish link fix.
+- Server: `tools/aosp setup` applied 2026-12-22; the owner runs `tools/aosp off` before a phone ROM build. Waiting on the owner: removing `vendor/apklayer/.find-ignore` and `vendor/apklayer-wgpu`.
+
 ## Build tree (2026-12-06)
 `~/los24` on `aer_erfan_ubuntu` was deleted on 2026-12-05 and rebuilt the same day (both products, `out/` 66 GB, berberis at lite 0289; CHANGELOG 2026-12-05). Builds are allowed again; never remove anything on that server (CLAUDE.md).
 
@@ -22,7 +26,7 @@ Read first: `CLAUDE.md` (rules), `goal.md`, this file. Open work: `docs/PLAN.md`
 ## How to work here
 - A new machine: `docs/INSTALL.md` (prebuilts branch, build, first app).
 - Build: `meson setup b --prefix <dir> -Dprebuilts=<prebuilts> && ninja -C b && meson install -C b --skip-subprojects [--only-changed]` builds and stages everything (bionic_translation as a patched subproject, pinned jars, native runtime, host classes, framework jars instrumented once; `-Dgfxstream=` for ES 1); the tree's `bin/apklayer` uses that install. Staging from the tree: `tools/stage`.
-- Upstream edits are patch files only (`patches/`, applied by `patches/apply`; index in `docs/PATCHES.md`). Android-side modules: edit `aosp/`, `tools/sync-aosp.sh`,
+- Upstream edits are patch files only (`patches/`, applied by `patches/apply`; index in `docs/PATCHES.md`). Android-side modules: `tools/aosp check`/`setup` (patches + `vendor/apklayer`), edit `aosp/`, `tools/sync-aosp.sh`,
   incremental builds in `~/los24` (`docs/AOSP-BUILDS.md`), then install the output on both VMs (take a module's library from `out/soong/.intermediates/vendor/apklayer/...`: `m <module>` does not refresh `system/lib64`) and run `tools/gen/tree-files-lock.py`.
 - Tests: one `tests/run [-j N] [group...]` per VM tree at a time (a lock refuses a second; put groups in one run with -j) (groups in `tests/groups.toml`; each its own instance; it pushes the tree, then `ninja` and `meson install` into `<repo copy>/inst`; `-Dprebuilts` from `APKLAYER_PREBUILTS` in `APKLY_VM_ENV`).
   Second VM: `APKLY_VM_CONF=parallels`; named instances: `APKLY_SLOTS="a b"` (space-separated). Corpus: `CORPUS_INSTANCE=<id> python3 tests/corpus/run.py <app>`.
