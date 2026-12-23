@@ -618,8 +618,8 @@ extern "C" int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg
     z->vkCmdResetQueryPool(cb, c->qp, 0, 2);
     z->vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->qp, 0);
     uint32_t fq = z->foreign ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED, oq = z->foreign ? z->qf : VK_QUEUE_FAMILY_IGNORED;
-    for (Ent *e : { ea, eb }) {  // the pictures: acquired from their producer (the app, or the GL filter) each time
-        if (e == eb && eb == ea) break;
+    for (int i = 0; i < (ea == eb ? 1 : 2); i++) {  // the pictures: acquired from their producer (the app, or the GL filter) each time
+        Ent *e = i ? eb : ea;
         barrier(z, cb, e->img, e->seen ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, fq, oq, 0, VK_ACCESS_SHADER_READ_BIT);
         e->seen = 1;
     }

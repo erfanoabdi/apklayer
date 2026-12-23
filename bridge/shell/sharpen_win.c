@@ -5,7 +5,7 @@
  * The pass is prepared in a helper thread (EGL, shaders: ~100 ms): an app sends a burst of frames when it starts and the display sink, which holds
  * six acquired buffers at most, wedges for good if the shell does not hand buffers back during it ("max acquired buffer count reached"). So the first
  * frames take the normal path and the app's dmabufs are kept (dups) until the helper is done; sharpen_win_poll (the main loop) then imports them and
- * shows the current frame through the pass.
+ * shows the current frame through the pass. With frame generation the helper makes and warms up its part too (framegen_prepare).
  *
  * A window on the neural pass renders on its own thread (apklayer patch): the pass takes milliseconds and the shell's main thread serves every window and
  * the input, so sharpen_win_show only posts the frame (the newest waiting one replaces an older waiting one, which goes back to the app) and
@@ -39,8 +39,11 @@ struct swin {
     int w[DBUF_MAX], h[DBUF_MAX];  /* the app's buffers' sizes, once imported */
     int state;
     pthread_t thread;
-    int thread_done, thread_rc;
+    int thread_done, thread_rc;     /* done: 0 the helper runs, 1 it is done, 2 the window closed first (the helper frees this) */
     struct kept sample;             /* the first buffer, for the helper (its own dups) */
+    int p_fg, p_neural, p_ow, p_oh; /* the helper prepares frame generation too, for this window's way and size */
+    enum framegen_how p_how;
+    float p_sh;
     int said_ok, said_fail, said_skip, ok_n, fail_n;
     long long pending_ms;           /* when the waiting frame started to wait (the watchdog in sharpen_win_poll) */
     int pending;                    /* an app buffer waiting for a free output buffer (-1: none; held back until it is drawn) */
@@ -127,12 +130,24 @@ static void slot_released(void *data, struct wl_buffer *b)
 }
 static const struct wl_buffer_listener slot_listener = { slot_released };
 
+static void swin_free(struct swin *sw)
+{
+    for (int i = 0; i < DBUF_MAX; i++) kept_close(&sw->kept[i]);
+    for (int i = 0; i < OUT_SLOTS; i++) if (sw->wl[i]) wl_buffer_destroy(sw->wl[i]);
+    if (sw->s) sharpen_close(sw->s);
+    free(sw);
+}
+
 static void *prepare_thread(void *arg)
 {
     struct swin *sw = arg;
     struct kept *k = &sw->sample;
     sw->thread_rc = sharpen_prepare(sw->s, k->fourcc, k->w, k->h, k->n, k->fd, k->stride, k->offset, k->modifier);
-    __atomic_store_n(&sw->thread_done, 1, __ATOMIC_RELEASE);
+    if (sw->thread_rc == 0 && sw->p_fg && __atomic_load_n(&sw->thread_done, __ATOMIC_ACQUIRE) == 0) {
+        sharpen_set_neural(sw->s, sw->p_neural);
+        framegen_prepare(sw->s, k->fourcc, k->w, k->h, k->n, k->fd, k->stride, k->offset, k->modifier, sw->p_how, sw->p_ow, sw->p_oh, sw->p_sh);
+    }
+    if (__atomic_exchange_n(&sw->thread_done, 1, __ATOMIC_ACQ_REL) == 2) { kept_close(&sw->sample); swin_free(sw); }  /* the window is gone; none of its output slots had a wl_buffer yet */
     return NULL;
 }
 
@@ -358,9 +373,13 @@ void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *
 
 /* The first frame that needs a resample starts the helper, which prepares the pass from that buffer while frames go the normal way. A window shown at its
  * own pixels never builds it (an EGL context, the shaders: ~100 ms and tens of MB in the shell for each window). */
-static void prepare_start(struct swin *sw, int buf)
+static void prepare_start(struct window *w, struct swin *sw, int buf, int ow, int oh)
 {
     struct kept *k = &sw->kept[buf], *s = &sw->sample;
+    int fits = k->w <= ow && k->h <= oh, own = !w->filter || sharpen_win_own_pixels(w, k->w, k->h, ow, oh);
+    sw->p_fg = fgwin_want(w); sw->p_neural = w->neural; sw->p_sh = sharpen_win_sharpness(w);
+    sw->p_how = own ? FRAMEGEN_RAW : fits && fgwin_upscales(w) ? FRAMEGEN_UP : FRAMEGEN_SLOTS;  /* as sharpen_win_show and fgwin_frame will */
+    sw->p_ow = own && fits ? k->w : ow; sw->p_oh = own && fits ? k->h : oh;
     *s = *k;
     for (int i = 0; i < s->n; i++) s->fd[i] = dup(k->fd[i]);
     sw->thread_done = 0;
@@ -517,11 +536,13 @@ int sharpen_win_show(struct window *w, int buf)
         int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
         window_output_px(w, lw, lh, &ow, &oh);
         /* frame generation needs the pass's GLES instance also where nothing is resampled (the app's own pixels, or the filter off; apklayer patch) */
-        if (ow > 0 && oh > 0 && (!sharpen_win_own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh) || fgwin_want(w))) prepare_start(sw, buf);
+        if (ow > 0 && oh > 0 && (!sharpen_win_own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh) || fgwin_want(w))) prepare_start(w, sw, buf, ow, oh);
     }
-    if (w->filter && sw && sw->state == S_PREPARING && !w->turn && w->plain_buf >= 0 && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
+    if (w->filter && !fgwin_want(w) && sw && sw->state == S_PREPARING && !w->turn && w->plain_buf >= 0 && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
         /* the helper is still starting the pass and the window already shows something: only the newest frame waits (the others go back at once), so the
-         * compositor never holds a pile of the app's buffers (the sink wedges at seven acquired). It is drawn through the pass when that is ready. */
+         * compositor never holds a pile of the app's buffers (the sink wedges at seven acquired). It is drawn through the pass when that is ready. Not with frame
+         * generation: its setup takes 0.5 s, up to 5 the first time (NVIDIA, no shader cache yet), and the window must not stand still for it: the app's frames are
+         * shown as they are until then */
         int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
         window_output_px(w, lw, lh, &ow, &oh);
         if (ow > 0 && oh > 0 && !sharpen_win_own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh)) {
@@ -597,14 +618,16 @@ void sharpen_win_destroy(struct window *w)
 {
     struct swin *sw = w->sharp;
     if (!sw) return;
-    if (sw->state == S_PREPARING) { pthread_join(sw->thread, NULL); kept_close(&sw->sample); }
+    w->sharp = NULL;
+    if (sw->state == S_PREPARING) {
+        pthread_t th = sw->thread;                          /* read first: the helper may free sw once it is told */
+        if (__atomic_exchange_n(&sw->thread_done, 2, __ATOMIC_ACQ_REL) == 0) { pthread_detach(th); return; }  /* not waited for: the other windows would stand still */
+        pthread_join(th, NULL);
+        kept_close(&sw->sample);
+    }
     worker_stop(sw);
     if (sw->fence_fd >= 0) { ep_ctl(EPOLL_CTL_DEL, sw->fence_fd); close(sw->fence_fd); sw->fence_fd = -1; }
-    for (int i = 0; i < DBUF_MAX; i++) kept_close(&sw->kept[i]);
-    for (int i = 0; i < OUT_SLOTS; i++) if (sw->wl[i]) wl_buffer_destroy(sw->wl[i]);
-    if (sw->s) sharpen_close(sw->s);
-    free(sw);
-    w->sharp = NULL;
+    swin_free(sw);
 }
 
 #else  /* built without EGL/GBM/GLES */
