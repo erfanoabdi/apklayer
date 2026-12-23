@@ -26,7 +26,10 @@ component AppDetail {
     callback back();
     callback confirm(kind: string, target: string);
     property <string> section: "General";
-    property <[string]> tabs: Backend.app-config.length > 0 ? ["General", "Display", "Upscale", "Perms", "Info", "Config"] : ["General", "Display", "Upscale", "Perms", "Info"];
+    property <bool> graphics: Backend.render-per-app;  // off (the Graphics tab): the instance's render scale, upscaling and frame generation only
+    property <[string]> tabs: root.graphics ? (Backend.app-config.length > 0 ? ["General", "Display", "Upscale", "Perms", "Info", "Config"] : ["General", "Display", "Upscale", "Perms", "Info"])
+                                            : (Backend.app-config.length > 0 ? ["General", "Display", "Perms", "Info", "Config"] : ["General", "Display", "Perms", "Info"]);
+    changed graphics => { if !root.graphics && root.section == "Upscale" { root.section = "General"; } }
     // the pane's width less the page padding (16 + 16) and the card padding (16 + 16)
     property <length> reserve: Metrics.short ? Metrics.content-width - body.width + 32px : 64px + (root.show-back ? 0px : 361px);
     property <string> package: root.app.package;  // a refresh replaces the entry: only another app goes back to the first tab
@@ -38,7 +41,7 @@ component AppDetail {
     property <bool> rows: root.section == "Perms" || root.section == "Info";
     property <int> per-page: max(1, Math.floor((body.height - (root.section == "Config" ? (root.tight ? 0px : 70px) : root.rows ? 16px : 0px)) / (root.rows ? 72px : root.section == "Config" ? (root.tight ? 150px : 220px) : (root.tight ? 160px : 280px))));
     property <int> count: root.section == "Perms" ? Backend.app-permissions.length : root.section == "Info" ? Backend.app-info.length
-                        : root.section == "Config" ? Backend.app-config.length : root.section == "General" ? 0 : root.section == "Upscale" && root.tight ? 3 : 2;
+                        : root.section == "Config" ? Backend.app-config.length : root.section == "General" ? 0 : root.section == "Upscale" && root.tight ? 3 : root.section == "Display" && !root.graphics ? 1 : 2;
     function card(k: int) -> bool { k >= pager.first && k < pager.first + root.per-page; }
 
 holder := Rectangle {
@@ -172,7 +175,7 @@ Overlay {
                             chosen(v) => { Backend.set-setting("window-mode." + root.app.package, v); }
                         }
                     }
-                    if root.card(1) : SettingCard {
+                    if root.graphics && root.card(1) : SettingCard {
                         tight: root.tight;
                         title: "Render scale";
                         help: (Backend.app-render-scale-setting == "" ? "Follows the global scale" : "This app's own scale, instead of the global one") + " (\{Math.round(Backend.render-scale-pct)}%): the share of the window's pixels it renders. Move the slider to set its own. On the next start.";

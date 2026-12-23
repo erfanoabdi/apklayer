@@ -192,7 +192,7 @@ public:
         appSharp_.clear();  // render-sharpness.<package>
         for (const auto& r : s.settings) if (field(r, 0).rfind("render-sharpness.", 0) == 0) appSharp_[field(r, 0).substr(17)] = field(r, 1);
         b.set_app_render_sharpness_setting(slint::SharedString(appSharp_[current_]));
-        for (const char* key : {"render-scale", "render-filter", "render-sharpness", "framegen"}) {  // the Graphics tab: every app without a value of its own
+        for (const char* key : {"render-scale", "render-filter", "render-sharpness", "framegen", "render-per-app"}) {  // the Graphics tab: every app without a value of its own
             std::string value;
             for (const auto& r : s.settings) if (field(r, 0) == key) value = field(r, 1);
             showGraphics(key, value);
@@ -414,6 +414,7 @@ private:
             showResolution();
         } else if (key == "render-filter") b.set_render_filter_setting(slint::SharedString(filterName(value)));
         else if (key == "render-sharpness") b.set_render_sharpness_setting(slint::SharedString(value == "medium" ? "" : value));
+        else if (key == "render-per-app") b.set_render_per_app(value == "on");
         else if (key == "framegen") b.set_framegen_setting(slint::SharedString(framegenName(value)));
     }
 
