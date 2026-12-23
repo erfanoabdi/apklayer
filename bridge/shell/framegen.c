@@ -429,7 +429,7 @@ static void step(struct fgwin *fg, long long now)
     if (fg->cur < 0) return;                               /* the plan stopped framegen */
     if (commit_due(fg, T)) { plan(fg, now); return; }
     if (fg->nq && (fg->q[0].idx <= T || !fg->shown)) { fg->late = 1; if (fg->shown) { fg->due_late++; if (fgc_debug()) fg->st_miss++; } return; }  /* not drawn yet: its fence commits it */
-    if (!fg->shown) { fg->cycle_ms = 0; return; }
+    if (!fg->shown) return;                                /* nothing could be drawn yet: fgwin_poll tries again */
     if (!fg->nq && fg->shown_a == fg->cur && fg->shown_b == fg->cur) {  /* cur is on screen: idle until the next app frame */
         fg->cycle_ms = 0;
         fg->cb_last = 0;                                   /* the idle gap is no refresh interval */
@@ -663,6 +663,12 @@ void fgwin_poll(struct window *w)
         if (T < fg->q[0].idx) T = fg->q[0].idx;            /* late: shown at the next refresh, whatever its number */
         if (commit_due(fg, T)) plan(fg, now);
     } else if (fg->asleep && fgc_mono_us() >= fgc_wake_us(fg)) step(fg, fgc_mono_us());
+    else if (fg->cycle_ms && !fg->nq && !fg->cb && !fg->asleep) {  /* the late picture was dropped, or no slot was free: nothing else would wake us */
+        long long c = fg->cycle_ms;
+        fg->late = 0;
+        step(fg, fgc_mono_us());
+        if (fg->cycle_ms && !fg->nq && !fg->cb) fg->cycle_ms = c;  /* still nothing: the watchdog counts on */
+    }
     watch(fg);
     if (fgwin_idle_ms(w) == 0) free_mem(fg, 0);
 }
