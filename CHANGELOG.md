@@ -3,6 +3,18 @@
 - `media` = device no longer refused for an AIDL Codec2: the store is forwarded and declared (with the "software" store) in the instance's VINTF.
 - Phone: red H.264 on screen through c2.mtk.avc.decoder (3 runs, one after a stop mid-decode), DEVICE PASS (H.264 encode/decode, AAC), software decoding still red.
 
+## 2026-12-23: Render scale, upscaling, sharpness and frame generation for the whole instance in the manager
+- The manager's Properties page has a Graphics tab: the four settings for every app of the instance (the CLI had them: `settings set render-scale|render-filter|render-sharpness|framegen`). With the app's switch on, its own setting comes first: its Display and Upscale tabs have "Global" (nothing stored for the app), which names the global value. An app's stored `off` stays off when the global one is on.
+- An app's own values count only with its switch "Own graphics settings" on (its General tab, or `settings set render-own.<package> on`). Off is the default (owner): the app uses the global values; values stored for it earlier are kept, not used and not offered until it is on.
+- FSR 1 is not offered any more in the manager (its removal is on branch sgsr-only).
+- Fixed: a changed setting threw the app's page back to its General tab (any refresh did).
+- Tests (x86_64): UiBench in a virtual kwin with global values only and with its own over them (the display process gets 50 %/sgsr1/high/2x and 150 %/neural/medium/off); the manager's scripted input sets and clears an app's value; unit tests updater and downloads. Not run: the backend unit test (it uninstalls UiBench, shared by the instances), the VM groups.
+
+## 2026-12-23: Setting window-open: windows open normal, maximized or fullscreen
+- `apklayer settings set window-open[.<package>] normal|maximized|fullscreen`: in the manager on Properties > Window for the instance and on an app's Display tab for its own; from the app's next start. (For a few hours it was an `apklayer config` key; moved beside window-mode.) Fullscreen has no title bar; F11 or the desktop leaves it, the app showing its bars or asking for portrait does not. A window opened so gets its normal size when it leaves the state.
+- Fixed: an app's own `apklayer config` value that equals the default did not override a different global one (any setting).
+- Test: new group `window-open` (the shell and the display client under a headless KWin, 9 checks pass). Not run: a real app, GNOME, a phone. `window-mode-test` does not load on this machine (PLT relocation error), before this change too.
+
 ## 2026-12-23: aconfig flag storage
 - Exported flags (read through android.os.flagging.AconfigPackage) were all their defaults: Robolectric's ShadowAconfigPackage answers every package as empty, and there is no /metadata/aconfig. Both shadowed: the framework's reader runs, and PlatformAconfigPackage maps the build's own `etc/aconfig/{package.map,flag.map,flag.val}` under android-root. `tools/stage root` copies them (a whole-image build writes them; taken here from the server's out-haydn, read only); no `aconfig create-storage` run needed. The stage step itself has not been run.
 - Behaviour: 875 exported flags of system (1 of system_ext) are the device's (true) in apps' libraries (SettingsLib) and in 4 framework flag packages (android.app.appfunctions, android.app.privatecompute, android.net.platform, android.permission). Compiled-constant flags (com.android.settings, most of the framework) and native readers are unchanged. A package in no partition now throws ERROR_PACKAGE_NOT_FOUND as on a device (Settings logs it for android.xr).

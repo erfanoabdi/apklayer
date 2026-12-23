@@ -250,7 +250,7 @@ static void kb_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint3
     int down = st == WL_KEYBOARD_KEY_STATE_PRESSED;
     if (debug_input) fprintf(stderr, "[shell] key %u down=%d focus=%d\n", key, down, keyboard_focus != NULL);
     if (key == 87 /* KEY_F11 */ && keyboard_focus) {  /* the desktop's fullscreen key, as browsers take it: the window, not the app */
-        if (down) window_set_fullscreen(keyboard_focus, !keyboard_focus->want_fullscreen);
+        if (down) { keyboard_focus->keep_fullscreen = 0; window_set_fullscreen(keyboard_focus, !keyboard_focus->want_fullscreen); }
         return;
     }
     if (keymap_key(keyboard_focus, (int)key, down)) return;  /* a mapped key is a finger, not a key (keymap.c) */

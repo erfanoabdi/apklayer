@@ -198,6 +198,7 @@ void window_create(struct client *c, int id, int width, int height, const char *
     w->plain_buf = -1;
     w->wm_caps = -1;  /* until xdg_toplevel.wm_capabilities (v5) tells */
     w->navbar_pref = c->navbar_pref;
+    w->open_w = width; w->open_h = height;
     w->surface = wl_compositor_create_surface(compositor);
     if (window_buffers(w, width, height, path) < 0) {
         wl_surface_destroy(w->surface);
@@ -230,6 +231,7 @@ void window_create(struct client *c, int id, int width, int height, const char *
     snprintf(w->title, sizeof w->title, "%s", title);
     window_set_mode(w, c->window_mode ? c->window_mode - 1 : WM_AUTO);  /* mobile.c: title bar or navigation bar, min size, maximized */
     if (w->toplevel && gamemode_wanted()) window_set_fullscreen(w, 1);  /* SteamOS Game Mode (cli/gamemode.cpp): gamescope shows one fullscreen window, no title bar */
+    else window_open_state(w, c->window_open);
     if (w->toplevel) wl_surface_commit(w->surface);  /* no buffer: asks for the first configure, whose size and bounds decide the window's (geometry.c) */
     else wlshell_first_configure(w);
     fprintf(stderr, "[shell] %s: window %d %dx%d \"%s\", %s style\n", c->pkg, id, width, height, title, w->mobile ? "mobile" : "desktop");

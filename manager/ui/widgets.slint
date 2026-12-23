@@ -122,9 +122,10 @@ export component DragSlider {
     track := Rectangle {
         y: (root.height - self.height) / 2;
         height: 8px;
-        background: MaterialPalette.surface_container_highest;
+        background: MaterialPalette.outline_variant;  // seen on a filled card too
         border-radius: self.height / 2;
         Rectangle {
+            x: 0;
             width: thumb.x + root.thumb-size / 2;
             background: root.enabled ? MaterialPalette.primary : MaterialPalette.outline;
             border-radius: parent.border-radius;

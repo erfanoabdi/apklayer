@@ -3,7 +3,7 @@
 // by how many cards the window's height takes.
 import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, TonalButton, FilledButton, FilledCard, TextField } from "@material";
 import { Backend, AppIcons, PropEntry, ServiceEntry } from "backend.slint";
-import { Row, Tag, ChoiceRow, PagerBar, Metrics, PageBody, Overlay } from "widgets.slint";
+import { Row, Tag, ChoiceRow, PagerBar, Metrics, PageBody, Overlay, DragSlider } from "widgets.slint";
 
 // a card of text and its controls
 component TextCard inherits FilledCard {
@@ -42,9 +42,9 @@ export component PropsPage {
     property <bool> svc: root.view == "Autofill" || root.view == "Passkeys";  // a list of installed services: paged, searched
     // rows are 72, a card ~260 (its text, choices); the intro card (~150) is left out of a short window
     property <bool> intro: root.height >= 560px;
-    property <int> per-col: max(1, Math.floor(body.height / (root.rows ? 72px : root.svc ? 56px : Metrics.short ? 150px : 260px)));
+    property <int> per-col: max(1, Math.floor(body.height / (root.rows ? 72px : root.svc ? 56px : Metrics.short ? 150px : root.view == "Graphics" && root.width >= 700px ? 132px : 260px)));  // wide, a Graphics card is two lines and a row
     property <int> per-page: root.per-col * (root.rows ? Metrics.list-cols : 1);
-    property <int> cards: root.view == "Window" ? 2 : 1;
+    property <int> cards: root.view == "Window" ? 3 : root.view == "Graphics" ? 4 : 1;
     property <[ServiceEntry]> services: root.view == "Autofill" ? Backend.autofill-services : Backend.credential-providers;
     changed view => { pager.page = 0; }
     function card(k: int) -> bool { k >= pager.first && k < pager.first + root.per-page; }
@@ -57,7 +57,7 @@ holder := Rectangle {
             padding-top: Metrics.short ? MaterialStyleMetrics.padding_8 : MaterialStyleMetrics.padding_16;
             padding-bottom: Metrics.short ? MaterialStyleMetrics.padding_8 : MaterialStyleMetrics.padding_16;
             spacing: MaterialStyleMetrics.spacing_8;
-            ChoiceRow { labels: ["Props", "Theme", "Window", "Autofill", "Passkeys"]; current: root.view; reserve: 32px; cap: Metrics.col-width; min-cell: 80px; chosen(v) => { root.view = v; } }
+            ChoiceRow { labels: ["Props", "Theme", "Window", "Graphics", "Autofill", "Passkeys"]; current: root.view; reserve: 32px; cap: Metrics.col-width; min-cell: 80px; chosen(v) => { root.view = v; } }
             if root.rows && root.intro : TextCard {
                 text: "Android properties of instance " + Backend.instance + ". Overrides take effect the next time its services start; ro.* values are fixed while it runs.";
                 if Backend.instance-running : HorizontalLayout {
@@ -116,8 +116,47 @@ Overlay {
                         }
                         if root.view == "Window" && root.card(1) : TextCard {
                             tight: root.tight;
+                            text: "How the windows of instance " + Backend.instance + " open: at the app's own size, maximized, or fullscreen without a title bar (F11 leaves it). From an app's next start; an app's Display tab can set its own.";
+                            ChoiceRow { labels: ["Normal","Maximized","Fullscreen"]; values: ["","maximized","fullscreen"]; current: Backend.window-open-setting; cap: Metrics.col-width; min-cell: root.tight ? 88px : 104px; chosen(v) => { Backend.set-setting("window-open", v); } }
+                        }
+                        if root.view == "Window" && root.card(2) : TextCard {
+                            tight: root.tight;
                             text: "Navigation bar (Back) on desktop windows of instance " + Backend.instance + ": automatic is on where the desktop draws the window's title bar (KDE, sway), off where apklayer's own title bar has Back (GNOME); applied at once.";
                             ChoiceRow { labels: ["Automatic","On","Off"]; values: ["","on","off"]; current: Backend.navbar-setting; cap: Metrics.col-width; min-cell: root.tight ? 72px : 104px; chosen(v) => { Backend.set-setting("navbar", v); } }
+                        }
+                        if root.view == "Graphics" && root.card(0) : TextCard {
+                            tight: root.tight;
+                            text: "Render scale of the apps of instance " + Backend.instance + " (an app with its own graphics settings on uses those): the share of the window's pixels they render. Below 100% is faster, above is sharper. On an app's next start.";
+                            HorizontalLayout {
+                                spacing: MaterialStyleMetrics.spacing_8;
+                                scale-slider := DragSlider {
+                                    minimum: Backend.render-scale-min;
+                                    maximum: 200;
+                                    step: 5;
+                                    value <=> Backend.render-scale-pct;
+                                    enabled: !Backend.busy;
+                                    horizontal-stretch: 1;
+                                    min-width: 80px;
+                                    released(v) => { Backend.set-setting("render-scale", "\{Math.round(v)}"); }
+                                }
+                                MaterialText { text: "\{Math.round(scale-slider.value)}%"; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; vertical-alignment: center; min-width: 52px; horizontal-alignment: right; }
+                                TonalButton { text: "Default"; enabled: !Backend.busy; clicked => { Backend.set-setting("render-scale", ""); } }
+                            }
+                        }
+                        if root.view == "Graphics" && root.card(1) : TextCard {
+                            tight: root.tight;
+                            text: "Upscaling: sharpens a scaled picture instead of a soft stretch (with anti-aliasing). On an app's next start.";
+                            ChoiceRow { labels: root.tight ? ["Off","SGSR 1","Neural"] : ["Off","SGSR 1","Neural (beta)"]; values: ["off","sgsr1","neural"]; current: Backend.render-filter-setting; enabled: !Backend.busy; cap: Metrics.col-width; min-cell: root.tight ? 64px : 104px; chosen(v) => { Backend.set-setting("render-filter", v); } }
+                        }
+                        if root.view == "Graphics" && root.card(2) : TextCard {
+                            tight: root.tight;
+                            text: "Sharpness of the upscaling. On an app's next start.";
+                            ChoiceRow { labels: root.tight ? ["Mid","Off","Low","High"] : ["Medium","Off","Low","High"]; values: ["","off","low","high"]; current: Backend.render-sharpness-setting; enabled: !Backend.busy && Backend.render-filter-setting != "off"; cap: Metrics.col-width; min-cell: root.tight ? 64px : 104px; chosen(v) => { Backend.set-setting("render-sharpness", v); } }
+                        }
+                        if root.view == "Graphics" && root.card(3) : TextCard {
+                            tight: root.tight;
+                            text: "Frame generation (beta): adds in-between frames (at least 2, 4 or 6 pictures a frame; fewer where the screen or the GPU cannot keep up). About one frame more latency. On an app's next start.";
+                            ChoiceRow { labels: ["Off","2x","4x","6x"]; values: ["off","2","4","6"]; current: Backend.framegen-setting; enabled: !Backend.busy; cap: Metrics.col-width; min-cell: root.tight ? 64px : 104px; chosen(v) => { Backend.set-setting("framegen", v); } }
                         }
                     }
                 }

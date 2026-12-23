@@ -95,7 +95,9 @@ void applySettings(const std::string& package) {
         bool own = colon != std::string::npos;
         if (own ? name.compare(0, colon, package) != 0 : !package.empty()) continue;  // the global ones were exported when the command started
         const Setting* s = find(own ? name.substr(colon + 1) : name);
-        if (s && !exported(*s, value).empty()) setenv(s->env, exported(*s, value).c_str(), own);
+        if (!s) continue;
+        if (!exported(*s, value).empty()) setenv(s->env, exported(*s, value).c_str(), own);
+        else if (own) unsetenv(s->env);  // the app's own value is the default: over the global one too
     }
 }
 
