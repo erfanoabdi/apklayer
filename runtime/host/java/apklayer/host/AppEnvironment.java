@@ -424,6 +424,8 @@ final class AppEnvironment {
                 app.getPackageManager().setComponentEnabledSetting(new android.content.ComponentName(app, "com.android.settings.Settings$WallpaperSettingsActivity"),
                         PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP);
                 android.provider.DeviceConfig.setProperty("app_hibernation", "app_hibernation_enabled", "false", false);
+                // no screen saver is shipped: off, or Settings' Display page reads "On / null"
+                android.provider.Settings.Secure.putInt(app.getContentResolver(), "screensaver_enabled", 0);
             }
             // Robolectric's TimeManager throws until a configuration is set (Settings' Date & time page)
             if (app.getSystemService(android.app.time.TimeManager.class) instanceof android.app.time.TimeManager time)
