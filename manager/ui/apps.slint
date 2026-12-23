@@ -37,7 +37,7 @@ component AppDetail {
     property <bool> rows: root.section == "Perms" || root.section == "Info";
     property <int> per-page: max(1, Math.floor((body.height - (root.section == "Config" ? (root.tight ? 0px : 70px) : root.rows ? 16px : 0px)) / (root.rows ? 72px : root.section == "Config" ? (root.tight ? 150px : 220px) : (root.tight ? 160px : 280px))));
     property <int> count: root.section == "Perms" ? Backend.app-permissions.length : root.section == "Info" ? Backend.app-info.length
-                        : root.section == "Config" ? Backend.app-config.length : root.section == "General" ? 0 : root.section == "Upscale" && root.tight ? 3 : 2;
+                        : root.section == "Config" ? Backend.app-config.length : root.section == "General" ? 0 : root.section == "Display" || (root.section == "Upscale" && root.tight) ? 3 : 2;
     function card(k: int) -> bool { k >= pager.first && k < pager.first + root.per-page; }
 
 holder := Rectangle {
@@ -172,6 +172,21 @@ Overlay {
                         }
                     }
                     if root.card(1) : SettingCard {
+                        tight: root.tight;
+                        title: "This app's window opens";
+                        help: "At its own size, maximized, or fullscreen without a title bar (F11 leaves it); the default follows the instance. On the next start.";
+                        ChoiceRow {
+                            labels: ["Default", "Normal", "Maximized", "Fullscreen"];
+                            values: ["", "normal", "maximized", "fullscreen"];
+                            current: Backend.app-window-open-setting;
+                            enabled: !Backend.busy;
+                            reserve: root.reserve;
+                            cap: 1201px;
+                            min-cell: root.tight ? 88px : 104px;
+                            chosen(v) => { Backend.set-setting("window-open." + root.app.package, v); }
+                        }
+                    }
+                    if root.card(2) : SettingCard {
                         tight: root.tight;
                         title: "Render scale";
                         help: "Share of the window's pixels the app renders: below 100% is faster, above is sharper. On the next start.";

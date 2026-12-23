@@ -28,8 +28,6 @@ const Setting kSettings[] = {
     {"game-memory", "APKLAYER_GAME_MEMORY", "choice", "auto", "auto,on,off", "", "Free memory while gaming",
      "auto: while a game runs (game mode, or an app with a known game engine), no spare process is kept ready for the next app: about 150 MB less, "
      "and an app opened beside the game starts 1-3 s slower; on: also for this app; off: never", true},
-    {"window-open", "APKLAYER_WINDOW_OPEN", "choice", "normal", "normal,maximized,fullscreen", "", "Windows open",
-     "normal: at the app's own size; maximized; fullscreen: the whole screen without a title bar (F11 leaves it). From the app's next start", true},
     {"jvm-compiler", "APKLAYER_JIT", "choice", "c1", "c1,c2", "", "JVM compiler",
      "c1: C1 only, the quickest start and least memory; c2: the app's hot Java code is also compiled by C2 (2-2.6x faster once warm, for a "
      "long-running app with heavy Java work), at the cost of a slower start (~15%), 35-65 MB more memory and more compiler CPU. From the app's next start", true},

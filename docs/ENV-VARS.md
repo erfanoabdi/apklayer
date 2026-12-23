@@ -19,7 +19,6 @@ Nothing else is a user option. The rest of this page is for people who work on a
 | `aot` | `APKLAYER_AOT` | on | JDK 25 AOT cache for the app JVMs; off: the class data cache only | |
 | `jvm-mem` | `APKLAYER_JVM_MEM` | tuned | tuned: apklayer's heap and compiler sizing; default: the JVM's own | yes |
 | `game-memory` | `APKLAYER_GAME_MEMORY` | auto | auto: while a game runs (`gamemode`, or a Unity, Unreal, Godot or Cocos library in the app) the instance keeps no spare JVM, ~150 MB less; it is prepared again when the game ends; on: this app counts as a game; off: it does not | yes |
-| `window-open` | `APKLAYER_WINDOW_OPEN` | normal | how an app's window opens: normal (its own size), maximized, or fullscreen (no title bar; F11 or the desktop leaves it, the app does not) | yes |
 | `jvm-compiler` | `APKLAYER_JIT` | c1 | c2: the app's JVM (window, spare, component host) has HotSpot's full tiering, C2 thresholds 4x the defaults and no AOT training replay: hot Java 2-2.6x faster, start ~15% slower, 35-65 MB more per app; c1: C1 only, as the hub | yes |
 | `jvm-options` | `APKLAYER_JOPTS` | empty | extra JVM options, space separated | yes |
 | `java` | `APKLAYER_NATIVE_JAVA` | the system's Java 25 | the java the apps run on (a phone's small root file system) | |
@@ -135,7 +134,7 @@ switches above the same way.
 Paths and ids the launcher computes and the native and Java sides read: `APKLAYER_INSTANCE`, `_INSTANCE_ROOT`, `_NATIVE`, `_ANDROID_LIBS`, `_ANDROID_ROOT`,
 `_BT`, `_DEPS`, `_ROOT`, `_BUILD`, `_JAVA`, `_CLI`, `_LOGS`, `_STORAGE`, `_DATA`, `_OWN_DATA`, `_PROPERTIES`, `_APK_PATHS`, `_HOST_LIBS`,
 `_HOST_BINDER`, `_HOST_HWBINDER`, `_BINDER`, `_BINDER_DIR`, `_RENDER_NODE`, `_COMPOSITOR_NODE`, `_GLES_VERSION`, `_ANGLE_ACTIVE`, `_VULKAN_HOST`, `_VULKAN_VERSION`,
-`_NO_SYSTEM_SERVER`, `_WINDOW_MODE`, `_SHELL`, `_APP_SHELL`, `_APP_ID_PREFIX`; per launch: `_INTENT_FILE`, `_INTENT_TEXT`, `_RESULT_FILE`,
+`_NO_SYSTEM_SERVER`, `_WINDOW_MODE`, `_WINDOW_OPEN`, `_SHELL`, `_APP_SHELL`, `_APP_ID_PREFIX`; per launch: `_INTENT_FILE`, `_INTENT_TEXT`, `_RESULT_FILE`,
 `_COMPONENT_HOST`, `_ISOLATED`, `_PROCESS`; pipes between our processes: `_DAEMON_READY_FD`, `_HUB_READY_FD`, `_SHELL_READY_FD`, `_STARTED_FD`,
 `_SPARE_FD`, `_GUEST_ENV_FD`, `_STACK_PREPARED`; services started on first use: `_LAZY_NAMES`, `_LAZY_FIFO`, `_LAZY_SERVICE`; the sandbox and
 apklayerd: `_SANDBOX` (opt-in, docs/INSTALL.md), `_SANDBOX_PRELOAD`, `_SANDBOX_STORAGE`, `_PEER_PID`, `_BROKER`, `_BROKER_HOME`, `_BROKER_LOG`,
