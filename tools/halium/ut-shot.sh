@@ -1,9 +1,9 @@
 #!/bin/bash
 # ut-shot.sh PKG OUT.png [JOPTS]: on a phone, one app runs RUNMS (default 25000), SurfaceFlinger's composition of it is saved as OUT.png at the
-# run's end (the log line "ending: run time", no sleeping), then the stack stops. INSTANCE (default ut), APKLAYER (the CLI), TRIGGER (a regex).
+# run's end (the log line "ending: run time", no sleeping), then the stack stops. INSTANCE (default default), APKLAYER (the CLI), TRIGGER (a regex).
 # Apps that need a permission: `apklayer permissions grant PKG android.permission.X` first. The app's log is OUT.png.log.
 A=${APKLAYER:-$(command -v apklayer || echo /opt/click.ubuntu.com/apklayer.erfanoabdi/current/usr/bin/apklayer)}
-A="$A --instance ${INSTANCE:-ut}"
+A="$A --instance ${INSTANCE:-default}"
 pkg=$1 out=$2
 export APKLAYER_JOPTS="-Dapklayer.runms=${RUNMS:-25000} -Dapklayer.tracewindows=true ${3:-}"
 rm -f "$out"; : > "$out.log"; shot=0

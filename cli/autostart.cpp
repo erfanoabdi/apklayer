@@ -1,4 +1,6 @@
 #include "autostart.h"
+#include "unit.h"
+#include "stack.h"
 
 #include <cstdio>
 #include <unistd.h>
@@ -89,6 +91,17 @@ int autostartCommand(const Layout& l, const std::vector<std::string>& args) {
     systemctl({"disable", unitName(id)});  // the running hub ends when idle (without --now: apps running in it keep running)
     printf("apklayer: instance %s is no longer always on (its hub ends when idle)\n", id.c_str());
     return 0;
+}
+
+void retireUtInstance(const Layout& l) {
+    const std::string old = join(l.stateHome, "apklayer/ut");
+    if (exists(join(old, "autostart"))) {
+        unlink(join(old, "autostart").c_str());
+        systemctl({"disable", unitName("ut")});  // without --now: this process may be that unit's
+        autostartCommand(l, {"default", "on", "--no-start"});
+    }
+    if (currentUnit().rfind("apklayer-instance@", 0) == 0 || !exists(join(old, "stack.pid"))) return;
+    stopStack(l, Instance::open(l, "ut"));  // ends what runs, else only removes the stale pid file
 }
 
 }  // namespace apklayer

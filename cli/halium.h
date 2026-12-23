@@ -10,8 +10,10 @@ namespace apklayer {
 inline bool haliumLayout(bool androidSystem, bool binderfs, bool devBinder, bool vendorLib) { return androidSystem && (binderfs || devBinder) && vendorLib; }
 // The machine runs its own Android (an LXC container or droid-hal: /android/system, /vendor) with binderfs or /dev/binder.
 bool isHalium();
-// The default instance id: "ut" on a Halium device (the default instance's binder, /dev/binder, is the device's own), else "default".
-std::string defaultInstanceId();
+// Halium devices called their default instance "ut" until 0.5.26: that data stays in apklayer/ut and is "default" now, "ut" an alias of it.
+bool hasUtData(const std::string& dataHome);
+// An instance's data folder: apklayer/<id>; "default" is apklayer/0, on such a phone apklayer/ut.
+std::string instanceRoot(const std::string& dataHome, const std::string& id);
 // Environment a Halium session needs that its login does not set: PULSE_SERVER (the session's socket) for the PulseAudio backend.
 void haliumEnvDefaults(Env& env, const Layout& layout);
 // A launch from Lomiri's drawer (lomiri-app-launch: APP_ID, its unit): a window shell of its own, started in that unit before the launch leaves it, so

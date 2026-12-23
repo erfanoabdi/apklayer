@@ -3,6 +3,7 @@
 #include "sandbox.h"
 
 #include "binder.h"
+#include "halium.h"
 #include "cds.h"
 #include "desktop.h"
 #include "fetch.h"
@@ -139,14 +140,16 @@ void listInstances(const Layout& l) {
     for (const std::string& name : listDir(join(l.dataHome, "apklayer"))) {
         std::string root = join(l.dataHome, "apklayer/" + name);
         if (!isDir(join(root, "storage")) && !isDir(join(root, "data"))) continue;  // apps/ and anything else that is not an instance
-        std::string id = name == "0" ? "default" : name;
+        const bool ut = hasUtData(l.dataHome);
+        if (name == "0" && ut) continue;  // "default" is apklayer/ut here
+        std::string id = name == "0" || (name == "ut" && ut) ? "default" : name;
         auto pid = readFile(join(l.stateHome, "apklayer/" + id + "/stack.pid"));
         printf("%s\t%d\t%d\t%s\t%d\n", id.c_str(), pid && alive(atoi(pid->c_str())) ? 1 : 0, binderReady(root, id) ? 1 : 0, root.c_str(), exists(join(l.stateHome, "apklayer/" + id + "/autostart")) ? 1 : 0);
     }
 }
 
 int instanceCommand(const Layout& l, const std::string& action, const std::string& id) {
-    if (!validInstanceId(id) || (action == "remove" && id == "default")) die("not an instance name one may " + action + ": " + id + " (letters, digits, - and _)");
+    if (!validInstanceId(id) || (action == "remove" && (id == "default" || (id == "ut" && hasUtData(l.dataHome))))) die("not an instance name one may " + action + ": " + id + " (letters, digits, - and _)");
     if (action == "create") {
         Instance inst = Instance::open(l, id);
         printf("created\t%s\n", inst.root.c_str());

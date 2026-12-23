@@ -13,4 +13,8 @@ int autostartCommand(const Layout& layout, const std::vector<std::string>& args)
 // the unit written again when the CLI it names is gone (another install replaced this one)
 void refreshAutostart(const Layout& layout);
 
+// A Halium phone's instance under its old name "ut" (hasUtData): an always-on unit moves to "default", and a stack still running as "ut" is
+// stopped, or "default" would start a second one on the same data
+void retireUtInstance(const Layout& layout);
+
 }  // namespace apklayer

@@ -1,5 +1,7 @@
 #include "layout.h"
 
+#include "halium.h"
+
 #include "config.h"
 #include "encrypt.h"
 #include "env.h"
@@ -144,7 +146,7 @@ Instance Instance::open(const Layout& layout, const std::string& id) {
     i.id = id;
     i.stateDir = getenvOr("APKLAYER_LOGS", join(layout.stateHome, "apklayer/" + id));  // tests may point the logs elsewhere
     i.runtimeDir = join(layout.runtimeHome, "apklayer/" + id);
-    i.root = join(layout.dataHome, "apklayer/" + (id == "default" ? std::string("0") : id));
+    i.root = instanceRoot(layout.dataHome, id);
     i.storageDir = join(i.root, "storage");
     const bool locked = encryptedLocked(i.root);  // encrypted and not unlocked: the links below dangle (cli/encrypt.cpp)
     if (!locked) makeDirs(join(i.storageDir, "emulated/0"));  // /storage/emulated/0, /sdcard and /data/media/0 of the instance (APKLAYER_STORAGE, the path layer)

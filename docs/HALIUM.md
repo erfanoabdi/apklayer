@@ -1,5 +1,7 @@
 # Halium devices: survey and the host binder context
 
+The default instance is `default`, as everywhere. Up to 0.5.25 it was `ut` on a phone: that data stays in `~/.local/share/apklayer/ut` and is used as `default`; `--instance ut` still names it. Below, older entries say `ut`.
+
 Plan: `docs/history/PLAN-2026-11-10.md` "Plan: hardware providers" (steps d and e). On Halium the sensors come through sensorfw and location through GeoClue (Sailfish) or Lomiri's location service; the host binder context carries the vibrator,
 camera and media (codecs) HALs. Listing services (lshal, service list) is fine.
 
@@ -228,13 +230,13 @@ always-on unit and the runtime's links name `.../apklayer.erfanoabdi/current/...
 gone (the deb's, before the switch) is written again by the next `run` or `list` (the manager runs `list`).
 
 From the deb to the click (done on the Volla X23, 2026-11-09; apps, data, runtime and the `ut` instance's settings stay as they are, all in `/home`):
-1. `systemctl --user stop apklayer-instance@ut; apklayer --instance ut stop`
+1. `systemctl --user stop apklayer-instance@default; apklayer stop`
 2. `sudo mount -o remount,rw / && sudo dpkg -r apklayer && sudo mount -o remount,ro /` (`apt remove` too; `systemctl disable apklayer-binder`
    if it was enabled: the userspace binder needs no unit)
 3. Install the click (above). A `java=` line in `~/.config/apklayer/config` (`apklayer config set java <path>`; the deb without its Java dependency) would still win over
    the click's JDK: remove it.
 4. Open Apklayer once, or run `apklayer setup` (the runtime is set up again for the new package half, ~1 minute) and `apklayer list`: the launchers
-   and the always-on unit then name the click's CLI. `systemctl --user start apklayer-instance@ut` (or the next login) starts the instance.
+   and the always-on unit then name the click's CLI. `systemctl --user start apklayer-instance@default` (or the next login) starts the instance.
 
 Checked on the Volla X23 (2026-11-09, 0.4.10 test clicks; the owner's apps and data in `~/.local/share/apklayer` from the 0.4.9 deb):
 - install without root through `com.lomiri.click`; `apklayer setup --bundle apklayer-runtime-arm64-0.4.9.tar.zst` (the existing runtime set up again,

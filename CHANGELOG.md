@@ -1,3 +1,8 @@
+## 2026-12-23: Halium's default instance is `default`; Skip no longer hides setup for good
+- `ut` is gone as the default name. A phone's data stays in `apklayer/ut` and is used as `default`; `--instance ut` is an alias; an always-on `ut` unit moves to `default`, a stack still running as `ut` is stopped. The default instance of a phone uses the userspace binder only (`/dev/binder` is the phone's own).
+- The manager shows the first-run screen again when the data home was marked (Skip writes the same marker as finishing) but has no apps and `apklayer setup --check` says the runtime is missing.
+- Checked on the UTM VM with fake Halium markers (9 checks) and a stand-in CLI for the manager. Not run on a phone.
+
 ## 2026-12-23: hub dialog ownership
 - Permission and installer prompts now name the requesting package in HELLO. The shell leaves the dialog unparented if that app has no window. Local Java socket and isolated C selection checks passed. VM configuration unavailable.
 - Checked on the UTM VM before merging (#19): `permissions`, `credentials`, `installer` pass, `autofill` passes alone (13/13); fake clients against the built shell: a background app's dialog is parented to its own window. `x11` skipped (tools missing). Follow-up fix: an over-long dialog app name no longer skips the rest of HELLO.

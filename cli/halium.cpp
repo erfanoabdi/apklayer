@@ -20,7 +20,15 @@ bool isHalium() {
     return haliumLayout(isDir("/android/system"), exists("/dev/binderfs/binder-control"), exists("/dev/binder"), isDir("/vendor/lib64"));
 }
 
-std::string defaultInstanceId() { return isHalium() ? "ut" : "default"; }
+bool hasUtData(const std::string& dataHome) {
+    const std::string ut = join(dataHome, "apklayer/ut");
+    return isHalium() && (isDir(join(ut, "data")) || isDir(join(ut, "storage")));
+}
+
+std::string instanceRoot(const std::string& dataHome, const std::string& id) {
+    if (id != "default") return join(dataHome, "apklayer/" + id);
+    return join(dataHome, hasUtData(dataHome) ? "apklayer/ut" : "apklayer/0");
+}
 
 void haliumEnvDefaults(Env& env, const Layout& layout) {
     if (!isHalium() || env.count("PULSE_SERVER")) return;
