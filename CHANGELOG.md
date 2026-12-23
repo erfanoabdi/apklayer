@@ -1,3 +1,6 @@
+## 2026-12-22: Sailfish build of 0.5.25 failed to link (no Sailfish packages in that release)
+- `keepLomiriAppShellRunning` uses a thread; glibc 2.30 needs libpthread linked (`cli/meson.build`). Not yet built on Sailfish: the next release's job is the check.
+
 ## 2026-12-22: one command for the AOSP side (`tools/aosp`)
 - `tools/aosp check|setup|off|modules` (docs/AOSP-BUILDS.md). `tools/sync-aosp.sh` removes nothing by default and defaults to the build server.
 - Found on `aer_erfan_ubuntu` (read only, nothing changed there, no build): the apklayer patches were stashed on 2026-12-20 for a phone build ("apklayer: stashed 2026-12-20 for clean haydn build", same content as `patches/aosp`); only `frameworks/av` has them again. `vendor/apklayer` is hidden by `.find-ignore`; builds used the copy `vendor/apklayer-wgpu`.
