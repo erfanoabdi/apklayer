@@ -234,6 +234,7 @@ static void cancel_flight(struct fgwin *fg)
     }
     fg->nz = 0;
     fg->late = fg->asleep = 0;
+    if (fg->vs_us <= 0) fg->c_idx = -1;                    /* no callback came yet, so no grid: its number would keep every next picture back (plan) */
     flush_rel(fg, 1);
     fg->cycle_ms = 0;
 }
