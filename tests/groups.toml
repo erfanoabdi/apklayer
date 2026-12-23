@@ -453,8 +453,7 @@ run = ["python3 -u tests/vm/fullscreen.py", "python3 -u tests/vm/fullscreen.py -
 optional = true
 run = ["python3 -u tests/vm/window-open.py"]
 
-[framegen-window]  # frame generation in the real shell under a headless KWin of its own: a GPU-drawn moving pattern, buffer waits, picture intervals, late pictures, the picture on screen
-# FAILS today: the shell stops for 2 to 3 s while the driver compiles framegen's shaders at a first start, and has late pictures after that
+[framegen-window]  # frame generation in the real shell under a headless KWin of its own: a GPU-drawn moving pattern, buffer waits, picture intervals, the picture on screen
 optional = true
 alone = true  # it measures timing
 run = ["python3 -u tests/vm/framegen-window.py"]

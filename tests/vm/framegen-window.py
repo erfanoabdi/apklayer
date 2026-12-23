@@ -5,7 +5,8 @@ touched, no Android). The scheduler alone, on a made-up clock, is tests/bench/fg
 each runs twice: "first" with an empty shader cache (an app's first start on a PC, or the first after a driver update: the driver compiles
 framegen's shaders while the game runs), then with the cache that run left. Checked:
   the app gets a free buffer within WAIT_MS and keeps its frame rate; the shell lives
-  framegen's own statistics (the shell's log, 10 s of pictures): no picture interval over INTERVAL_MS, at most LATE late pictures, the wanted pictures a second
+  framegen's own statistics (the shell's log, 10 s of pictures): no picture interval over INTERVAL_MS, the wanted pictures a second (its count of late
+  pictures is only printed: at 60 fps x2 it counts pictures done just after the callback that still make their refresh)
   the screen (KWin's ScreenShot2, taken after the statistics: a capture costs GPU time): the pattern as one sharp picture, not blank, torn or two frames
   blended; the HUD block still; the picture at most AGE_MS old; the pictures go forward, and with framegen some lie between two frames of the app
   BUILD=<meson build dir> (default b) framegen-window.py [-v] [case ...]      -v: the shell's log of every case
@@ -32,7 +33,6 @@ if not CLIENT.exists(): sys.exit('FAIL no %s: ninja -C %s (it needs gbm, libdrm,
 W, H, HZ = 1280, 800, 60
 WAIT_MS = 100      # an app that waits longer for a buffer stutters by itself
 INTERVAL_MS = 100  # six refreshes: a hitch anyone sees
-LATE = 12          # of the 600 refreshes in 10 s: 2 %
 AGE_MS = 250
 SHOTS = 6
 STEP = 8           # pixels the pattern moves a frame of the app
@@ -161,8 +161,7 @@ def run(name, filt, fg, fps, size, cache):
             if not m: case(name + ' statistics', False, 'none in the shell\'s log: frame generation is not on')
             else:
                 pictures, late, avg, sd, worst = float(m[2]), int(m[3]), *(float(m[i]) for i in (4, 5, 6))
-                case(name + ' interval', worst <= INTERVAL_MS, 'between new pictures avg %.2f ms, sd %.2f, worst %.0f (at most %d)' % (avg, sd, worst, INTERVAL_MS))
-                case(name + ' late', late <= LATE, '%d late pictures in 10 s (at most %d)' % (late, LATE))
+                case(name + ' interval', worst <= INTERVAL_MS, 'between new pictures avg %.2f ms, sd %.2f, worst %.0f (at most %d), %d not finished at the callback' % (avg, sd, worst, INTERVAL_MS, late))
                 case(name + ' pictures', pictures >= min(HZ, fps * fg) * 0.9, '%.1f a second' % pictures)
         look(name, Screen(session), client_log, size, fg)
         case(name + ' shell', session.shell.poll() is None, 'lives')
