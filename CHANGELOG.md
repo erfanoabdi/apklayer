@@ -5,7 +5,7 @@
 
 ## 2026-12-23: Settings looks as on a LineageOS 24 device; the Internet page and four more draw
 - Look: Android 16's expressive design (cards on every page, coloured round icons, round Back button). The framework flag that turns it on is read from aconfig storage, which the runtime has none of, so SettingsLib fell back to false and mixed both designs; `is_expressive_design_enabled=true` in apklayer.prop (SettingsLib asks the property first). Round icons: the framework is AOSP's (square `config_icon_mask`), LineageOS overlays a circle; system apps get that one string (HostIconMask).
-- Crashes fixed: Network & internet -> Internet (the wifi module's own ParceledListSlice), Passwords & passkeys (credential isServiceEnabled), Conversations (no "people" service), Language & region (IActivityManager.getConfiguration), Date & time (Robolectric's TimeManager); Notification history's load error. Contacts storage's null array is fixed, but the row is now hidden by Settings itself and the page was not opened again.
+- Crashes fixed: Network & internet -> Internet (the wifi module's own ParceledListSlice), Passwords & passkeys (credential isServiceEnabled), Conversations (no "people" service), Language & region (IActivityManager.getConfiguration), Date & time (Robolectric's TimeManager); Notification history's load error. Contacts storage's null array is fixed too, but the page was not opened after the fix (Settings shows the row only sometimes).
 - Hidden: Wallpaper (its chooser is empty here; the picker activity is disabled), Unused apps (no permission controller; app_hibernation's flag off).
 - The walk of the subpages was stopped part way (the owner: not every page).
 
