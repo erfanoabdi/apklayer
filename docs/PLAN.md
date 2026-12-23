@@ -12,6 +12,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
+- Droidian mt6877 AIDL Codec2 (hardware video): with the vendor and "software" stores declared in the instance VINTF, `IComponentStore` forwarded and only `debug.stagefright.c2-poolmask` set, buffer-mode encode/decode passes on c2.mtk (DEVICE PASS), but decode to a Surface reaches PLAYER PASS but the video stays black (no error in any log; output pool allocatorID 18 OK). Not shipped: the software decoders are used.
 - **Next release: ship a new runtime bundle and bump `tools/release/versions`.** The property store layout changed (2026-12-23): a new package with runtime 0.5.23 hangs at `servicemanager.ready`.
 - Droidian mt6877: one start of the stack failed with the composer's "cannot open the display (is apklayer-shell running?)" (2026-12-23, seen once; seven further starts fine, also with the screen blanked).
 - AIDL Codec2 vendors (mt6877, Android 15): no hardware codecs, `media` falls back to apklayer's. With the vintf fragment and `IComponentStore` forwarded, `c2.mtk.avc.decoder` is created but its frames never reach the Surface (black; error -38 without the poolmask), and the device's "software" store (AAC) is not found.
