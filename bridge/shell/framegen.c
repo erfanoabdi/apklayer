@@ -418,10 +418,10 @@ static void step(struct fgwin *fg, long long now)
     double disp = fgc_next_display(fg, now, &T);
     if (fg->prev >= 0 && fg->ia_n >= FG_MIN_SAMPLES && fg->app_us > 0) {
         fgc_backoff(fg, fg->app_us / per);
-        for (long long k = fg->wait_us ? 0 : fg->asleep && T - fg->c_idx < 32 ? T - fg->c_idx : 1; k > 0; k--) { fgc_margin_us(fg, per); fgc_pick_stride(fg, fg->app_us / per); }  /* once a refresh, those slept through too */
+        for (long long k = fg->wait_us ? 0 : fg->asleep && !fg->waits && T - fg->c_idx < 32 ? T - fg->c_idx : 1; k > 0; k--) { fgc_margin_us(fg, per); fgc_pick_stride(fg, fg->app_us / per); }  /* once a refresh, those slept through too */
     }
     int waited = fg->wait_us != 0;
-    fg->asleep = 0; fg->wait_us = 0;
+    fg->asleep = fg->waits = 0; fg->wait_us = 0;
     fg->cycle_ms = now_ms();
     struct pick np = pick_at(fg, disp, fg->margin_s);
     /* this refresh needs the next frame, which is due in time to be drawn for it: leave the refresh open (arrive steps again), at most until a picture of
@@ -450,6 +450,14 @@ static void step(struct fgwin *fg, long long now)
         fg->cb_last = 0;                                   /* the gap is no refresh interval */
         return;
     }
+    /* nothing drawn: the next frame is not here, or its neural pass holds the GPU context. A commit of the same picture would take the place of the new one,
+     * which often comes a moment later and then waited a whole refresh (hidden KWin, 30 fps on 60 Hz, neural: 20 to 60 of 1600 refreshes) */
+    if (!fg->nq && fgc_may_sleep(fg)) {
+        fg->asleep = fg->waits = 1;
+        fg->wake_idx = T > fg->c_idx ? T : fg->c_idx;
+        fg->cb_last = 0;
+        return;
+    }
     arm(fg);                                               /* the same picture this refresh: keep the callback coming without a draw */
     surface_damage(w->surface, 0, 0, 1, 1);
     fg->c_idx = T;
@@ -466,8 +474,9 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
     wl_callback_destroy(cb);
     if (fg->dead) return;
     long long now = fgc_mono_us();
+    int next = fg->cb_last != 0;                           /* no idle or slept refresh between */
     fgc_measure_refresh(fg, now);
-    fgc_lock_grid(fg, now);
+    fgc_lock_grid(fg, now, next);
     harvest(fg);
     if (!fg->late) step(fg, now);                          /* late: a picture is still being drawn, its commit arms the next callback */
     watch(fg);
@@ -585,7 +594,7 @@ static void arrive(struct fgwin *fg, int id, int pair_ok)
     fg->arr_of[id & 15] = fg->arr_us;                     /* its smoothed arrival: where its pairs sit on the timeline */
     still_begin(fg);
     revalidate(fg, now);
-    if (!fg->cb && !fg->late && !fg->asleep) step(fg, now);  /* idle: start now */
+    if (!fg->cb && !fg->late && (!fg->asleep || fg->waits)) step(fg, now);  /* idle, or it waited for this frame: start now */
     else plan(fg, now);                                    /* running: the new pair's pictures are drawn now, not a refresh at a time */
     watch(fg);
 }
