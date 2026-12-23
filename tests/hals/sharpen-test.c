@@ -274,6 +274,11 @@ int main(int argc, char **argv)
         stride = gbm_bo_get_stride(bo);
         uint32_t off = gbm_bo_get_offset(bo, 0);
         int buf = fr % 8;
+        if (!fr && getenv("SHARPEN_FG_PREPARE")) {  /* SHARPEN_FG_PREPARE=0|1|2 (enum framegen_how): the shell's helper first (framegen_prepare); the pictures come out the same (from slots only once their textures' sampling is set, as the stillness probe does) */
+            uint64_t mod = gbm_bo_get_modifier(bo);
+            if (sharpen_prepare(s, 0x34325258u, w, h, 1, &dfd, &stride, &off, mod) < 0) { fprintf(stderr, "prepare failed\n"); return 4; }
+            framegen_prepare(s, 0x34325258u, w, h, 1, &dfd, &stride, &off, mod, (enum framegen_how)atoi(getenv("SHARPEN_FG_PREPARE")), ow, oh, sharp);
+        }
         if (sharpen_import(s, buf, 0x34325258u, w, h, 1, &dfd, &stride, &off, gbm_bo_get_modifier(bo)) < 0) { fprintf(stderr, "import failed\n"); return 4; }
         if (sharpen_render(s, buf, ow, oh, sharp, &slot, &fresh) < 0) { fprintf(stderr, "render failed\n"); return 5; }
         if (getenv("SHARPEN_LOOPS")) {  /* timing: that many more frames, each waited for (ms per frame on stderr) */

@@ -25,7 +25,8 @@ static void fg_end(struct sharpen *s)
     else sh_gpu_end(s);
 }
 
-/* our motion pass, made when a picture first needs it (its ~35 GL programs build on the main thread; ZeroFG alone never uses them): NULL without */
+/* our motion pass, made when a picture first needs it (framegen_prepare's, on the helper thread: its ~35 GL
+ * programs take NVIDIA's driver 2 s the first time; ZeroFG alone never uses it): NULL without */
 static struct sflow *flow_ensure(struct sharpen *s)
 {
     if (!s->flow_tried) {  /* APKLAYER_FRAMEGEN_FLOW=0: the plain blend (a test knob) */
@@ -481,4 +482,35 @@ int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int ow, i
     s->fence = -1;
     pthread_mutex_unlock(&s->lock);
     return rc;
+}
+
+/* Everything a window's first pictures need, made and used once on the helper thread that prepares the pass (sharpen_win.c), from two imports of the sample buffer:
+ * ZeroFG's device and engine, our motion pass's programs, the driver's work at each one's first draw. All of it on the main thread, or beside its GL calls (NVIDIA's
+ * driver makes them wait while it compiles), stopped the window and the app for up to 2 s. Nothing here must succeed: what is missing is made by the first picture */
+void framegen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, const int *fds, const uint32_t *strides, const uint32_t *offsets, uint64_t mod,
+                      enum framegen_how how, int ow, int oh, float sharp)
+{
+    int a = 0, b = 1, sa = -1, sb = -1, k = -1, fresh, fence = -1, rc = -1;
+    if (!s || !s->ready) return;
+    if (sharpen_import(s, 0, fourcc, w, h, n, fds, strides, offsets, mod) == 0 && sharpen_import(s, 1, fourcc, w, h, n, fds, strides, offsets, mod) == 0) {
+        if (how == FRAMEGEN_SLOTS) {
+            if (sharpen_render(s, 0, ow, oh, sharp, &sa, &fresh) == 0 && sharpen_render(s, 1, ow, oh, sharp, &sb, &fresh) == 0) { a = sa; b = sb; } else a = -1;
+            s->nn_ms = 0; s->nn_slow = 0;  /* the network's first frames say nothing about its pace */
+        }
+        framegen_set_pair(s, 1LL << 40, (1LL << 40) + 1);  /* numbers no frame of the window has */
+        if (a >= 0) {
+            if (how == FRAMEGEN_UP) LOCKED(s, rc = up_impl(s, a, b, 0.5f, ow, oh, sharp, &k, &fresh));
+            else LOCKED(s, (rc = framegen_impl(s, a, b, 0.5f, ow, oh, &k, &fresh, how == FRAMEGEN_SLOTS), gt_end(&s->fg_time)));
+            if (framegen_still_async(s, a, b, how == FRAMEGEN_SLOTS, &fence) == 0) {
+                if (fence >= 0) { struct pollfd p = { fence, POLLIN, 0 }; poll(&p, 1, 1000); close(fence); }
+                framegen_still_take(s);
+            }
+        }
+        framegen_set_pair(s, -1, -1);
+        if (rc == 0) sharpen_slot_release(s, k);
+        if (sa >= 0) sharpen_slot_release(s, sa);
+        if (sb >= 0) sharpen_slot_release(s, sb);
+    }
+    sharpen_forget(s, 0);
+    sharpen_forget(s, 1);
 }

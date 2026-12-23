@@ -68,6 +68,11 @@ int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int ou
  * into output slot *slot of out_w x out_h; a == b or t at 0 or 1 (a real frame): the filter on that app buffer alone. sharpness as sharpen_render. Same
  * 0/-1/-2/-3 contract and fence as framegen_render_async; framegen_gpu_us counts the upscale too. */
 int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int out_w, int out_h, float sharpness, int *slot, int *fresh, int *fence);
+/* After sharpen_prepare, on the same helper thread: frame generation's slow setup, by a picture nobody sees, drawn from the sample buffer the way the window's will be
+ * (its own size, SGSR 1 after it, or from filtered pictures) at out_w x out_h. */
+enum framegen_how { FRAMEGEN_RAW, FRAMEGEN_UP, FRAMEGEN_SLOTS };
+void framegen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int nplanes, const int *fds, const uint32_t *strides, const uint32_t *offsets, uint64_t modifier,
+                      enum framegen_how how, int out_w, int out_h, float sharpness);
 /* frame generation is idle, or off: its memory goes back until the next draw (off: ZeroFG's Vulkan device too). 0, -1 not now (the neural pass runs) */
 int framegen_release(struct sharpen *s, int off);
 /* The stillness probe (sharpen_still.c): a small pass that compares app buffers (slots: filtered pictures) a and b; 0 and its fence (-1: done), or -1. Once it
