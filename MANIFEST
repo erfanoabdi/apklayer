@@ -53,3 +53,4 @@ x86_64 webview: com.android.webview 156.0.8078.47, sha256 a98312a1427ca5c029e300
 2026-12-17 x86_64_v3/arm32-bridge (libapklayer_arm32.so e1d801ac): x86_64/arm32-bridge (3d99a996) built for x86-64-v3, for -Dx86_64_level=v3 builds only (docs/X86_64.md)
 
 2026-12-22: libapklayer_egl and vulkan.apklayer (arm64 6194dfd6/7b4de18e, x86_64 caf333bd/c32d5fd1, x86_64_v3 f11e7c1c/9a0ad61b) from main 3e52651a sources (vendor/apklayer-wgpu builds; main CHANGELOG "Build log")
+2026-12-23: {arm64,x86_64}/system-apps Settings, LineageParts, LineageSettingsProvider (~/los24 gsi build) and android-root/{system,system_ext}/etc/aconfig (flag storage, from out-haydn's image build) for main's Settings support
