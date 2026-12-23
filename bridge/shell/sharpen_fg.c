@@ -105,7 +105,7 @@ static int zfg_want(struct sharpen *s, int b, struct slot *o, int src_slots)
 {
     static int wait = -1;
     if (wait < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_WAIT"); wait = e && !strcmp(e, "1"); }
-    const struct zfg_buf *z = &s->zin[b];
+    const struct zfg_buf *z = &s->zin[src_slots ? 0 : b];
     int own = src_slots || z->modifier == 0x00ffffffffffffffull || z->fd < 0;  /* a picture in a buffer of ours (zfg_stage's copy) */
     int w = src_slots ? s->out[b].w : s->in[b].w, h = src_slots ? s->out[b].h : s->in[b].h;
     uint32_t fourcc = own ? DRM_FORMAT_XRGB8888 : z->fourcc;
