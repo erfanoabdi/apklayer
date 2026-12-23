@@ -80,8 +80,10 @@ static int plain_next = -1, plain_on = -1;  /* the app buffer attached as it is:
 static int last_a = -9, last_b = -9;
 static double shown_slot = -1;
 static double slot_ms[64]; static int slot_new[64];
+static double pass_ms, next_arr;  /* SIM_PASS: the neural pass on the coming frame holds the GPU context so long before it arrives: no draw then */
 static int draw(int a, int b, float t, int *slot, int *fresh, int *fence)
 {
+    if (pass_ms > 0 && vt < next_arr && vt >= next_arr - 1000 * pass_ms) return -3;
     if (nd + 1 == fail_at) { fail_at = 0; return -1; }
     int s = 0; while (s < 16 && slot_used[s]) s++;
     if (s == 16) return -2;
@@ -152,13 +154,15 @@ int main(void)
     hz_mhz = (int)(hz * 1000);
     first_ms = env("SIM_FIRST", 4); other_ms = env("SIM_OTHER", 0.8); copy_ms = env("SIM_COPY", 0.3);
     load = env("SIM_LOAD", 1); load_at = env("SIM_LOAD_AT", 4); load_s = env("SIM_LOAD_S", 4); fail_at = (long)env("SIM_FAIL", 0);
+    pass_ms = env("SIM_PASS", 0);
     const char *mode = getenv("SIM_MODE") ? getenv("SIM_MODE") : "combat";
     static struct window win; strcpy(win.title, "sim"); win.configured = 1; win.surface = (struct wl_surface *)&surf_dummy; win.w = 1280; win.h = 720;
     for (int i = 0; i < 16; i++) app_free[i] = 1;
     /* the game: content time c advances by its frame time; the frame arrives render ms after its content time */
-    double c = 1e6, fps = 25, next_arr = 0, next_c = 0, next_vs = 1e6 + per;
+    double c = 1e6, fps = 25, next_c = 0, next_vs = 1e6 + per;
     int buf = 0, bufs = (int)env("SIM_BUFS", 8), burst = !strcmp(mode, "burst"), bn = (int)env("SIM_BN", 2), bi = 0;  /* bi: the frames of this burst so far */
     double pj = env("SIM_PJ", 0) * 1e6, next_pj = 1e6 + pj;
+    double cj = env("SIM_CJ", 0) * 1000, cjn = 0, grid = next_vs, skip = env("SIM_SKIP", 0) / 100;  /* the compositor composes (takes the commit, calls back) this unevenly round its refreshes; SIM_SKIP: and not at all for some */
     double b_c = -1, b_arr = 0, b_max = 0; long nburst = 0, nslow = 0;  /* the last burst's last frame until it is on screen */
     #define BURST_END() do { double d = (vt - b_arr) / 1000; nburst++; nslow += d > 100; b_max = fmax(b_max, d); b_c = -1; } while (0)
     int nback = 0, was_back = 0;
@@ -195,10 +199,11 @@ int main(void)
             NEWFRAME();
             next_arr = fmax(next_arr, vt);
         } else if (t == next_vs) {
-            next_vs += per;
-            if (pj > 0 && vt >= next_pj) { next_vs += per / 2; next_pj += pj; }  /* the display's phase jumps */
+            grid += per; next_vs = grid;
+            if (cj > 0) { cjn = 0.5 * cjn + 0.87 * cj * gauss(); next_vs = fmax(vt + 0.05 * per, grid + fmax(-0.9 * per, fmin(0.9 * per, cjn))); }
+            if (pj > 0 && vt >= next_pj) { grid += per / 2; next_vs += per / 2; next_pj += pj; }  /* the display's phase jumps */
             if (win.fg && win.fg->late && !commit_pending) nmissed++;  /* a late picture that did not make its refresh either */
-            if (commit_pending) { shown_ct = pend_ct; shown_pos = pend_pos; commit_pending = 0;
+            if (commit_pending && !(skip > 0 && rnd() < skip)) { shown_ct = pend_ct; shown_pos = pend_pos; commit_pending = 0;
                 if (plain_on >= 0 && plain_on != plain_next) app_free[plain_on] = 1;
                 plain_on = plain_next;
                 if (b_c >= 0 && shown_ct == b_c) BURST_END();

@@ -5,6 +5,7 @@
 # SIM_HZ, SIM_SECS, SIM_SEED, SIM_FIRST / SIM_OTHER (a pair's first / other picture's GPU ms), SIM_COPY (a frame alone), SIM_RENDER / SIM_RJ (frame arrival after its content
 # time, ms, and its jitter), SIM_SIG (combat's frame-time spread); SIM_STILL (s: moves so long, then stands still so long; SIM_MODE=steady SIM_HZ=180 SIM_FPS=30 SIM_STILL=6 SIM_SECS=60 must end with "back-offs 0"),
 # SIM_LOAD (GPU times x so much, from SIM_LOAD_AT = 4 s for SIM_LOAD_S = 4 s), SIM_PJ (s: the display's phase jumps half a refresh so often), SIM_FAIL (that draw fails),
+# SIM_CJ (ms: the compositor composes and calls back this unevenly round its refreshes; the hidden KWin of a loaded PC: 2 to 3), SIM_SKIP (%: refreshes it lets go by), SIM_PASS (ms: the neural pass on each frame, no picture can be drawn while it runs),
 # SIM_MODE=burst (SIM_BN = 2 frames SIM_BD = 8 ms apart, then SIM_GAP = 3 s idle, SIM_BUFS = 8 app buffers): how long the last frame of each takes to the screen,
 # SIM_TRACE (a file: the content's place on screen per refresh); APKLAYER_FRAMEGEN (2, 4 or 6, default 4). Prints stills and skips of the motion on screen, then the work: pictures drawn, never shown, late, commits.
 set -e
