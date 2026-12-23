@@ -3,9 +3,15 @@
 Authorization, allowed products (gsi_arm64 and gsi_x86_64 userdebug) and the never-wipe-`out/` rule: `CLAUDE.md` "Builds in `~/los24`". The existing `out/` is 115 GB
 (device builds in `out/target/product/generic_arm64` and `generic_x86_64`): `cd ~/los24 && source build/envsetup.sh && breakfast gsi_arm64 userdebug && m <target>`.
 - Log each build in `CHANGELOG.md` ("Build log") before it runs: what, why it is necessary, command, result.
-- The tree's own projects carry apklayer's edits as plain patches, `patches/aosp/<project path>/*.patch` (each project's pinned commit in its `REVISION`):
-  `patches/apply aosp ~/los24` applies them, idempotently (already-applied patches are skipped). Check without writing: `git -C ~/los24/<project> apply --check -R <patch>`.
-- Edit `aosp/` in this repo and run `tools/sync-aosp.sh "message"` (mirrors into `~/los24/vendor/apklayer`); modules are listed in `aosp/hals/README.md`.
+- One command for the tree, run from this repo (default tree `los24` on `aer_erfan_ubuntu`; `AOSP_HOST`, `AOSP_TREE` change it, `AOSP_HOST=` is this machine):
+  - `tools/aosp check`: reads only. Says which `patches/aosp` patches are missing, how `vendor/apklayer` differs from `aosp/`, whether it is hidden
+    (`.find-ignore`) or doubled (another `vendor/apklayer*`), and which outputs differ from the released locks. Run it before a build.
+  - `tools/aosp setup`: applies the missing patches (the pinned commits are in each `patches/aosp/<project>/REVISION`), mirrors `aosp/` and the host
+    headers into `vendor/apklayer` (`tools/sync-aosp.sh`, writes over, removes nothing) and prints the `m` command (`tools/aosp modules`).
+  - `tools/aosp off` (the owner's, never an agent's on the server: it deletes the files the patches add): reverses the patches and hides
+    `vendor/apklayer`, so the same tree builds a phone ROM without apklayer's changes. `vendor/apklayer/.find-ignore` is removed by hand to come back.
+  - Not covered: `frameworks/libs/binary_translation` (the native bridge; its state is not reproducible from `patches/` alone, docs/PATCHES.md).
+- After editing only `aosp/`, `tools/sync-aosp.sh "message"` is enough; modules are described in `aosp/hals/README.md`.
 - Incremental replay of one module without a graph change: `tools/lib/orb-build-module.py <module> <dir under vendor/apklayer> <Source.cpp ...>` (Vulkan: `tools/lib/orb-build-vulkan.py`),
   then install the output on the test VM (`tools/stage vulkan`, or copy from `~/apklayer-stage` to `~/android-arm64/lib64` and check the sha256). Adding a source file or
   module needs a build-graph regeneration: ask first.

@@ -1,3 +1,8 @@
+## 2026-12-22: one command for the AOSP side (`tools/aosp`)
+- `tools/aosp check|setup|off|modules` (docs/AOSP-BUILDS.md). `tools/sync-aosp.sh` removes nothing by default and defaults to the build server.
+- Found on `aer_erfan_ubuntu` (read only, nothing changed there, no build): the apklayer patches were stashed on 2026-12-20 for a phone build ("apklayer: stashed 2026-12-20 for clean haydn build", same content as `patches/aosp`); only `frameworks/av` has them again. `vendor/apklayer` is hidden by `.find-ignore`; builds used the copy `vendor/apklayer-wgpu`.
+- `setup` + `check` + `off` round trip on a local copy of the server's unpatched files: 11 projects applied, then clean again. Not run on the server.
+
 ## 2026-12-22: release 0.5.25 (runtime 0.5.23, prebuilts c145027e)
 - Ubuntu Touch: apps start faster; no more stuck splash when the screen goes off during a start, black cards after closing and reopening, or popups as a separate "Unknown app". A failed system app install says why.
 

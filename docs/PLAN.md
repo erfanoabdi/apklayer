@@ -35,6 +35,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
   reproduced in 11 + 8 sequential + 8 four-way parallel runs; the
   per-tree APKLAYER_NATIVE is not shared (tests/lib/vm.py), alone
   groups run serially. Next time: keep the app log at once.
+- Build server (`tools/aosp check`): the owner removes `vendor/apklayer/.find-ignore` and `vendor/apklayer-wgpu` (one source directory), then `tools/aosp setup`; the codec2 crop rect is only in the server's `vendor/apklayer` (commit 0d38958), not in `aosp/`.
 
 ## Checks still to run
 - AV1 through VA (needs a GPU with AV1 decode: Intel Arc/Xe, RDNA2+; the MacBook UHD 630 and Navi 14 have none) or the dav1ddec GStreamer element (Ubuntu 26.04 ships none: not in plugins-bad/good/libav; only gst-plugins-rs gst-plugin-dav1d, unpackaged, needs cargo build; only aom av1dec exists, not accepted by codec.c; unverified).
