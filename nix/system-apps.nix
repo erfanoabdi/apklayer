@@ -25,6 +25,7 @@
     "LineageSettingsProvider"
     "LineageParts"
     "Settings"
+    "SettingsIntelligence"
   ];
 in
   writeShellApplication {

@@ -184,6 +184,10 @@ final class ActivityTask {
             startInProcess(intent, info, stack.isEmpty() ? null : stack.peek().get(), wantsResult ? request.requestCode : -1);
             return;
         }
+        // who launched it (the hub's extra; without it the start was this process's own). Taken out before any activity sees the intent, a reused one
+        // included: an app forwards its intent (Settings' search result trampoline), and Android has no such extra
+        String launcher = intent.getStringExtra(HubActivityClient.LAUNCHED_FROM);
+        intent.removeExtra(HubActivityClient.LAUNCHED_FROM);
         // task rules: reuse an instance already on the stack, clear what is above it, or clear everything
         List<Class<?>> classes = task().stream().<Class<?>>map(a -> a == null ? null : a.getClass()).toList();
         if (LaunchRules.bringsForward(classes, cls, intent)) { System.out.println("[apklayer] brought forward " + cls.getName() + " depth=" + stack.size()); return; }
@@ -223,6 +227,7 @@ final class ActivityTask {
         if (caller != null) ((ShadowActivity) Shadow.extract(built.get())).setCallingPackage(caller);
         if (caller != null && callingActivity != null && caller.equals(callingActivity.getPackageName()))
             ((ShadowActivity) Shadow.extract(built.get())).setCallingActivity(callingActivity);  // Activity.getCallingActivity (Play services checks its sign-in caller so)
+        ((ShadowHostActivity) Shadow.extract(built.get())).launchedFrom = launcher != null ? launcher : info.packageName;
         // the manifest's screenOrientation is the activity's requested orientation from the start (Robolectric starts it at -1): AppHost.followOrientation
         // reshapes the window, so a landscape-locked game gets a landscape surface and landscape pointer coordinates
         if (info.screenOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) built.get().setRequestedOrientation(info.screenOrientation);

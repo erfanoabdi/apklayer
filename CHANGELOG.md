@@ -1,3 +1,10 @@
+## 2026-12-23: Settings search (SettingsIntelligence as a hidden system app)
+- APK from the server's existing out-haydn build (no new build). Its privapp-permissions XML is in `bridge/native/android-root` (READ_SEARCH_INDEXABLES).
+- Fixed: the search index stayed empty, TetheringManager waited for ever for an "onCallbackStarted" (in Settings' provider, on a binder thread).
+- Fixed: a tapped result crashed, `Activity.getLaunchedFromPackage` was not implemented (the hub now records who started an activity).
+- Fixed: a start the hub delivers to a running app now asks to raise its window (it stayed behind the caller's). Under headless sway with scripted input the window is only marked urgent; not seen with a real tap.
+- UTM, own tree: "dark" gives results, "Dark theme" opens Display. `tests/run activities devices pendingintents` PASS.
+
 ## 2026-12-23: hardware video with an AIDL Codec2 vendor (Droidian mt6877)
 - Black picture: MediaTek's libgpu_aux (in SurfaceFlinger, sampling the decoder's buffers) asks for `vendor.mediatek.hardware.mms.IMms/default`; only the HIDL name was forwarded, so it waited forever. The AIDL name is forwarded where the vendor declares it.
 - `media` = device no longer refused for an AIDL Codec2: the store is forwarded and declared (with the "software" store) in the instance's VINTF.
