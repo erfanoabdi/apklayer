@@ -489,7 +489,8 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
         fprintf(stderr, "apklayer: ANGLE GLES enabled (%s backend, %s)\n", angleVulkan ? "Vulkan" : "OpenGL ES",
                 gpu ? gpu->node.c_str() : "automatic GPU");
     }
-    std::string gles = angleVulkan ? "3.2" : hostGles(layout, env);
+    // graphics = device: the version is the device's ro.opengles.version, and eglinfo here would probe libhybris (Droidian's segfaults, on every launch)
+    std::string gles = angleVulkan ? "3.2" : deviceGraphics(layout, instance) ? "" : hostGles(layout, env);
     if (size_t sp = gles.find(' '); sp != std::string::npos) gles.resize(sp), env["APKLAYER_GLES_AEP"] = "1";
     if (useAngle && !angleVulkan) {
         // ANGLE's GL renderer caps GLES at 3.1 even on a host GLES 3.2 driver.

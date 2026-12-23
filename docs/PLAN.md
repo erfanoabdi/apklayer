@@ -12,7 +12,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
-- Droidian, MediaTek Mali phone (0.5.25, 2026-12-23): SurfaceFlinger aborts in libGLES_mali.so (`bad_optional_access`) after `Failed to setpriority : mali-cmar-backend`; 155 restarts in one 30 s hub run. SoC not known yet.
+- Droidian mt6877 (Volla Quintus): a cold start takes 25-40 s against 5 s warm: ~10 s between DocumentsUI's LauncherActivity finishing and FilesActivity starting while the boot-time system components start together.
 - Drag and drop: desktop -> app works; hover feedback (DRAG_LOCATION before the drop) and app -> desktop drags are not done.
 - X11: 150 % untried on a real 150 % desktop; hub dialogs without a requesting package still guess their owner. dialog parenting in mobile style is unchecked.
 - Shell HELLO is not verified: a client can name any package (also as the hub's dialog for another app).
