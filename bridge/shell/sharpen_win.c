@@ -226,6 +226,7 @@ static int attach_slot(struct window *w, struct swin *sw, int slot, int fresh, i
         wl_buffer_add_listener(sw->wl[slot], &slot_listener, sw);
     }
     w->framed = 1;
+    vsync_buffer_commit(w);
     wl_surface_attach(w->surface, sw->wl[slot], 0, 0);
     surface_damage(w->surface, 0, 0, ow, oh);
     wl_surface_commit(w->surface);

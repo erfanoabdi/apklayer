@@ -21,6 +21,11 @@ static long answers_comp, answers_timer;
 static long long wait_sum, wait_max;  /* request to answer, us (stats) */
 static int last_was_clock;  /* the last answer came from the clock: the compositor is silent, the clock keeps the pace */
 static int dbg = -1;
+/* A compositor that answers a commit without a buffer at once (Mir, Lomiri on Ubuntu Touch: 60 us; a few thousand a second) gives no vsync that way, only
+ * on a commit that attaches one (apklayer patch). Seen twice, the callback rides the app's buffer commits (vsync_buffer_commit) and the clock, in phase
+ * with the last real answer, fills the frames that have none. */
+static int eager, eager_seen, bufferless;  /* bufferless: the asked callback went with a commit of its own */
+static long long asked_us;
 
 static long long mono_us(void)
 {
@@ -101,7 +106,18 @@ static void done(void *data, struct wl_callback *cb, uint32_t ms)
     wl_callback_destroy(cb);
     callback = NULL;
     source = NULL;
-    last_comp_us = mono_us();
+    long long now = mono_us(), iv = interval_us();
+    if (bufferless && !eager) {
+        if (now - asked_us < 2000 && now - last_comp_us < iv / 2) eager_seen++;
+        else eager_seen = 0;
+        if (eager_seen >= 2) {
+            eager = 1;
+            fprintf(stderr, "[shell] vsync: the compositor answers commits without a buffer at once: its frame callbacks are taken from buffer commits\n");
+            return;  /* the requests wait for the next buffer, or the clock */
+        }
+    }
+    if (eager && now - last_comp_us < iv / 2) return;  /* no refresh of its own (a buffer replaced before it was shown) */
+    last_comp_us = now;
     last_was_clock = 0;  /* the compositor answers again (also when the clock answered these requests first) */
     answer(ms, 1);
 }
@@ -139,6 +155,13 @@ void display_refresh_changed(void)
         client_display_refresh(&clients[i], window_rates[i] ? window_rates[i] : active_rate);
 }
 
+static void ask_frame(struct wl_surface *surface)
+{
+    callback = wl_surface_frame(surface);
+    wl_callback_add_listener(callback, &listener, NULL);
+    asked_us = mono_us();
+}
+
 void vsync_source_changed(void)
 {
     struct window *chosen = request_slots ? timing_window() : NULL;
@@ -150,10 +173,22 @@ void vsync_source_changed(void)
     if (callback) wl_callback_destroy(callback);
     callback = NULL;
     source = next;
-    if (!next) return; /* pending requests follow the next mapped window (an uncapped one: the clock) */
-    callback = wl_surface_frame(next);
-    wl_callback_add_listener(callback, &listener, NULL);
+    if (!next || eager) return; /* pending requests follow the next mapped window (an uncapped one: the clock) */
+    ask_frame(next);
+    bufferless = 1;
     wl_surface_commit(next);
+}
+
+/* Before a commit that attaches a new buffer of w (apklayer patch): with an eager compositor this is where its real frame callback comes from. */
+void vsync_buffer_commit(struct window *w)
+{
+    if (!eager || w != timing_window() || uncapped(w)) return;
+    if (callback && source == w->surface && mono_us() - asked_us < 2 * interval_us()) return;  /* one on its way; an old one (its buffer was never shown) is asked anew */
+    if (callback) wl_callback_destroy(callback);
+    source_win = w;
+    source = w->surface;
+    ask_frame(source);
+    bufferless = 0;
 }
 
 void client_vsync_request(struct client *c, int id)
@@ -181,6 +216,10 @@ static long long due_us(void)
     long long iv = interval_us();
     if (uncapped(source_win)) return last_answer_us && last_answer_us + iv > pending_since ? last_answer_us + iv : pending_since;  /* at once, at most the uncapped rate */
     if (!on) return -1;
+    if (eager && !callback) {  /* no buffer on its way: the next refresh of the last real answer's grid, a millisecond late so that answer wins */
+        long long after = pending_since > last_answer_us + iv / 2 ? pending_since : last_answer_us + iv / 2;
+        return last_comp_us && after > last_comp_us ? last_comp_us + ((after - last_comp_us) / iv + 1) * iv + 1000 : after + iv;
+    }
     if (last_was_clock && last_answer_us) return last_answer_us + iv;  /* the compositor is silent: the clock's next frame */
     long long due = pending_since + iv * 3 / 2;  /* the compositor's answer is late by half a frame */
     if (last_answer_us && last_answer_us + iv > due) due = last_answer_us + iv;  /* never faster than the refresh */

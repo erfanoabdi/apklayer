@@ -1,3 +1,11 @@
+## 2026-12-22: Ubuntu Touch: no full GCs while an app opens its screens
+- Initial Java heap 32 -> 64 MB, metaspace threshold 128 MB (`cli/env.cpp`, every platform). haydn, F-Droid's first 17 s: 62 collections, 870-900 ms, 2 full (165-170 ms) -> 42, 630-660 ms, none (longest 36 ms); resident memory 477 -> 469 MB.
+- Measured and left alone on haydn: Lomiri runs the panel at 60 Hz only (`wl_output` 1080x2400@60; DRM mode 60); Android's thermal daemon capped both big clusters at 1.08 GHz while testing (phone 44 °C battery, 49 °C skin, charging); a screen change in F-Droid stalls 100-280 ms with its main thread and C1 compiler threads busy; uclamp on all processes changed nothing there.
+
+## 2026-12-22: Ubuntu Touch: apps get one vsync a refresh again (scrolling and animations judder less)
+- Lomiri (Mir) answers a frame request that rides a commit without a buffer at once (0.06 ms; the shell's way to ask), so apps, their Choreographers and SurfaceFlinger's vsync timeline got a few hundred vsyncs a second and frame times that jumped. The shell now notices such a compositor and takes its frame callbacks from the commits that attach the app's buffers, with the clock in phase for the rest (`bridge/shell/vsync.c`).
+- haydn (panel in 60 Hz: Lomiri offers no other mode), vsync interval the app is told in a UiBench animation: 11-12 ms, sd 6.6 -> 16.7-16.9 ms, sd 2.4-2.7; F-Droid, a 5 s window: 2399 answers 2.1 ms apart -> 296, 16.9 ms apart. CPU of the stack over 20 s of scrolling: UiBench RecyclerView 13.0 -> 11.7 s, F-Droid 14.5 -> 12.8-14.5 s. Frames at the shell stay 60 a second; a few more of them are late than with the old queue of frames (>20 ms: 1.1 -> 1.4 % scrolling, 1.8 -> 3.2 % animating).
+
 ## 2026-12-22: Sailfish build of 0.5.25 failed to link (no Sailfish packages in that release)
 - `keepLomiriAppShellRunning` uses a thread; glibc 2.30 needs libpthread linked (`cli/meson.build`). Not yet built on Sailfish: the next release's job is the check.
 

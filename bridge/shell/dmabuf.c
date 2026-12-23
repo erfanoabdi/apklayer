@@ -124,6 +124,7 @@ void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage)
     if (buf < 0 || buf >= DBUF_MAX || !w->dbufs[buf]) return;  /* a stale index (a waiting frame of a buffer the app replaced): attaching NULL would unmap the window */
     w->framed = 1;
     w->plain_buf = buf;
+    vsync_buffer_commit(w);
     wl_surface_attach(w->surface, w->dbufs[buf], 0, 0);
     surface_damage(w->surface, damage[0], damage[1], damage[2], damage[3]);
     wl_surface_commit(w->surface);

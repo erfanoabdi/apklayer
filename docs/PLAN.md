@@ -37,6 +37,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
   groups run serially. Next time: keep the app log at once.
 - Build server (`tools/aosp check`): the owner removes `vendor/apklayer/.find-ignore` and `vendor/apklayer-wgpu` (one source directory), then `tools/aosp setup`; the codec2 crop rect is only in the server's `vendor/apklayer` (commit 0d38958), not in `aosp/`.
 
+- UT smoothness (haydn, 2026-12-22): a few percent of scrolled frames a refresh late; F-Droid screen changes stall 100-280 ms (main thread + C1); SurfaceFlinger composites every frame (~20 % of a core); HWUI FrameMetrics never arrive (`-Dapklayer.perf`); Lipstick unchecked with the new vsync source.
+
 ## Checks still to run
 - AV1 through VA (needs a GPU with AV1 decode: Intel Arc/Xe, RDNA2+; the MacBook UHD 630 and Navi 14 have none) or the dav1ddec GStreamer element (Ubuntu 26.04 ships none: not in plugins-bad/good/libav; only gst-plugins-rs gst-plugin-dav1d, unpackaged, needs cargo build; only aom av1dec exists, not accepted by codec.c; unverified).
 - Game A/B for berberis 0304 and 0306.

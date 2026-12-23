@@ -508,6 +508,11 @@ CameraControllerException; the preview was dark, the phone lying on the desk: no
 ## A compositor that stops repainting (weston's VNC output, 2026-11-14)
 weston's VNC backend stops repainting (no frame callbacks, no buffer releases) while no VNC client is connected. The shell then gets no `wl_buffer.release`, SurfaceFlinger's queue runs dry and the app's `dequeueBuffer` times out (-110); the app is not broken, it resumes when a viewer connects (or with another output/compositor). The shell has no timeout-driven release of its own: releasing a buffer the compositor may still read would tear, so this is documented, not worked around. Test on weston with a VNC client attached.
 
+## Frame pacing on Lomiri (2026-12-22)
+- Mir answers a `wl_surface.frame` that rides a commit without a buffer at once; only a commit that attaches a buffer is answered at the refresh. The shell notices and takes its vsync from the app's buffer commits (`bridge/shell/vsync.c`); shell.log says so once.
+- Lomiri offers one mode, 60 Hz, also on a 90/120 Hz panel (haydn: the DRM CRTC runs `1080x2400x60`): apps cannot show more than 60 frames a second there. `cat /sys/class/drm/sde-crtc-0/measured_fps` (Qualcomm) is the panel's real flip rate.
+- Before judging smoothness, look at `scaling_max_freq` of the big clusters: the device's thermal daemon caps them when warm.
+
 ## The phone route (2026-11-15): packages and quick checks from the Mac
 `tests/run` has no phone route; the phones have scripts in `tools/halium` (key auth to both, `UBPORTS`/`SAILFISH` in the untracked `tests/vm/local.conf`):
 - Packages. The click on Parallels (noble arm64, own tree, prebuilts without `x86_64` copied from the Mac, `git archive HEAD` of the repo, bionic_translation
