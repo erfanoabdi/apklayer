@@ -150,7 +150,7 @@ export global Backend {
     callback preview-render-scale(int);  // the slider moves: the resolution text follows without saving
     in property <float> render-scale-min: 30;  // the slider's minimum for every filter
     in-out property <float> render-scale-pct: 100;  // the instance's render scale (`apklayer settings` render-scale, percent), for the slider
-    in property <bool> render-per-app;  // render-per-app: false (the default), the apps' own graphics values are not used and not offered
+    in property <bool> app-render-own;  // the selected app's render-own.<package>: false (the default), its own graphics values are not used and not offered
     in property <string> render-filter-setting: "off";  // render-filter: "sharp" FSR 1, "sgsr1", "neural", "off" the compositor's plain stretch (also when nothing is stored)
     in property <string> render-sharpness-setting;  // render-sharpness: "" medium, "off", "low", "high"
     in property <string> framegen-setting: "off";  // framegen: "off", else the multiplier "2" / "4" / "6"

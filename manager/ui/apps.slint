@@ -26,7 +26,7 @@ component AppDetail {
     callback back();
     callback confirm(kind: string, target: string);
     property <string> section: "General";
-    property <bool> graphics: Backend.render-per-app;  // off (the Graphics tab): the instance's render scale, upscaling and frame generation only
+    property <bool> graphics: Backend.app-render-own;  // off: the instance's render scale, upscaling and frame generation (the Graphics tab of Properties)
     property <[string]> tabs: root.graphics ? (Backend.app-config.length > 0 ? ["General", "Display", "Upscale", "Perms", "Info", "Config"] : ["General", "Display", "Upscale", "Perms", "Info"])
                                             : (Backend.app-config.length > 0 ? ["General", "Display", "Perms", "Info", "Config"] : ["General", "Display", "Perms", "Info"]);
     changed graphics => { if !root.graphics && root.section == "Upscale" { root.section = "General"; } }
@@ -131,6 +131,21 @@ Overlay {
                                         enabled: !Backend.busy;
                                         accessible-label: "Show in app drawer";
                                         checked-state-changed(on) => { Backend.set-drawer(root.app.package, on); }
+                                    }
+                                }
+                            }
+                            Row {
+                                text: "Own graphics settings";
+                                supporting-text: root.graphics ? "Set in the Display and Upscale tabs" : "Off: follows the global ones (Properties, Graphics)";
+                                clickable: false;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Switch {
+                                        width: MaterialStyleMetrics.size_52;
+                                        checked: root.graphics;
+                                        enabled: !Backend.busy;
+                                        accessible-label: "Own graphics settings";
+                                        checked-state-changed(on) => { Backend.set-setting("render-own." + root.app.package, on ? "on" : ""); }
                                     }
                                 }
                             }

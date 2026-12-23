@@ -298,10 +298,10 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
             }
             if (!specific.empty() || !general.empty()) ne.env["APKLAYER_WINDOW_MODE"] = nj.env["APKLAYER_WINDOW_MODE"] = specific.empty() ? general : specific;
             std::string scale, scaleOwn, filter, filterOwn, shS, shOwn, fgS, fgOwn;  // render-filter (sharp|off, the app's own render-filter.<package> first): the shell's upscale pass  // the render scale (render-scale, the app's own render-scale.<package> first): a fullscreen game's share of the window's pixels  // framegen (off|2|4|6, the app's own framegen.<package> first): the shell's frame generation
-            bool perApp = false;  // render-per-app (off by default: owner, 2026-12-23): the apps' own values below are used
+            bool own = false;  // render-own.<package> (off by default: owner, 2026-12-23): the app's own values below are used
             for (const std::string& line : split(readFile(join(inst.root, "settings")).value_or(""), '\n')) {  // the navigation bar on desktop windows (navbar auto|on|off)
                 if (line.compare(0, 7, "navbar=") == 0) ne.env["APKLAYER_NAVBAR"] = nj.env["APKLAYER_NAVBAR"] = line.substr(7);
-                if (line == "render-per-app=on") perApp = true;
+                if (line == "render-own." + package + "=on") own = true;
                 if (line.compare(0, 13, "render-scale=") == 0) scale = line.substr(13);
                 else if (line.compare(0, 14 + package.size(), "render-scale." + package + "=") == 0) scaleOwn = line.substr(14 + package.size());
                 if (line.compare(0, 14, "render-filter=") == 0) filter = line.substr(14);
@@ -311,7 +311,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
                 if (line.compare(0, 9, "framegen=") == 0) fgS = line.substr(9);
                 else if (line.compare(0, 10 + package.size(), "framegen." + package + "=") == 0) fgOwn = line.substr(10 + package.size());
             }
-            if (!perApp) { scaleOwn.clear(); filterOwn.clear(); shOwn.clear(); fgOwn.clear(); }
+            if (!own) { scaleOwn.clear(); filterOwn.clear(); shOwn.clear(); fgOwn.clear(); }
             if (!scaleOwn.empty() || !scale.empty()) ne.env["APKLAYER_RENDER_SCALE"] = nj.env["APKLAYER_RENDER_SCALE"] = scaleOwn.empty() ? scale : scaleOwn;
             std::string chosen = filterOwn.empty() ? filter : filterOwn;
             if (!shOwn.empty() || !shS.empty()) ne.env["APKLAYER_RENDER_SHARPNESS"] = nj.env["APKLAYER_RENDER_SHARPNESS"] = shOwn.empty() ? shS : shOwn;
