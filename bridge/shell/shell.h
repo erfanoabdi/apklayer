@@ -431,6 +431,7 @@ struct sharpen;
 struct sharpen *sharpen_win_ready(struct window *w, int a, int b);  /* the GLES sharpen instance iff the pass is ready and buffers a and b are imported, else NULL */
 int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh);  /* attach output slot `slot` to the surface and commit (no app-buffer give-back); -1 if the slot has no dmabuf */
 struct sharpen *sharpen_win_sharpen(struct window *w);              /* the GLES sharpen instance while the pass is ready, else NULL */
+int sharpen_win_own_pixels(const struct window *w, int bw, int bh, int ow, int oh);  /* 1: a bw x bh buffer is the window's own picture (a rounding pixel off at most): no filter on it */
 int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh);  /* an imported app buffer's size: 0, or -1 */
 float sharpen_win_sharpness(const struct window *w);                 /* the render filter's sharpness for the window's render-sharpness (sharpen_render's) */
 void sharpen_win_slot_unbind(struct window *w, int slot);            /* a fresh output slot kept unshown: its next attach makes a new wl_buffer */

@@ -34,7 +34,7 @@
  * GLES only: it rides the sharpen stage (sharpen_win.c), on a window whose render filter is ready and whose buffers are imported (sharpen_win_ready).
  * It never attaches an app dmabuf (always an output slot) and never waits on the GPU in the normal path: a refresh whose picture is not drawn yet commits
  * it when its fence signals (fgwin_poll); only such fences wake the main loop (watch), the others are looked at when the next refresh is. It falls back to the plain present on every edge: off, not ready, resize, suspended/turned window, all output
- * slots held with none of ours queued (-2), a draw failure (-1, off everywhere), a forgotten buffer, or no frame callback for a second (the watchdog).
+ * slots held with none of ours queued (-2), a draw failure (-1, off for this window), a forgotten buffer, or no frame callback for a second (the watchdog).
  * Pacing statistics go to shell.log every 10 s (APKLAYER_FRAMEGEN_DEBUG=0: none). */
 #include <math.h>
 #include <string.h>
@@ -47,8 +47,6 @@
 
 #ifdef HAVE_SHARPEN
 #include "framegen_int.h"
-
-static int fg_global_off;     /* a draw failure anywhere stops framegen for every window (main thread only) */
 
 /* a multiplier as it is used: 0 (off), 2, 4 or 6. 3 and max are gone (2026-12-23): where one is still stored or asked for it is 4, never fewer pictures */
 static int whole_n(int n) { return n < 2 ? 0 : n == 2 || n == 6 ? n : 4; }
@@ -234,6 +232,7 @@ static void cancel_flight(struct fgwin *fg)
     }
     fg->nz = 0;
     fg->late = fg->asleep = 0;
+    if (fg->vs_us <= 0) fg->c_idx = -1;                    /* no callback came yet, so no grid: its number would keep every next picture back (plan) */
     flush_rel(fg, 1);
     fg->cycle_ms = 0;
 }
@@ -258,12 +257,11 @@ static void abort_to_plain(struct fgwin *fg, int show_cur)
     }
 }
 
-static void latch_off(struct fgwin *fg, int global)
+static void latch_off(struct fgwin *fg, const char *why)
 {
     abort_to_plain(fg, 1);
     fg->dead = 1;
-    if (global) fg_global_off = 1;
-    fprintf(stderr, "[shell] %s: frame generation off%s\n", fg->w->title, global ? " (a draw failed: every window)" : "");
+    fprintf(stderr, "[shell] %s: frame generation off for this window (%s)\n", fg->w->title, why);
 }
 
 static void frame_done(void *data, struct wl_callback *cb, uint32_t ms);
@@ -320,9 +318,9 @@ static int draw_one(struct fgwin *fg, const struct pick *p, long long idx)
     if (rc == -2 && (fg->nq || fg->nz)) return 1;          /* the ring is with our own queue: enough drawn ahead for now */
     if (rc != 0) {
         if (rc == -2) {
-            if (++fg->slot_misses >= FG_SLOT_MISS_MAX) latch_off(fg, 0);
+            if (++fg->slot_misses >= FG_SLOT_MISS_MAX) latch_off(fg, "no free output slot");
             else abort_to_plain(fg, 1);
-        } else latch_off(fg, 1);
+        } else latch_off(fg, "a draw failed");
         return -1;
     }
     fg->slot_misses = 0;
@@ -391,17 +389,18 @@ static int commit_due(struct fgwin *fg, long long T)
     arm(fg);
     if (sharpen_win_commit_blend(fg->w, p.slot, p.fresh, fg->up ? fg->uw : fg->ow, fg->up ? fg->uh : fg->oh) < 0) {  /* the slot lost its dmabuf: latch this window off */
         wl_callback_destroy(fg->cb); fg->cb = NULL;
-        latch_off(fg, 0);
+        latch_off(fg, "its picture has no buffer");
         return 1;
     }
     memmove(fg->q, fg->q + 1, sizeof(struct fgpic) * (size_t)(fg->nq - 1));
     fg->nq--;
     fg->late = 0;
-    long long gap = fg->shown && fg->c_idx >= 0 ? (T - fg->c_idx) / (fg->stride_k > 0 ? fg->stride_k : 1) : 1;  /* pictures due since the last commit (its own included) */
+    long long gap = fg->shown && !fg->idled && fg->pic_idx >= 0 ? (T - fg->pic_idx) / (fg->stride_k > 0 ? fg->stride_k : 1) : 1;  /* pictures due since the last new one (its own included) */
     if (gap >= 1 && gap <= 16) { fg->due += (int)gap; fg->due_late += (int)gap - 1; }  /* refreshes that went by without one: late too (fgc_backoff) */
+    fg->idled = 0;
     flush_rel(fg, 0);
     fg->shown = 1; fg->shown_a = p.a; fg->shown_b = p.b; fg->shown_t = p.t;
-    fg->c_idx = T;
+    fg->c_idx = fg->pic_idx = T;
     fgc_stats_motion(fg, p.pos, T);
     fgc_stats_picture(fg, fgc_mono_us());
     return 1;
@@ -429,9 +428,10 @@ static void step(struct fgwin *fg, long long now)
     if (fg->cur < 0) return;                               /* the plan stopped framegen */
     if (commit_due(fg, T)) { plan(fg, now); return; }
     if (fg->nq && (fg->q[0].idx <= T || !fg->shown)) { fg->late = 1; if (fg->shown) { fg->due_late++; if (fgc_debug()) fg->st_miss++; } return; }  /* not drawn yet: its fence commits it */
-    if (!fg->shown) { fg->cycle_ms = 0; return; }
+    if (!fg->shown) return;                                /* nothing could be drawn yet: fgwin_poll tries again */
     if (!fg->nq && fg->shown_a == fg->cur && fg->shown_b == fg->cur) {  /* cur is on screen: idle until the next app frame */
         fg->cycle_ms = 0;
+        fg->idled = 1;
         fg->cb_last = 0;                                   /* the idle gap is no refresh interval */
         return;
     }
@@ -511,7 +511,7 @@ static int want_n(const struct window *w)
     return whole_n(n);
 }
 
-int fgwin_want(const struct window *w) { return want_n(w) >= 2 && !fg_global_off && !(w->fg && w->fg->dead); }
+int fgwin_want(const struct window *w) { return want_n(w) >= 2 && !(w->fg && w->fg->dead); }
 
 /* Frame generation at the game's size (2026-12-12): with a render filter on, the pictures are drawn at the app's buffer size (the raw path) and the filter
  * upscales each one after (framegen_up_render_async), instead of framegen working on the filter's window-sized pictures (mp100, Endfield 1376x576 in
@@ -529,14 +529,14 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
 {
     int n = want_n(w);
     struct fgwin *fg = w->fg;
-    if (n < 2 || fg_global_off || (fg && fg->dead)) {  /* off (also switched off while it ran: the pictures it held go back) */
+    if (n < 2 || (fg && fg->dead)) {  /* off (also switched off while it ran: the pictures it held go back) */
         if (fg) { release_all(fg, fg->slots ? -1 : keep); free_mem(fg, 1); }
         return NULL;
     }
     if (!fg) {
         fg = w->fg = calloc(1, sizeof *fg);
         if (!fg) return NULL;
-        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots; fg->dpa = fg->dpb = -2; fg->c_idx = -1; fg->spa = fg->spb = fg->sfence = -1;
+        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots; fg->dpa = fg->dpb = -2; fg->c_idx = fg->pic_idx = -1; fg->spa = fg->spb = fg->sfence = -1;
         fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced, drawn ahead)\n", w->title, n);
     }
     if (fg->slots != slots) {
@@ -568,6 +568,9 @@ static void arrive(struct fgwin *fg, int id, int pair_ok)
         if (fg->cur >= 0 && fg->cur != id) drop_app(fg, fg->cur);
         fg->prev = -1;
     }
+    /* a buffer used again: the picture on screen, or drawn from it, is of its frame before (taken for the new one, that never came on screen) */
+    if (fg->shown_a == id || fg->shown_b == id) fg->shown_a = fg->shown_b = -2;
+    for (int i = 0; i < fg->nq; i++) if (fg->q[i].ready && (fg->q[i].a == id || fg->q[i].b == id)) fg->q[i].a = fg->q[i].b = -2;
     fg->cur = id;
     if (id >= 0 && id < 16) fg->seqof[id] = ++fg->seq;
     fg->arr_of[id & 15] = fg->arr_us;                     /* its smoothed arrival: where its pairs sit on the timeline */
@@ -605,7 +608,7 @@ int fgwin_frame(struct window *w, int buf)
                   * the plain present; 2236x936 instead of 3440x1440 is 2.4x fewer pixels to estimate and draw (Endfield at 65% on mp100's Vega 8) */
     int up = 0, uw = ow, uh = oh;  /* a render filter after framegen: each picture upscaled to the window's pixels (fgwin_upscales; not when it gave up there) */
     if (s && sharpen_win_buf_size(w, buf, &bw, &bh) == 0 && bw <= ow && bh <= oh) {
-        if ((bw < ow || bh < oh) && (up = fgwin_upscales(w)) && sharpen_gave_up(s, ow, oh)) up = 0;
+        if (!sharpen_win_own_pixels(w, bw, bh, ow, oh) && (up = fgwin_upscales(w)) && sharpen_gave_up(s, ow, oh)) up = 0;
         ow = bw; oh = bh;
     }
     if (!s || w->turn || (w->suspended && !w->activated) || buf < 0 || buf >= DBUF_MAX || ow <= 0 || oh <= 0) {
@@ -660,6 +663,12 @@ void fgwin_poll(struct window *w)
         if (T < fg->q[0].idx) T = fg->q[0].idx;            /* late: shown at the next refresh, whatever its number */
         if (commit_due(fg, T)) plan(fg, now);
     } else if (fg->asleep && fgc_mono_us() >= fgc_wake_us(fg)) step(fg, fgc_mono_us());
+    else if (fg->cycle_ms && !fg->nq && !fg->cb && !fg->asleep) {  /* the late picture was dropped, or no slot was free: nothing else would wake us */
+        long long c = fg->cycle_ms;
+        fg->late = 0;
+        step(fg, fgc_mono_us());
+        if (fg->cycle_ms && !fg->nq && !fg->cb) fg->cycle_ms = c;  /* still nothing: the watchdog counts on */
+    }
     watch(fg);
     if (fgwin_idle_ms(w) == 0) free_mem(fg, 0);
 }
