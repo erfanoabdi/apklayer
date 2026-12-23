@@ -10,6 +10,6 @@ framework_instrumented = custom_target(framework_name, input: [instrumented, shi
 # (AssetManager then copies the 20 MB resources.arsc into every JVM). A new inode, as running JVMs map the old one; not older than native-runtime.jar, or
 # the CLI takes the plain jar (cli/env.cpp frameworkDependencyDir)
 meson.add_install_script('sh', '-c', 'd="$MESON_INSTALL_DESTDIR_PREFIX/$1"; j="$d/aosp/android-all-instrumented/$(basename "$2")"; mkdir -p "${j%/*}" && ' +
-  '{ cmp -s "$2" "$j" || cp --remove-destination "$2" "$j"; } && { [ "$j" -nt "$d/native-runtime.jar" ] || touch "$j"; }', 'sh',
+  '{ cmp -s "$2" "$j" || cp --remove-destination "$2" "$j"; } && { [ "$j" -nt "$d/native-runtime.jar" ] || touch "$j"; } && ' +
+  'ln -sfn "${j##*/}" "${j%/*}/android-all-current-robolectric-r0.jar"', 'sh',  # not install_symlink: it runs before the scripts and wants its target there
   fs.relative_to(native_dir, get_option('prefix')), framework_instrumented.full_path())
-install_symlink('android-all-current-robolectric-r0.jar', pointing_to: framework_name, install_dir: native_dir / 'aosp/android-all-instrumented')
