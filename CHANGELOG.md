@@ -1,3 +1,6 @@
+## 2026-12-22: release 0.5.25 (runtime 0.5.23, prebuilts c145027e)
+- Ubuntu Touch: apps start faster; no more stuck splash when the screen goes off during a start, black cards after closing and reopening, or popups as a separate "Unknown app". A failed system app install says why.
+
 ## 2026-12-22: Ubuntu Touch: dead black switcher cards reproduced and verified fixed (no code change)
 - Unfixed build, haydn: swipe F-Droid's card away and tap the launcher icon at once. 3 of 8 tries left a black card (with no apklayer process, or beside the live window); one more reopen started nothing. The closed copy was still ending (once 10 s, killed at its exit deadline); a launch that ends without a window leaves Lomiri's splash card.
 - With `closedLaunchEnded()` (9971a039) and the other fixes, the same steps 8 times: one card with content each time.
