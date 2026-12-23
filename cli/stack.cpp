@@ -74,6 +74,29 @@ void stageDeviceCodecXml(const Instance& inst) {
             if (auto text = readFile(join(host, f))) writeFile(join(own, f), *text);
 }
 
+// camera = device with an AIDL provider (an Android 15 vendor): cameraserver asks the VINTF for it, and the device declares it in its
+// manifest.xml or a fragment; those <hal> blocks alone go into the instance's (a HIDL provider is found through hwservicemanager).
+void declareDeviceCamera(const Instance& inst) {
+    const std::string dir = "/proc/self/root/vendor/etc/vintf", own = join(inst.runtimeDir, "android-root/vendor/etc/vintf/manifest");
+    std::vector<std::string> files = {join(dir, "manifest.xml")};
+    for (const std::string& f : listDir(join(dir, "manifest"))) files.push_back(join(dir, "manifest/" + f));
+    std::string hals;
+    for (const std::string& f : files) {
+        auto text = readFile(f);
+        for (size_t at = 0; text && (at = text->find("<hal", at)) != std::string::npos; at += 4) {
+            size_t end = text->find("</hal>", at);
+            if (end == std::string::npos) break;
+            std::string hal = text->substr(at, end + 6 - at);
+            if (hal.find("format=\"aidl\"") < hal.find('>') && hal.find("<name>android.hardware.camera.provider</name>") != std::string::npos) hals += hal + "\n";
+        }
+    }
+    const std::string file = join(own, "device-camera.xml");
+    unlink(file.c_str());  // an earlier start's
+    if (hals.empty()) return;
+    makeDirs(own);
+    writeFile(file, "<manifest version=\"1.0\" type=\"device\">\n" + hals + "</manifest>\n");
+}
+
 // graphics = device (a Halium device, docs/HALIUM.md): the instance's VINTF declares neither apklayer's AIDL allocator nor its mapper
 // (libui then takes the device's gralloc 4: allocator@4.0 through the host context, the passthrough mapper); own copies of the
 // shared manifests without those HALs, which the path layer serves before the shared ones. A gralloc 5 vendor (a native "mapper"
@@ -496,6 +519,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     else unlink(localMarker.c_str());
     for (const ProviderService& p : providers) stageManifest(inst, l, true, "apklayer-" + p.name + ".xml", p.manifest);
     if (deviceGraphics(l, inst)) undeclareOwnGraphics(inst, l);
+    if (deviceDomain(l, inst, "camera")) declareDeviceCamera(inst);
     if (deviceDomain(l, inst, "media")) stageDeviceCodecXml(inst);
     trace("stack: manifests staged");
     loadProperties(l, inst, ne);
