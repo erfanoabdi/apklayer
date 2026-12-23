@@ -393,6 +393,11 @@ static int slot_finish(struct sharpen *s, struct slot *o, int w, int h)
     glGenTextures(1, &o->tex);
     glBindTexture(GL_TEXTURE_2D, o->tex);
     s->image_target(GL_TEXTURE_2D, (GLeglImageOES)o->image);
+    /* frame generation samples filtered pictures (sharpen_flow.c sets nothing itself): the default filter wants mipmaps, and the texture reads black */
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glGenFramebuffers(1, &o->fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, o->tex, 0);

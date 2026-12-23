@@ -286,12 +286,6 @@ static int fg_into(struct sharpen *s, int a, int b, float t, struct slot *o, int
     for (int u = 0; u < 2; u++) {
         glActiveTexture(GL_TEXTURE0 + u);
         glBindTexture(target, src_slots ? s->out[u ? b : a].tex : s->in[u ? b : a].tex);
-        if (src_slots) {  /* slot textures are render targets made without sampling state (the default min filter wants mipmaps: incomplete) */
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        }
     }
     glUniform1i(glGetUniformLocation(prog, "texA"), 0);
     glUniform1i(glGetUniformLocation(prog, "texB"), 1);
