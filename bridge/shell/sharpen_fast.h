@@ -9,7 +9,8 @@
  * - FS_FAST31, OpenGL ES 3.1 with the picture as a plain 2D texture (framegen's own, or an app buffer whose modifier allows it: sh_fast_bind, sharpen.c):
  *   textureGather as the reference, 2 reads in flat areas and 5 on edges.
  * - FS_FAST, any GLES 2 and external images: the hardware's bilinear and point fetches of the same texels, 3 in flat areas and 13 on edges.
- * Checked against Qualcomm's file itself: CHANGELOG 2026-12-22. */
+ * Checked against Qualcomm's file itself: CHANGELOG 2026-12-22. One deviation: floor(p + 1/256), the reference has floor(p). At 60 % or 33 % render scale p
+ * falls exactly on a texel, and its rounding must not choose the 12 texels (the same texture came out differently from row to row). */
 #ifndef APKLAYER_SHARPEN_FAST_H
 #define APKLAYER_SHARPEN_FAST_H
 /* the kernel's weights, and (in both shaders' edge branch) the kernel over left, right, ud: x y z w as textureGather orders them */
@@ -43,7 +44,7 @@ static const char *FS_FAST =
     "uniform samplerExternalOES tex; uniform vec2 src; uniform float sharp; varying vec2 uv;\n"
     SGSR_FUNCS
     "void main() {\n"
-    "  vec2 inv = 1.0 / src, p = uv * src - 0.5, i0 = floor(p), q = (i0 + 0.5) * inv, r = q + inv;\n"
+    "  vec2 inv = 1.0 / src, p = uv * src - 0.5, i0 = floor(p + 0.00390625), q = (i0 + 0.5) * inv, r = q + inv;\n"
     "  mediump vec2 f = p - i0;\n"
     "  mediump vec3 color = texture2D(tex, uv).rgb;\n"
     "  mediump float g0 = texture2D(tex, q).g, g2 = texture2D(tex, vec2(q.x, r.y)).g;\n"
@@ -65,7 +66,7 @@ static const char *FS_FAST31 =
     "uniform mediump sampler2D tex; uniform vec2 src; uniform float sharp; in vec2 uv; out mediump vec4 o;\n"
     SGSR_FUNCS
     "void main() {\n"
-    "  vec2 inv = 1.0 / src, p = uv * src - 0.5, i0 = floor(p);\n"
+    "  vec2 inv = 1.0 / src, p = uv * src - 0.5, i0 = floor(p + 0.00390625);\n"
     "  mediump vec3 color = texture(tex, uv).rgb;\n"
     "  mediump vec4 left = textureGather(tex, (i0 + vec2(0.0, 1.0)) * inv, 1);  /* a texel corner: far from where the choice of the four flips */\n"
     "  mediump float edge = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);\n"
