@@ -2,14 +2,15 @@
 """framegen-window: frame generation in the real shell, end to end on the GPU: tests/hals/framegen-client.c (a steady "game" that draws a scrolling pattern
 into dmabufs) in a fullscreen window of the built shell, under a KWin of its own with a 60 Hz virtual output (tests/lib/headless.py; the desktop is not
 touched, no Android). The scheduler alone, on a made-up clock, is tests/bench/fgsim. Cases one after the other, each in a shell of its own;
-one with framegen runs twice: "first" with an empty shader cache (an app's first start on a PC, or the first after a driver update: the driver compiles
+each runs twice: "first" with an empty shader cache (an app's first start on a PC, or the first after a driver update: the driver compiles
 framegen's shaders while the game runs), then with the cache that run left. Checked:
   the app gets a free buffer within WAIT_MS and keeps its frame rate; the shell lives
   framegen's own statistics (the shell's log, 10 s of pictures): no picture interval over INTERVAL_MS, at most LATE late pictures, the wanted pictures a second
   the screen (KWin's ScreenShot2, taken after the statistics: a capture costs GPU time): the pattern as one sharp picture, not blank, torn or two frames
   blended; the HUD block still; the picture at most AGE_MS old; the pictures go forward, and with framegen some lie between two frames of the app
   BUILD=<meson build dir> (default b) framegen-window.py [-v] [case ...]      -v: the shell's log of every case
-Needs kwin_wayland, qdbus6, dbus-daemon, python3-gi and a GPU of the host. Timing: do not run it beside another GPU load."""
+Needs kwin_wayland, qdbus6, dbus-daemon, python3-gi and a GPU of the host. Timing: do not run it beside another load; the case
+"off" (no framegen) is the control: when it fails, the PC was too busy and the other cases' times say nothing."""
 import os
 from pathlib import Path
 import re
@@ -177,6 +178,7 @@ if unknown: sys.exit('no case %s; there are %s' % (', '.join(sorted(unknown)), '
 for c in CASES:
     if wanted and c[0] not in wanted: continue
     with tempfile.TemporaryDirectory(prefix='apklayer-framegen-') as cache:
-        if c[2]: run(c[0] + ' first', *c[1:], cache)
+        run(c[0] + ' first', *c[1:], cache)
         run(*c, cache)
+if any(f.startswith('off ') for f in failed): print('the control without framegen failed: a busy PC, or a fault outside framegen')
 sys.exit('FAIL ' + ', '.join(failed) if failed else print('PASS framegen-window'))
