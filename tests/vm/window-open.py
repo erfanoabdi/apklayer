@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""window-open: how a window opens (`apklayer config set window-open normal|maximized|fullscreen`, APKLAYER_WINDOW_OPEN). The built shell and the
+"""window-open: how a window opens (`apklayer settings set window-open normal|maximized|fullscreen`, APKLAYER_WINDOW_OPEN). The built shell and the
 graphics HAL's display client alone (no Android), under a KWin of its own (kwin_wayland --virtual, private runtime directory and D-Bus; the desktop is
 not touched). Checked in KWin and in the shell's configures: the three states; a maximized and a fullscreen window get a floating size when they
 leave the state; an app that shows its bars again or asks for portrait does not leave the setting's fullscreen, F11 does; the CLI's global and per-app
@@ -130,11 +130,11 @@ try:
     case('then the app\'s own fullscreen works both ways', full(i) and floating(j), '%s %s' % (i['client'], j['client']))
     case('the shell still runs', procs[1].poll() is None)
 
-    # the CLI: the choice list, the global value, the app's own over it
-    cli = lambda *a: subprocess.run([str(BUILD / 'cli/apklayer'), 'config', *a], env=dict(env, APKLAYER_ROOT=str(ROOT)), capture_output=True, text=True)
-    cli('set', 'window-open', 'maximized'); cli('set', 'window-open', 'normal', '--app', 'a.b')
-    got = [cli('get', 'window-open').stdout.strip(), cli('get', 'window-open', '--app', 'a.b').stdout.strip(), cli('get', 'window-open', '--app', 'c.d').stdout.strip()]
-    case('config: global, an app\'s own, another app', got == ['maximized', 'normal', 'maximized'] and cli('set', 'window-open', 'huge').returncode != 0, str(got))
+    # the CLI: an instance's value and an app's own, a wrong one refused
+    cli = lambda *a: subprocess.run([str(BUILD / 'cli/apklayer'), '--no-daemon', 'settings', *a], env=dict(env, APKLAYER_ROOT=str(ROOT)), capture_output=True, text=True)
+    r = cli('set', 'window-open', 'maximized'); cli('set', 'window-open.a.b', 'normal')
+    got = cli('list').stdout.split('\n')[:2]
+    case('settings: the instance\'s and an app\'s own', got == ['window-open\tmaximized', 'window-open.a.b\tnormal'] and cli('set', 'window-open', 'huge').returncode != 0, '%s %s' % (got, r))
 finally:
     for p in reversed(procs):
         p.terminate()

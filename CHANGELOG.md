@@ -6,7 +6,7 @@
 - Tests (x86_64): UiBench in a virtual kwin with global values only and with its own over them (the display process gets 50 %/sgsr1/high/2x and 150 %/neural/medium/off); the manager's scripted input sets and clears an app's value; unit tests updater and downloads. Not run: the backend unit test (it uninstalls UiBench, shared by the instances), the VM groups.
 
 ## 2026-12-23: Setting window-open: windows open normal, maximized or fullscreen
-- `apklayer config set window-open normal|maximized|fullscreen [--app <package>]`, on the manager's Settings page and in an app's Config tab; from the app's next start. Fullscreen has no title bar; F11 or the desktop leaves it, the app showing its bars or asking for portrait does not. A window opened so gets its normal size when it leaves the state.
+- `apklayer settings set window-open[.<package>] normal|maximized|fullscreen`: in the manager on Properties > Window for the instance and on an app's Display tab for its own; from the app's next start. (For a few hours it was an `apklayer config` key; moved beside window-mode.) Fullscreen has no title bar; F11 or the desktop leaves it, the app showing its bars or asking for portrait does not. A window opened so gets its normal size when it leaves the state.
 - Fixed: an app's own `apklayer config` value that equals the default did not override a different global one (any setting).
 - Test: new group `window-open` (the shell and the display client under a headless KWin, 9 checks pass). Not run: a real app, GNOME, a phone. `window-mode-test` does not load on this machine (PLT relocation error), before this change too.
 
