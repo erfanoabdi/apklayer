@@ -20,7 +20,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Stack start once failed: "cannot open the display".
 
 ## Bugs
-- Settings App info: "No permissions requested" (no permission controller); its buttons untested.
+- Settings: no permission controller (App info says "No permissions requested"; Default apps and Unused apps do nothing); no search bar (SettingsIntelligence not shipped); App info's buttons untested.
 - Drag and drop: no hover feedback, no app to desktop.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
 - Hub dialogs without a requesting package guess their owner.

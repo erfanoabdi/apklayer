@@ -416,6 +416,16 @@ final class AppEnvironment {
         HostBattery.install(app); StartTrace.mark("runtime: HostBattery");
         // no doze on the desktop: an app is never held back by battery optimization
         org.robolectric.Shadows.shadowOf((android.os.PowerManager) app.getSystemService(android.content.Context.POWER_SERVICE)).setIgnoringBatteryOptimizations(app.getPackageName(), true);
+        if ((app.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0) {
+            HostIconMask.install(app);
+            // Settings' Wallpaper entry leads to an empty chooser (the wallpaper is the desktop's): its picker is disabled, and Settings hides the entry
+            if (app.getPackageName().equals("com.android.settings")) app.getPackageManager().setComponentEnabledSetting(
+                    new android.content.ComponentName(app, "com.android.settings.Settings$WallpaperSettingsActivity"), PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP);
+            // Robolectric's TimeManager throws until a configuration is set (Settings' Date & time page)
+            if (app.getSystemService(android.app.time.TimeManager.class) instanceof android.app.time.TimeManager time)
+                time.updateTimeZoneConfiguration(new android.app.time.TimeZoneConfiguration.Builder().setAutoDetectionEnabled(true).setGeoDetectionEnabled(false)
+                        .setNotificationsEnabled(true).setTimeZoneOffsetChangeNotificationsEnabled(true).build());
+        }
         HostStorage.install(app); StartTrace.mark("runtime: HostStorage");
         HostProviders.install(app);  // Android's security providers and TLS (Conscrypt); without it HostTrust's host-aware default trust manager (Chromium, X509TrustManagerExtensions)
         StartTrace.mark("runtime: HostProviders");

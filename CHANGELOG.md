@@ -1,3 +1,9 @@
+## 2026-12-23: Settings looks as on a LineageOS 24 device; the Internet page and four more draw
+- Look: Android 16's expressive design (cards on every page, coloured round icons, round Back button). The framework flag that turns it on is read from aconfig storage, which the runtime has none of, so SettingsLib fell back to false and mixed both designs; `is_expressive_design_enabled=true` in apklayer.prop (SettingsLib asks the property first). Round icons: the framework is AOSP's (square `config_icon_mask`), LineageOS overlays a circle; system apps get that one string (HostIconMask).
+- Crashes fixed: Network & internet -> Internet (the wifi module's own ParceledListSlice), Passwords & passkeys (credential isServiceEnabled), Conversations (no "people" service), Language & region (IActivityManager.getConfiguration), Date & time (Robolectric's TimeManager), Contacts storage (null sync adapter types); Notification history's load error.
+- Hidden: Wallpaper (its chooser is empty here; the picker activity is disabled).
+- UTM, own tree: system-apps, services, broadcasts, sysprov pass. The walk of the subpages was stopped part way (the owner: not every page).
+
 ## 2026-12-23: Manager: a page per instance, with the add-ons and "Wipe data…"
 - A click on an instance (Instances page) selects it and opens its page: the Apps page's add-ons (microG or Google Play, F-Droid; the same code and confirmations) and "Wipe data…". Add-ons are installed apps, so every instance has the same ones; the page says so.
 - `apklayer instance wipe <id>` (also `default`): stops the instance and deletes what it saved (app data, /storage, accounts, permissions, settings, properties, provider and GPU choices; an encrypted volume too). The instance, the installed apps, the logs and the always-on mark stay; the manager starts an always-on instance again. An add-on's failure text no longer runs past its card.

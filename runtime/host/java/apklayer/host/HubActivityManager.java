@@ -102,6 +102,8 @@ final class HubActivityManager implements InvocationHandler {
                 }, reply -> null);
                 return null;
             }
+            case "getConfiguration": // the device's configuration is this app's (Settings' Language page reads the system locales from it)
+                return new android.content.res.Configuration(org.robolectric.RuntimeEnvironment.getApplication().getResources().getConfiguration());
             default:
                 if (original == null) return defaultValue(method.getReturnType());
                 try { return method.invoke(original, args); }
