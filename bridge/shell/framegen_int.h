@@ -8,10 +8,13 @@
 
 #define FG_WIN 9              /* median window of app inter-arrival samples (odd) */
 #define FG_MIN_SAMPLES 3      /* before that: cur is shown as it is */
-#define FG_SLOT_MISS_MAX 3    /* consecutive all-slots-held draws (none of ours queued) before the window gives up for good */
+#define FG_SLOT_MISS_MAX 3    /* consecutive all-slots-held draws (none of ours queued) before framegen stops for a while (latch_off) */
 #define FG_CYCLE_MS 1000      /* no frame callback for this long: back to the plain present */
 #define FG_IDLE_FREE_MS 30000 /* no app frame for this long and nothing queued: the GPU memory goes back until the next one */
-#define FG_DRAIN_MS 50        /* a cancelled draw: wait at most this for the GPU before its app buffers go back */
+#define FG_DRAIN_MS 50        /* cancelled draws: wait at most this for the GPU before their app buffers go back */
+#define FG_RETRY_S 2          /* off after a failure (latch_off): tried again after so long, four times as long each time it fails again ... */
+#define FG_RETRY_MAX_S 300    /* ... at most this ... */
+#define FG_RETRY_OK_MS 60000  /* ... and from the start once it ran for so long */
 #define FG_STRAY 8            /* callbacks in a row off the refresh grid before it starts anew */
 #define FG_LATE_WIN_MS 1000   /* the back-off looks at the pictures of so long at a time (fgc_backoff) */
 #define FG_RATE_MS 2000       /* the frame time the stride is picked from is smoothed over so long */
@@ -106,7 +109,8 @@ struct fgwin {
     long long cycle_ms;       /* last refresh step (the watchdog; 0 = idle) */
     long long arr_ms;         /* the last app frame (ms), for FG_IDLE_FREE_MS */
     int freed;                /* framegen_release ran since: 1 idle, 2 off (nothing left to free) */
-    int dead, slot_misses;
+    int dead, slot_misses;    /* dead: off after a failure until retry_ms (fgwin_poll) */
+    long long retry_ms, on_ms; int retry_s;  /* when it is tried again, when that was last done (ms); the wait in use (s) */
     long long st_t0, st_last; /* statistics (APKLAYER_FRAMEGEN_DEBUG) */
     long st_calm, st_app, st_draw, st_repeat, st_hold, st_miss, st_redraw, st_still, st_skip;
     double st_pos; long long st_idx;  /* the last commit's place on the app's clock and its refresh (motion stills and skips) */

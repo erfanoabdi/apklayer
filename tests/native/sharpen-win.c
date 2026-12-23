@@ -65,6 +65,7 @@ void vsync_buffer_commit(struct window *w) { (void)w; }
 void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage) { (void)w; (void)buf; (void)damage; }
 void window_dmabuf_show(struct window *w, int buf, const int32_t *damage) { (void)damage; sharpen_win_show(w, buf); }
 int fgwin_want(const struct window *w) { (void)w; return 0; }
+int fgwin_set(const struct window *w) { (void)w; return 0; }
 int fgwin_upscales(const struct window *w) { (void)w; return 0; }
 int fgwin_frame(struct window *w, int buf) { (void)w; (void)buf; return 0; }
 int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh) { (void)w; (void)slot; (void)fresh; (void)ow; (void)oh; return 0; }

@@ -218,6 +218,8 @@ int main(int argc, char **argv)
         }
         for (int i = 0; i < n; i++) starved += A[i].starved;
         for (int i = 0; i < n; i++) win_close(i);
+        /* a window closed during its setup is not waited for: its helper thread ends by itself, and exit() must not run the GL driver's end beside it */
+        for (int i = 0; threads() > 1 && i < 3000; i++) usleep(10000);
         printf("round %d: %d fds, %ld kB, %d threads, longest pass of the main loop %.0f ms, %.0f ms in passes over 16 ms\n", r, fds(), rss(), threads(), slow / 1000.0, held / 1000.0);
         if (r == 0) fd0 = fds();
         fd1 = fds();

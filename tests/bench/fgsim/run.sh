@@ -5,7 +5,7 @@
 # SIM_HZ, SIM_SECS, SIM_SEED, SIM_FIRST / SIM_OTHER (a pair's first / other picture's GPU ms), SIM_COPY (a frame alone), SIM_RENDER / SIM_RJ (frame arrival after its content
 # time, ms, and its jitter), SIM_SIG (combat's frame-time spread); SIM_STILL (s: moves so long, then stands still so long; SIM_MODE=steady SIM_HZ=180 SIM_FPS=30 SIM_STILL=6 SIM_SECS=60 must end with "back-offs 0"),
 # SIM_FPS2 / SIM_ALT (steady: SIM_FPS for SIM_ALT s, then SIM_FPS2 for as long, in turn), SIM_WALK (0.1: the rate wanders between SIM_FPS and SIM_FPS2 by about 10 % a second), SIM_HITCH (then: 50 ms hitches a second),
-# SIM_LOAD (GPU times x so much, from SIM_LOAD_AT = 4 s for SIM_LOAD_S = 4 s), SIM_PJ (s: the display's phase jumps half a refresh so often), SIM_FAIL (that draw fails),
+# SIM_LOAD (GPU times x so much, from SIM_LOAD_AT = 4 s for SIM_LOAD_S = 4 s), SIM_PJ (s: the display's phase jumps half a refresh so often), SIM_FAIL (that draw fails, and SIM_FAILS - 1 = 0 more after it: framegen must be on again 2 s, 8 s, ... later),
 # SIM_LATCH (ms: a commit made less than so long before a refresh shows one later), SIM_CB (ms: the spread by which frame callbacks come late, as KWin's do when a commit comes mid-refresh),
 # SIM_CJ (ms: the compositor composes and calls back this unevenly round its refreshes; the hidden KWin of a loaded PC: 2 to 3), SIM_SKIP (%: refreshes it lets go by), SIM_PASS (ms: the neural pass on each frame, no picture can be drawn while it runs),
 # SIM_MODE=burst (SIM_BN = 2 frames SIM_BD = 8 ms apart, then SIM_GAP = 3 s idle, SIM_BUFS = 8 app buffers): how long the last frame of each takes to the screen,

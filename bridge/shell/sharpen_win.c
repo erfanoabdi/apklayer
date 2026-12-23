@@ -345,7 +345,7 @@ static void job_done(struct window *w, struct swin *sw)
 
 void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *fds, int nfds)
 {
-    if (!(w->filter || fgwin_want(w)) || !dmabuf_mgr || nfds < 1 || buf < 0 || buf >= DBUF_MAX) return;  /* frame generation needs the import too (apklayer patch) */
+    if (!(w->filter || fgwin_set(w)) || !dmabuf_mgr || nfds < 1 || buf < 0 || buf >= DBUF_MAX) return;  /* frame generation needs the import too, also while it is off after a failure: buffers come once (apklayer patch) */
     struct swin *sw = w->sharp;
     if (!sw) {
         sw = w->sharp = calloc(1, sizeof *sw);
