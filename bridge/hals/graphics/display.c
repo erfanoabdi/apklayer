@@ -38,6 +38,7 @@ struct apklayer_display {
     _Atomic uint32_t refresh_mhz;
     _Atomic int closing;
     uint8_t sent[SLOTS]; /* the slot's buffer was sent to the shell */
+    uint32_t sent_w, sent_h; /* the size of the dmabufs the shell knows (it drops the others when one of a new size arrives) */
     int headless;
     void (*_Atomic configure_fn)(void *, int32_t, int32_t, int32_t, int32_t);
     _Atomic(void *) configure_user;
@@ -337,6 +338,10 @@ int apklayer_display_present(struct apklayer_display *d, int slot, const struct 
     m[2] = (int32_t)buf->fourcc;
     m[3] = (int32_t)buf->width;
     m[4] = (int32_t)buf->height;
+    /* The shell gives back and forgets every other buffer when one of a new size arrives (bridge/shell/dmabuf.c). A size that comes back within a few frames
+     * (maximized and restored at once, a drag to and fro) finds the producer's old buffers of it still in use: named without their fds, the shell knew
+     * none of them, released each frame unseen, and the window stood still until the next new buffer. */
+    if (buf->width != d->sent_w || buf->height != d->sent_h) memset(d->sent, 0, sizeof d->sent);
     m[5] = d->sent[slot] ? 0 : buf->num_planes;
     m[6] = (int32_t)(buf->modifier & 0xffffffff);
     m[7] = (int32_t)(buf->modifier >> 32);
@@ -345,6 +350,6 @@ int apklayer_display_present(struct apklayer_display *d, int slot, const struct 
     else { m[18] = (int32_t)buf->width; m[19] = (int32_t)buf->height; }
     if (!m[18] || !m[19]) { m[18] = (int32_t)buf->width; m[19] = (int32_t)buf->height; }
     int r = send_msg(d, MSG_DMABUF_FRAME, m, sizeof m, m[5] ? buf->fd : NULL, m[5]);
-    if (r == 0) d->sent[slot] = 1;
+    if (r == 0) { d->sent[slot] = 1; d->sent_w = buf->width; d->sent_h = buf->height; }
     return r;
 }
