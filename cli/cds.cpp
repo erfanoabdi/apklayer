@@ -90,7 +90,9 @@ void cdsArgs(const Layout& l, const Instance& inst, std::vector<std::string>& a)
     std::string dir = sandboxOn() ? join(inst.stateDir, "cds") : join(getenvOr("XDG_CACHE_HOME", join(homeDir(), ".cache")), "apklayer/cds");
     std::string jsa = join(dir, name);
     const bool hasArchive = exists(jsa);
-    bool preferArchiveAddress = !aot && hasArchive;
+    // at the address it was written for, the AOT cache too: relocated (the default since JDK 17) its ~75 MB of read-only pages are written and each JVM's
+    // own (2026-12-23, x86_64, JDK 25: ~90 MB private per JVM against ~30); the JVM relocates it still when that address is taken
+    bool preferArchiveAddress = hasArchive;
 #if defined(__x86_64__)
     // HotSpot can relocate the archive and its 1 GiB class space into Berberis's MAP_32BIT range.
     // Try the address recorded in the archive first, including for the default archive on cold starts.
@@ -109,8 +111,7 @@ void cdsArgs(const Layout& l, const Instance& inst, std::vector<std::string>& a)
         }
         return;
     }
-    // at the address it was written for, as JDKs before 20 did: relocated (21's default) its pages are each JVM's own, ~25 MB more per JVM than no
-    // archive (instance PSS on UTM: 2237 MB without, 2329 relocated, 2197 here); the JVM relocates it still when that address is taken
+    // JDK 21, instance PSS on UTM: 2237 MB without an archive, 2329 relocated, 2197 at its own address (above)
     if (hasArchive) a.push_back("-XX:SharedArchiveFile=" + jsa);
     else a.insert(a.end(), {"-XX:+RecordDynamicDumpInfo", "-Dapklayer.cdsdump=" + jsa});
 }

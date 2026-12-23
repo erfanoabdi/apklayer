@@ -545,11 +545,10 @@ std::vector<std::string> hostJvmArgs(const Layout& l, const Instance& inst, Nati
         long long ramMb = pages > 0 && pageSize > 0 ? static_cast<long long>(pages) * pageSize / (1 << 20) : 4096;
         // the shrink policy is tight (keep 20-30% free) to hold the PSS down on the phones. On a RAM-rich host (>= 8 GB: desktops, laptops) that tightness
         // only made allocation-heavy apps thrash GC: the Play Store's home feed took 115 young GCs (one every ~275 ms), each stop-the-world pause freezing
-        // its main thread until the compositor marked the window unresponsive (mp100, CachyOS, 2026-12-17). There keep more free heap and widen the young
-        // generation (MaxHeapFreeRatio=70 et al.: 115 GCs -> a handful), no -Xms so a light JVM commits nothing extra; the phones (docs/PLAN.md) are unchanged
+        // its main thread until the compositor marked the window unresponsive (mp100, CachyOS, 2026-12-17). There keep more free heap
+        // (MaxHeapFreeRatio=70: 115 GCs -> a handful), no -Xms so a light JVM commits nothing extra; the phones (docs/PLAN.md) are unchanged
         if (ramMb >= 8192)
-            a.insert(a.begin() + 1, {"-XX:+UnlockExperimentalVMOptions", "-XX:-ShrinkHeapInSteps", "-XX:MinHeapFreeRatio=40", "-XX:MaxHeapFreeRatio=70", "-XX:CICompilerCount=2",
-                                     "-XX:G1NewSizePercent=30", "-XX:G1MaxNewSizePercent=40", "-XX:+DisableExplicitGC"});
+            a.insert(a.begin() + 1, {"-XX:+UnlockExperimentalVMOptions", "-XX:-ShrinkHeapInSteps", "-XX:MinHeapFreeRatio=40", "-XX:MaxHeapFreeRatio=70", "-XX:CICompilerCount=2", "-XX:+DisableExplicitGC"});
         else
             a.insert(a.begin() + 1, {"-XX:-ShrinkHeapInSteps", "-XX:MinHeapFreeRatio=20", "-XX:MaxHeapFreeRatio=30", "-XX:CICompilerCount=2"});
         // (3) a heap limit: the JVM's default is a quarter of the RAM (8 GB a JVM on a 32 GB PC), so a leaking app grew until the machine swapped. Apps

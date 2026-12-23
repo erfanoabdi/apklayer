@@ -4,6 +4,12 @@
 instrumented = custom_target('instrumented.jar', input: [framework_patched, overlay_jar, host_jar], output: 'instrumented.jar',
   command: [java, '-cp', ':'.join([overlay_jar.full_path(), host_jar.full_path(), sim_classes, robolectric, framework_patched.full_path()]), 'apklayer.tools.PreInstrument',
     '@INPUT0@', '@OUTPUT@'])
-custom_target(framework_name, input: [instrumented, shim], output: framework_name,
-  command: [jar_put, '@INPUT0@', '@OUTPUT@', shim_entries], install: true, install_dir: native_dir / 'aosp/android-all-instrumented')
+framework_instrumented = custom_target(framework_name, input: [instrumented, shim], output: framework_name,
+  command: [jar_put, '@INPUT0@', '@OUTPUT@', shim_entries], build_by_default: true)
+# installed by a plain copy: Meson repacks the manifest of a jar it installs, which moves every later entry off the 4-byte alignment PreInstrument gave it
+# (AssetManager then copies the 20 MB resources.arsc into every JVM). A new inode, as running JVMs map the old one; not older than native-runtime.jar, or
+# the CLI takes the plain jar (cli/env.cpp frameworkDependencyDir)
+meson.add_install_script('sh', '-c', 'd="$MESON_INSTALL_DESTDIR_PREFIX/$1"; j="$d/aosp/android-all-instrumented/$(basename "$2")"; mkdir -p "${j%/*}" && ' +
+  '{ cmp -s "$2" "$j" || cp --remove-destination "$2" "$j"; } && { [ "$j" -nt "$d/native-runtime.jar" ] || touch "$j"; }', 'sh',
+  fs.relative_to(native_dir, get_option('prefix')), framework_instrumented.full_path())
 install_symlink('android-all-current-robolectric-r0.jar', pointing_to: framework_name, install_dir: native_dir / 'aosp/android-all-instrumented')
