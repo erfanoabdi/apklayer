@@ -15,7 +15,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Ship the camera/codec libs (haydn), arm32 0.5.19 runtime and the Settings APKs (owner's OK).
 
 ## Droidian
-- Slow start: 20 s cold, 13 s with the instance running.
+- Slow start: about 15 s cold, 13 s with the instance running.
 - No hardware video decoding (AIDL Codec2: black, SurfaceFlinger hangs).
 - Stack start once failed: "cannot open the display".
 
