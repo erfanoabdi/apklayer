@@ -117,6 +117,7 @@ int sharpen_slots_free(struct sharpen *s) { (void)s; int n = 0; for (int i = 0; 
 static int fake;
 struct sharpen *sharpen_win_sharpen(struct window *w) { (void)w; return (struct sharpen *)&fake; }
 struct sharpen *sharpen_win_ready(struct window *w, int a, int b) { (void)w; (void)a; (void)b; return (struct sharpen *)&fake; }
+int sharpen_win_own_pixels(const struct window *w, int bw, int bh, int ow, int oh) { (void)w; return bw == ow && bh == oh; }
 int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh) { (void)w; (void)buf; *bw = 1280; *bh = 720; return 0; }
 int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh)
 {

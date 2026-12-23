@@ -608,7 +608,7 @@ int fgwin_frame(struct window *w, int buf)
                   * the plain present; 2236x936 instead of 3440x1440 is 2.4x fewer pixels to estimate and draw (Endfield at 65% on mp100's Vega 8) */
     int up = 0, uw = ow, uh = oh;  /* a render filter after framegen: each picture upscaled to the window's pixels (fgwin_upscales; not when it gave up there) */
     if (s && sharpen_win_buf_size(w, buf, &bw, &bh) == 0 && bw <= ow && bh <= oh) {
-        if ((bw < ow || bh < oh) && (up = fgwin_upscales(w)) && sharpen_gave_up(s, ow, oh)) up = 0;
+        if (!sharpen_win_own_pixels(w, bw, bh, ow, oh) && (up = fgwin_upscales(w)) && sharpen_gave_up(s, ow, oh)) up = 0;
         ow = bw; oh = bh;
     }
     if (!s || w->turn || (w->suspended && !w->activated) || buf < 0 || buf >= DBUF_MAX || ow <= 0 || oh <= 0) {
