@@ -283,7 +283,7 @@ static struct pick pick_at(const struct fgwin *fg, double disp, double margin)
         /* the timeline runs one app frame and the margin behind the display; each pair spans its own frames' arrivals, so a long frame's motion is
          * shown over its own length (the median frame time for every pair played a 50 ms frame fast and a 25 ms one slow: fgsim, uneven 18-30 fps
          * on 120 Hz, judder 0.30 -> 0.19, jumps 36 -> 13 / 10 s; even frames unchanged) */
-        double T = disp - margin - fg->app_us, ac = fg->arr_of[fg->cur & 15], ap = fg->arr_of[fg->prev & 15];
+        double T = disp - margin - fg->app_us + fgc_ease(fg, disp), ac = fg->arr_of[fg->cur & 15], ap = fg->arr_of[fg->prev & 15];
         double aq = fg->pp >= 0 ? fg->arr_of[fg->pp & 15] : 0;
         if (T >= ac) p.over = T > ac;
         else if (T >= ap) { p.a = fg->prev; p.t = (T - ap) / fmax(1.0, ac - ap); }
@@ -461,6 +461,7 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
     fgc_measure_refresh(fg, now);
     fgc_lock_grid(fg, now);
     harvest(fg);
+    if (!fg->late && fgc_rate_changed(fg)) drop_from(fg, 0);
     if (!fg->late) step(fg, now);                          /* late: a picture is still being drawn, its commit arms the next callback */
     watch(fg);
 }
