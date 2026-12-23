@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark">
 <title>apklayer: Android apps as Linux windows</title>
 <meta name="description" content="Run Android apps as ordinary Linux windows on desktops and phones. Android's own libraries, your GPU, no emulator, no virtual machine.">
 <meta property="og:title" content="apklayer: Android apps as Linux windows">
@@ -19,47 +19,51 @@
 <meta name="twitter:description" content="Android's own libraries on the host: native Wayland windows, host GPU, no emulator, no VM. Open source.">
 <meta name="twitter:image" content="https://erfanoabdi.github.io/apklayer/assets/og.png">
 <link rel="icon" href="assets/apklayer.svg" type="image/svg+xml">
+<link rel="preload" href="assets/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
 <script src="site.js" defer></script>
 <script src="page.js" defer></script>
 <script src="contributors.js" defer></script>
+<script src="ui.js" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
-<header class="wrap site-header">
+<header class="site-header has-menu"><div class="bar">
 <a class="brand" href="#" aria-label="apklayer home"><img src="assets/apklayer.svg" width="40" height="40" alt="">apk<span>layer</span></a>
-<nav aria-label="Main"><a href="#run">What runs</a><a href="#how">How it works</a><a href="#features">Features</a><a href="#install">Install</a><a href="#faq">FAQ</a><a href="#contributors">Contributors</a><a href="https://github.com/erfanoabdi/apklayer">GitHub</a></nav>
-</header>
+<nav aria-label="Main"><div class="menu" id="menu" popover><a href="#run">What runs</a><a href="#how">How it works</a><a href="#features">Features</a><a href="#faq">FAQ</a><a href="#contributors">Contributors</a><a href="https://github.com/erfanoabdi/apklayer">GitHub</a></div><button class="menu-btn" type="button" popovertarget="menu" aria-label="Menu"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6l5 5 5-5"/></svg></button><a class="button button-primary button-small" href="#install">Install</a></nav>
+</div></header>
 <main id="main">
 <section class="wrap hero" aria-labelledby="t">
 <div>
-<a class="pill" data-release-link href="https://github.com/erfanoabdi/apklayer/releases/latest"><span class="dot" aria-hidden="true"></span><span data-release-label>Latest release on GitHub</span><span data-release-date></span></a>
-<h1 id="t">Android apps.<br><em>Real Linux windows.</em></h1>
-<p>apklayer runs Android apps on Linux with Android's own libraries, the host's GPU and one Wayland window per app. No emulator. No virtual machine.</p>
+<a class="more" data-release-link href="https://github.com/erfanoabdi/apklayer/releases/latest"><span data-release-label>Latest release on GitHub</span><span data-release-date></span></a>
+<h1 id="t">Android apps.<br>Real Linux windows.</h1>
+<p class="intro">apklayer runs Android apps on Linux with Android's own libraries, the host's GPU and one Wayland window per app. No emulator. No virtual machine.</p>
 <div class="actions"><a class="button button-primary" data-release-link href="https://github.com/erfanoabdi/apklayer/releases/latest">Download <span data-download-version>latest</span></a><a class="button button-ghost" href="https://github.com/erfanoabdi/apklayer">View on GitHub</a></div>
 <p class="hero-meta">Open source, AGPL-3.0-or-later. Desktops and phones, arm64 and x86_64, with arm64-to-x86_64 binary translation (built on <a href="https://digitalisx64.github.io/">Digitalis</a>' Berberis fork).</p>
 </div>
-<figure class="frame"><img src="assets/screenshots/ubuntu-desktop.webp" width="2048" height="1612" fetchpriority="high" alt="An Ubuntu desktop with separate windows for Fennec, microG Settings, a game main menu and Open Camera with a camera preview, all Android apps run by apklayer."><figcaption>Real capture, 5 Nov 2026: Ubuntu 24.04 arm64 in a VM, a development build.</figcaption></figure>
+<figure class="frame"><div class="display"><div class="rim"><div class="screen"><img src="assets/screenshots/ubuntu-desktop.webp" width="2048" height="1612" fetchpriority="high" alt="An Ubuntu desktop with separate windows for Fennec, microG Settings, a game main menu and Open Camera with a camera preview, all Android apps run by apklayer."></div></div><div class="neck" aria-hidden="true"></div><div class="foot" aria-hidden="true"></div></div><figcaption>Real capture, 5 Nov 2026: Ubuntu 24.04 arm64 in a VM, a development build.</figcaption></figure>
 </section>
 
-<section class="strip" id="run" aria-labelledby="run-t"><div class="wrap">
-<span class="eyebrow">What you can run</span><h2 id="run-t">Real apps, measured one by one.</h2>
-<ul class="chips"><li>Thunderbird</li><li>Element</li><li>FluffyChat</li><li>Telegram</li><li>Firefox (Fennec)</li><li>NewPipe</li><li>VLC</li><li>mpv</li><li>Organic Maps</li><li>OsmAnd</li><li>LocalSend</li><li>Open Camera</li><li>OpenTTD</li><li>Google Meet (with microG)</li><li>Unity games</li><li>Punishing: Gray Raven</li><li>Google Play (with sign-in)</li></ul>
+<section class="section wrap" id="run" aria-labelledby="run-t">
+<div class="head"><span class="eyebrow">What you can run</span><h2 id="run-t">Real apps, measured one by one.</h2></div>
+<ul class="apps"><li>Thunderbird</li><li>Element</li><li>FluffyChat</li><li>Telegram</li><li>Firefox (Fennec)</li><li>NewPipe</li><li>VLC</li><li>mpv</li><li>Organic Maps</li><li>OsmAnd</li><li>LocalSend</li><li>Open Camera</li><li>OpenTTD</li><li>Google Meet (with microG)</li><li>Unity games</li><li>Punishing: Gray Raven</li><li>Google Play (with sign-in)</li></ul>
 <p class="note">Dozens of apps draw and run; results per app are public in the <a href="https://github.com/erfanoabdi/apklayer/blob/main/tests/corpus/results.md">compatibility table</a>. Unity games work.</p>
-</div></section>
+</section>
 
 <section class="section wrap" id="how" aria-labelledby="how-t">
 <div class="head"><span class="eyebrow">How it works</span><h2 id="how-t">Android inside. Linux around it.</h2><p class="lede">The app's code is converted once and runs on the host's JVM against the real Android framework. Android's native libraries and services run as ordinary host processes.</p></div>
-<svg class="diagram" viewBox="0 0 900 200" role="img" aria-labelledby="dg-t dg-d"><title id="dg-t">From Android app to Linux desktop</title><desc id="dg-d">An Android APK is converted to JVM classes and runs with Android's libraries and services in the apklayer runtime, which draws into a Wayland window using the host GPU, audio, and files.</desc>
-<rect class="box" x="10" y="40" width="230" height="120" rx="16"/><text x="125" y="88" text-anchor="middle">Android app</text><text class="sub" x="125" y="112" text-anchor="middle">.apk, DEX code</text>
-<rect class="box hot" x="335" y="20" width="230" height="160" rx="16"/><text x="450" y="76" text-anchor="middle">apklayer runtime</text><text class="sub" x="450" y="102" text-anchor="middle">JVM + Android framework</text><text class="sub" x="450" y="122" text-anchor="middle">Android's own native libraries</text><text class="sub" x="450" y="142" text-anchor="middle">services as host processes</text>
-<rect class="box" x="660" y="40" width="230" height="120" rx="16"/><text x="775" y="88" text-anchor="middle">Your desktop</text><text class="sub" x="775" y="112" text-anchor="middle">Wayland window, GPU</text><text class="sub" x="775" y="132" text-anchor="middle">PipeWire, files, devices</text>
-<path class="flow" d="M242 100H325"/><path class="arrow" d="M325 90l14 10-14 10z"/><path class="flow" d="M567 100H650"/><path class="arrow" d="M650 90l14 10-14 10z"/></svg>
+<div class="diagram" role="img" aria-label="From Android app to Linux desktop. An Android APK is converted to JVM classes and runs with Android's libraries and services in the apklayer runtime, which draws into a Wayland window using the host GPU, audio, and files.">
+<div class="box"><b>Android app</b><span>.apk, DEX code</span></div>
+<svg class="flow" viewBox="0 0 56 16"><path class="line" d="M0 8H46"/><path class="tip" d="M44 2l12 6-12 6z"/></svg>
+<div class="box hot"><b>apklayer runtime</b><span>JVM + Android framework</span><span>Android's own native libraries</span><span>services as host processes</span></div>
+<svg class="flow" viewBox="0 0 56 16"><path class="line" d="M0 8H46"/><path class="tip" d="M44 2l12 6-12 6z"/></svg>
+<div class="box"><b>Your desktop</b><span>Wayland window, GPU</span><span>PipeWire, files, devices</span></div>
+</div>
 <ol class="steps"><li><h3>Convert</h3><p>Your APK's DEX code becomes JVM classes, once (<code>dex2jvm</code>).</p></li><li><h3>Run on real Android</h3><p>Unmodified AOSP framework on the JVM, with Android's native libraries, SurfaceFlinger and Binder services.</p></li><li><h3>Draw on your GPU</h3><p>Frames are shared as DMA-BUFs with the Wayland compositor; audio goes to PipeWire.</p></li><li><h3>Behave like an app</h3><p>One window per app, host files, input, notifications and devices.</p></li></ol>
 <p class="note">Details: <a href="https://github.com/erfanoabdi/apklayer/blob/main/docs/ARCHITECTURE.md">architecture</a>. On x86_64 hosts, arm64-only apps run through a binary translator (a "Lite translation" switch exists per app).</p>
 </section>
 
-<section class="section wrap" id="features" aria-labelledby="f-t" style="padding-top:0">
+<section class="section wrap" id="features" aria-labelledby="f-t">
 <div class="head"><span class="eyebrow">Features</span><h2 id="f-t">More than a window.</h2></div>
 <div class="cards">
 <article class="card"><span class="tag">Translation</span><h3>Arm64 apps on x86_64 PCs</h3><p>apklayer supports arm64-to-x86_64 binary translation, so apps and games that ship only arm64 code run on a regular x86_64 PC. The translator is Berberis from AOSP, built on the fork maintained by <a href="https://digitalisx64.github.io/">Digitalis</a>, with apklayer's own fixes on top. A lite mode is there for games whose 3D scene draws wrong.</p></article>
@@ -73,26 +77,26 @@
 <article class="card"><span class="tag">Tooling</span><h3>Manager, CLI, bug reports</h3><p>A manager app for installs, permissions and instances; a CLI; <code>apklayer report</code> bundles logs for an issue.</p></article>
 </div></section>
 
-<section class="section wrap" aria-labelledby="s-t" style="padding-top:0">
+<section class="section wrap" aria-labelledby="s-t">
 <div class="head"><span class="eyebrow">Showcase</span><h2 id="s-t">Real captures.</h2><p class="lede">Development builds captured 5 Nov 2026 on Ubuntu 24.04 arm64 in a VM.</p></div>
 <div class="shots">
 <figure><img loading="lazy" width="958" height="701" src="assets/screenshots/manager.webp" alt="apklayer manager showing LocalSend running, Organic Maps installed, and LocalSend permissions."><figcaption>The manager: apps, permissions and lifecycle.</figcaption></figure>
-<figure><img loading="lazy" width="720" height="1280" src="assets/screenshots/newpipe.webp" alt="NewPipe playing Big Buck Bunny with the video above its title and channel details."><figcaption>NewPipe playing Big Buck Bunny (<a href="https://peach.blender.org/">Blender Foundation</a>, CC BY 3.0). Frames and PipeWire audio were checked.</figcaption></figure>
-<figure><img loading="lazy" width="325" height="579" src="assets/screenshots/microg.webp" alt="microG Settings showing Self-Check, Google Accounts, Cloud Messaging and Device Attestation entries."><figcaption>microG Settings, the real app (its optional services are off here).</figcaption></figure>
+<figure class="phone"><img loading="lazy" width="720" height="1280" src="assets/screenshots/newpipe.webp" alt="NewPipe playing Big Buck Bunny with the video above its title and channel details."><figcaption>NewPipe playing Big Buck Bunny (<a href="https://peach.blender.org/">Blender Foundation</a>, CC BY 3.0). Frames and PipeWire audio were checked.</figcaption></figure>
+<figure class="phone"><img loading="lazy" width="325" height="579" src="assets/screenshots/microg.webp" alt="microG Settings showing Self-Check, Google Accounts, Cloud Messaging and Device Attestation entries."><figcaption>microG Settings, the real app (its optional services are off here).</figcaption></figure>
 </div></section>
 
-<section class="install section" id="install" aria-labelledby="i-t"><div class="wrap">
+<section class="section wrap" id="install" aria-labelledby="i-t">
 <div class="head"><span class="eyebrow">Install</span><h2 id="i-t">Two commands.</h2><p class="lede">Debian 13 and Ubuntu 24.04 packages for arm64 and amd64 (amd64 is marked experimental). Needs a Wayland session; the Android runtime is downloaded on first setup.</p></div>
 <div class="two"><div>
-<div class="snippet"><pre id="cmd"><code>sudo apt install ./apklayer_*.deb
-apklayer setup</code></pre><button class="copy" type="button" data-copy="#cmd">Copy</button></div>
+<div class="snippet"><div class="snippet-head"><span>Terminal</span><button class="copy" type="button" data-copy="#cmd">Copy</button></div><pre id="cmd"><code>sudo apt install ./apklayer_*.deb
+apklayer setup</code></pre></div>
 <p class="note">Then open <strong>apklayer</strong> from your app menu, or run <code>apklayer install app.apk</code>. Optional: <code>apklayer setup --microg</code> or <code>--gapps</code> for Google services.</p>
 <p class="note">Also built for each release: a Flatpak (any distribution), an Ubuntu Touch click and Sailfish RPMs, on the <a href="https://github.com/erfanoabdi/apklayer/releases/latest">release page</a>. Building from source: <a href="https://github.com/erfanoabdi/apklayer/blob/main/docs/INSTALL.md">INSTALL.md</a>.</p>
 </div>
 <div><h3>Latest release <span data-download-version></span></h3>
 <div class="dl" id="downloads" aria-live="polite"><a href="https://github.com/erfanoabdi/apklayer/releases/latest">All downloads on GitHub</a></div>
 <p class="note">Pick the file for your distribution and CPU. Checksums are in <code>SHA256SUMS</code> on the release page.</p></div></div>
-</div></section>
+</section>
 
 <section class="section wrap" id="faq" aria-labelledby="q-t">
 <div class="head"><span class="eyebrow">FAQ</span><h2 id="q-t">Questions people ask first.</h2></div>
@@ -106,7 +110,7 @@ apklayer setup</code></pre><button class="copy" type="button" data-copy="#cmd">C
 <details><summary>Is it free?</summary><div><p>Yes, AGPL-3.0-or-later. Commercial licenses are also offered; see the repository's <a href="https://github.com/erfanoabdi/apklayer/blob/main/COMMERCIAL.md">COMMERCIAL.md</a>.</p></div></details>
 </section>
 
-<section class="section wrap" id="reference" aria-labelledby="r-t" style="padding-top:0">
+<section class="section wrap" id="reference" aria-labelledby="r-t">
 <div class="head"><span class="eyebrow">Under the hood</span><h2 id="r-t">Technical reference.</h2></div>
 <details><summary>Hardware and platform support</summary><div><div class="table-scroll" role="region" aria-label="Hardware and platform support" tabindex="0"><table><caption>Implemented interfaces and backends. Availability depends on the host services, device permissions, and runtime build.</caption><thead><tr><th scope="col">Domain</th><th scope="col">Android-facing behaviour</th><th scope="col">Host integration &amp; verification</th></tr></thead><tbody>
           <tr><th scope="row">Sensors</th><td>Real Android SensorManager and SensorService above an AIDL sensors HAL. sensorfw can supply accelerometer, gyroscope, magnetic field, light, pressure, and proximity readings when available.</td><td><code>sensorfw</code> uses the OS sensor daemon; <code>iio</code> uses iio-sensor-proxy for device orientation, light in lux, and proximity. Orientation-only data is not advertised as acceleration. Host backend tests cover both service protocols; fixed-value providers support deterministic tests.</td></tr>
@@ -136,15 +140,15 @@ apklayer setup</code></pre><button class="copy" type="button" data-copy="#cmd">C
       <div class="comparison-sources">Architecture sources: <a href="https://github.com/erfanoabdi/apklayer/blob/main/docs/ARCHITECTURE.md">apklayer</a><a href="https://github.com/waydroid/waydroid#overview">Waydroid overview</a><a href="https://gitlab.com/android_translation_layer/android_translation_layer/-/blob/master/doc/Architecture.md">ATL architecture</a></div></div></details>
 </section>
 
-<section class="section wrap" id="contributors" aria-labelledby="c-t" style="padding-top:0">
+<section class="section wrap" id="contributors" aria-labelledby="c-t">
 <div class="head"><span class="eyebrow">Contributors</span><h2 id="c-t">Built by these people.</h2><p class="lede">Everyone who has committed to the repository, from GitHub. Thank you.</p></div>
 <ul class="people" id="people" aria-label="Contributors"></ul>
 <p class="note" id="people-msg" hidden></p>
 <noscript><p class="note"><a href="https://github.com/erfanoabdi/apklayer/graphs/contributors">See the contributors on GitHub</a>.</p></noscript>
 </section>
 
-<section class="section wrap" style="padding-top:0"><div class="roadmap"><div><h2 style="font-size:1.5rem">What is next</h2><p class="note" style="margin:6px 0 0">Open work only, straight from the project's plan.</p></div><div class="actions"><a class="button button-ghost" href="plan.html">Roadmap</a><a class="button button-primary" href="https://t.me/apklayer_chat">Join the Telegram chat</a></div></div></section>
+<section class="section wrap closing"><div class="head"><h2>What is next</h2><p class="lede">Open work only, straight from the project's plan.</p></div><div class="actions"><a class="button button-ghost" href="plan.html">Roadmap</a><a class="button button-primary" href="https://t.me/apklayer_chat">Join the Telegram chat</a></div></section>
 </main>
-<footer class="wrap"><div>apklayer, free software (AGPL-3.0-or-later). Binary translation: Berberis, with the Digitalis fork. Not affiliated with Google or the Android Open Source Project.</div><nav aria-label="Footer"><a href="https://github.com/erfanoabdi/apklayer">GitHub</a><a href="https://github.com/erfanoabdi/apklayer/issues">Issues</a><a href="https://github.com/erfanoabdi/apklayer/blob/main/docs/INSTALL.md">Docs</a><a href="https://github.com/erfanoabdi/apklayer/blob/main/LICENSE">License</a><a href="releases.json">Release feed</a></nav></footer>
+<footer><div class="foot-in"><nav aria-label="Footer"><a href="https://github.com/erfanoabdi/apklayer">GitHub</a><a href="https://github.com/erfanoabdi/apklayer/issues">Issues</a><a href="https://github.com/erfanoabdi/apklayer/blob/main/docs/INSTALL.md">Docs</a><a href="https://github.com/erfanoabdi/apklayer/blob/main/LICENSE">License</a><a href="releases.json">Release feed</a></nav><div>apklayer, free software (AGPL-3.0-or-later). Binary translation: Berberis, with the Digitalis fork. Not affiliated with Google or the Android Open Source Project.</div></div></footer>
 </body>
 </html>
