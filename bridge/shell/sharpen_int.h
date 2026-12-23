@@ -49,7 +49,8 @@ struct sharpen {
     struct { EGLImage image; GLuint tex; int w, h; uint32_t fourcc; GLuint tex2d; int no2d; } in[BUFS];  /* tex2d: the image as a plain 2D texture (sh_fast_bind), no2d: refused */
 #ifdef HAVE_SHARPEN_ZFG
     struct zfg_buf zin[BUFS];                     /* the app buffers as ZeroFG imports them (one plane; fd -1: none) */
-    struct zfg *zfg; int zfg_tried, zfg_fail;     /* frame generation by ZeroFG (sharpen_zfg.h); NULL: our motion pass */
+    struct zfg *zfg; int zfg_tried, zfg_fail;     /* frame generation by ZeroFG (sharpen_zfg.h); NULL: our motion pass; zfg_fail: failures in a row, 3 or more: given up (zfg_impl) */
+    double zfg_until, zfg_s, zfg_busy_t;          /* then: when it is started again and the wait in use (s); since when its next context has been busy (s, 0: not) */
     struct slot zmid;                             /* ZeroFG's picture at its own size, before FS_ZCAS sharpens it into the output slot */
     int zmid_new;                                 /* zmid made since its last draw: one glFinish before FS_ZCAS reads it (sharpen_fg.c) */
     int zrd;                                      /* the end of GL's last read of zmid / gmid (a sync fd; -1: over), which ZeroFG's next picture waits for */
@@ -75,6 +76,7 @@ struct sharpen {
     struct tmpl *tmpl_nn;                         /* the temporal pass of the neural output (its source is the snapshot, a plain texture), NULL where it does not build or APKLAYER_SHARPEN_TEMPORAL=off (a test knob) */
     struct rt t0;                                 /* the shrunk picture before SMAA / CMAA2 on it */
     int tmp_off;
+    int nn_fail;                                  /* neural frames that failed in a row: at 3 the pass is switched off for this window */
     int nn_want, nn_want_env, nn_tried, nn_slow;  /* nn_slow: frames in a row over the budget; at 12 the pass is switched off for this window */
     double nn_ms;                                 /* moving average of a neural frame, ms */
     double flt_ms;                                /* the same for an SGSR 1 frame (the pass and the GPU wait); flt_slow: frames in a row over the budget, at 12 the window is shown unfiltered */
@@ -93,7 +95,8 @@ struct sharpen {
     struct slot out[SLOTS];
     uint32_t trimmed;                             /* slots whose buffer was freed or made again (sharpen_trimmed): their wl_buffers go too */
     int peak, peak0, picks;                       /* output slots held at once, at most, in this stretch of picks and the one before (slots_trim) */
-    int nobuf_w, nobuf_h;                         /* the output size no buffer could be made for (pick_slot does not try it again) */
+    int nobuf_w, nobuf_h;                         /* the output size no buffer could be made for (pick_slot does not try it again before nobuf_until) */
+    double nobuf_until, nobuf_s;                  /* CLOCK_MONOTONIC s; the wait in use: 2 s, four times as long after each failure, at most 300 */
     int last;
     uint64_t accept[64];
     int accept_n;
@@ -122,6 +125,8 @@ int sh_slot_make(struct sharpen *s, struct slot *o, int w, int h); /* a dmabuf o
 void sh_slot_free(struct sharpen *s, struct slot *o);
 void sh_slot_trim(struct sharpen *s, int i);                       /* free output slot i gives its buffer back (sharpen_trimmed tells the window) */
 void sh_gpu_end(struct sharpen *s);                                /* waited for, or (s->async) a native fence in s->fence */
+double sh_now(void);                                               /* CLOCK_MONOTONIC, s */
+void sh_up_pass(struct sharpen *s, GLenum tgt, GLuint tex, int sw, int sh, struct slot *o, int ow, int oh, float sharp);  /* sharpen_fg.c: SGSR 1 from a texture into o */
 void sh_draw(void);                                                /* the fullscreen triangle */
 
 /* the public calls: one at a time, the context released at the end so another thread can bind it */

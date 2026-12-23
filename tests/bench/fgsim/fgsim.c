@@ -75,14 +75,14 @@ static double buf_ct[16];
 static double buf_pos[16], slot_pos[64], pend_pos, shown_pos, still_p;  /* SIM_STILL: the content moves for that many seconds, then stands still as long, and so on; its place */
 static double pos_of(double ct) { double p = still_p * 1e6, k; if (p <= 0) return ct; k = floor(ct / (2 * p)); return k * p + fmin(ct - k * 2 * p, p); }
 static double gpu_free, first_ms, other_ms, copy_ms, still_diff; static long n_probe;
-static double load = 1, load_at, load_s; static long fail_at;  /* SIM_LOAD, SIM_LOAD_AT, SIM_LOAD_S; SIM_FAIL */
+static double load = 1, load_at, load_s; static long fail_at, fails;  /* SIM_LOAD, SIM_LOAD_AT, SIM_LOAD_S; SIM_FAIL, SIM_FAILS */
 static int plain_next = -1, plain_on = -1;  /* the app buffer attached as it is: free again when another picture is on screen */
 static int last_a = -9, last_b = -9;
 static double shown_slot = -1;
 static double slot_ms[64]; static int slot_new[64];
 static int draw(int a, int b, float t, int *slot, int *fresh, int *fence)
 {
-    if (nd + 1 == fail_at) { fail_at = 0; return -1; }
+    if (fail_at && nd + 1 >= fail_at && fails > 0) { fails--; return -1; }
     int s = 0; while (s < 16 && slot_used[s]) s++;
     if (s == 16) return -2;
     slot_used[s] = 1; *slot = s; *fresh = 0;
@@ -151,7 +151,7 @@ int main(void)
     double hz = env("SIM_HZ", 120), per = 1e6 / hz, secs = env("SIM_SECS", 120);
     hz_mhz = (int)(hz * 1000);
     first_ms = env("SIM_FIRST", 4); other_ms = env("SIM_OTHER", 0.8); copy_ms = env("SIM_COPY", 0.3);
-    load = env("SIM_LOAD", 1); load_at = env("SIM_LOAD_AT", 4); load_s = env("SIM_LOAD_S", 4); fail_at = (long)env("SIM_FAIL", 0);
+    load = env("SIM_LOAD", 1); load_at = env("SIM_LOAD_AT", 4); load_s = env("SIM_LOAD_S", 4); fail_at = (long)env("SIM_FAIL", 0); fails = (long)env("SIM_FAILS", 1);
     const char *mode = getenv("SIM_MODE") ? getenv("SIM_MODE") : "combat";
     static struct window win; strcpy(win.title, "sim"); win.configured = 1; win.surface = (struct wl_surface *)&surf_dummy; win.w = 1280; win.h = 720;
     for (int i = 0; i < 16; i++) app_free[i] = 1;

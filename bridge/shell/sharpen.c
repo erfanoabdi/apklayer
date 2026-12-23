@@ -606,6 +606,24 @@ static void cas_draw(struct sharpen *s, GLuint tex, GLuint dst, int ow, int oh, 
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
+/* the neural pass is over for this window: its feature maps (1.5 GB for a 4K source), snapshots and temporal pictures go */
+static void nn_off(struct sharpen *s)
+{
+    s->nn_slow = 12;
+    nn_free(s->nn);
+    s->nn = NULL;
+    tmpl_drop(s->tmpl_nn);
+    glFinish();  /* once: without it the driver (NVIDIA) frees them after the next pictures were made, and keeps 500 MB more */
+}
+
+/* a neural frame failed: the third in a row switches the pass off for this window (it stays failed: no memory for its feature maps) */
+static void nn_failed(struct sharpen *s)
+{
+    fprintf(stderr, "[sharpen] the neural pass failed (gl error 0x%x)%s\n", glGetError(), ++s->nn_fail >= 3 ? ": SGSR 1 runs for this window" : "");
+    while (glGetError() != GL_NO_ERROR) {}
+    if (s->nn_fail >= 3) nn_off(s);
+}
+
 /* the neural pass from snapshot `snap` into output slot k: timed, and ended for this window when it is too slow (the guard) */
 static int neural_frame(struct sharpen *s, int snap, struct slot *o, int k, int ow, int oh, float sharp, int *slot)
 {
@@ -627,6 +645,7 @@ static int neural_frame(struct sharpen *s, int snap, struct slot *o, int k, int 
     /* a pass over 25 ms a frame (a big window, a GPU busy with a game) is no use: SGSR 1 runs for this window */
     s->nn_ms = s->nn_ms ? s->nn_ms * 0.8 + ms * 0.2 : ms;
     s->nn_slow = s->nn_ms > 25.0 ? s->nn_slow + 1 : 0;
+    s->nn_fail = 0;
     if (s->nn_slow == 12) fprintf(stderr, "[sharpen] the neural pass takes %.0f ms per frame at %dx%d -> %dx%d: SGSR 1 runs for this window\n", s->nn_ms, iw, ih, ow, oh);
     if (getenv("APKLAYER_RUNTIME_DEBUG") && n_nn < 10) fprintf(stderr, "[sharpen] neural frame %d: %.1f ms\n", n_nn, ms);
     if (getenv("APKLAYER_RUNTIME_DEBUG") && ++n_nn % 30 == 0) { fprintf(stderr, "[sharpen] neural pass: %.1f ms per frame (last 30)\n", sum_nn / 30); sum_nn = 0; }
@@ -634,16 +653,24 @@ static int neural_frame(struct sharpen *s, int snap, struct slot *o, int k, int 
     o->used = ++s->tick;
     s->last = k;
     *slot = k;
-    if (s->nn_slow == 12) {  /* the pass is over for this window: its feature maps (1.5 GB for a 4K source), snapshots and temporal pictures go */
-        nn_free(s->nn);
-        s->nn = NULL;
-        tmpl_drop(s->tmpl_nn);
-        glFinish();  /* once: without it the driver (NVIDIA) frees them after the next pictures were made, and keeps 500 MB more */
-    }
+    if (s->nn_slow == 12) nn_off(s);
     return 0;
 }
 
 static int pick_slot(struct sharpen *s, int ow, int oh, int *fresh);
+
+double sh_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
+
+/* no output buffer of this size could be made, and it is not time to try again (the GPU's memory may only be full while a game loads) */
+static int nobuf(const struct sharpen *s, int ow, int oh) { return s->nobuf_w == ow && s->nobuf_h == oh && sh_now() < s->nobuf_until; }
+
+/* enough output buffers of this size exist to go on with them alone (with fewer, every second picture found none free and was shown unfiltered) */
+static int ring_has(const struct sharpen *s, int ow, int oh)
+{
+    int n = 0;
+    for (int i = 0; i < SLOTS; i++) n += s->out[i].bo && s->out[i].w == ow && s->out[i].h == oh;
+    return n >= 4;
+}
 
 /* the network, made at the first frame that wants it */
 static int nn_available(struct sharpen *s)
@@ -668,7 +695,7 @@ static int capture_impl(struct sharpen *s, int buf, int ow, int oh, int snap)
 {
     if (!s || !s->ready || buf < 0 || buf >= BUFS || !s->in[buf].image || ow <= 0 || oh <= 0) return -1;
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
-    if (!nn_available(s) || !(ow > s->in[buf].w && oh > s->in[buf].h) || (s->nobuf_w == ow && s->nobuf_h == oh)) return -1;
+    if (!nn_available(s) || !(ow > s->in[buf].w && oh > s->in[buf].h) || (nobuf(s, ow, oh) && !ring_has(s, ow, oh))) return -1;
     if (nn_capture(s->nn, s->in[buf].tex, s->in[buf].w, s->in[buf].h, snap, s->vbo) != 0) return -1;
     nn_aa(s, snap, ow);
     if (getenv("APKLAYER_SHARPEN_DUMP") && getenv("APKLAYER_SHARPEN_DUMP_SEQ")) {  /* a test aid: once the file <dir>/go exists, the next N captures one after the other (seq-NNNN.ppm), to measure shimmer on real content */
@@ -710,7 +737,21 @@ static int render_snap_impl(struct sharpen *s, int snap, int ow, int oh, float s
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
     glDisable(GL_BLEND);
-    return neural_frame(s, snap, &s->out[k], k, ow, oh, sharp, slot);
+    struct slot *o = &s->out[k];
+    if (neural_frame(s, snap, o, k, ow, oh, sharp, slot) == 0) return 0;
+    /* the app has its buffer back by now, so this frame is only in the snapshot: SGSR 1 draws it from there (dropped, a pass that kept failing froze the window) */
+    int w, h, rc = -1;
+    if (s->fast2d_prog && nn_snap_size(s->nn, snap, &w, &h) == 0) {
+        sh_up_pass(s, GL_TEXTURE_2D, nn_snap_tex(s->nn, snap), w, h, o, ow, oh, sharp);
+        gpu_wait(s);
+        o->busy = 1;
+        o->used = ++s->tick;
+        s->last = k;
+        *slot = k;
+        rc = 0;
+    }
+    nn_failed(s);
+    return rc;
 }
 
 static void slot_trim(struct sharpen *s, int i)
@@ -743,7 +784,7 @@ static void slots_trim(struct sharpen *s, int k, int ow, int oh)
     }
 }
 
-/* the least recently used free output slot, its dmabuf made for ow x oh; -2: all are with the compositor, -1: no buffer could be made */
+/* the least recently used free output slot, its dmabuf made for ow x oh; -2: all are with the compositor (or those there are, and no more can be made), -1: no buffer could be made */
 static int pick_slot(struct sharpen *s, int ow, int oh, int *fresh)
 {
     static int said_busy;
@@ -763,10 +804,18 @@ static int pick_slot(struct sharpen *s, int ow, int oh, int *fresh)
         return -2;
     }
     struct slot *o = &s->out[k];
+    int ring = ring_has(s, ow, oh);  /* there are buffers of this size, all held: where no more can be made, the picture waits for one of them */
     *fresh = 0;
     if (!o->bo || o->w != ow || o->h != oh) {
-        if (s->nobuf_w == ow && s->nobuf_h == oh) return -1;  /* failed at this size before: not three 4-byte-per-pixel allocations again on every frame */
-        if (slot_make(s, o, ow, oh) < 0) { slot_free(s, o); s->nobuf_w = ow; s->nobuf_h = oh; fprintf(stderr, "[sharpen] no output buffer %dx%d (%d modifiers offered, gl error 0x%x)\n", ow, oh, s->accept_n, glGetError()); return -1; }
+        if (nobuf(s, ow, oh)) return ring ? -2 : -1;  /* failed at this size a moment ago: not three 4-byte-per-pixel allocations again on every frame */
+        if (slot_make(s, o, ow, oh) < 0) {
+            slot_free(s, o);
+            s->nobuf_s = s->nobuf_w != ow || s->nobuf_h != oh || s->nobuf_s <= 0 ? 2 : s->nobuf_s * 4 > 300 ? 300 : s->nobuf_s * 4;
+            s->nobuf_w = ow; s->nobuf_h = oh; s->nobuf_until = sh_now() + s->nobuf_s;
+            fprintf(stderr, "[sharpen] no output buffer %dx%d (%d modifiers offered, gl error 0x%x): tried again in %.0f s\n", ow, oh, s->accept_n, glGetError(), s->nobuf_s);
+            return ring ? -2 : -1;
+        }
+        if (s->nobuf_w == ow && s->nobuf_h == oh) s->nobuf_w = s->nobuf_h = 0;
         *fresh = 1;
         __atomic_or_fetch(&s->trimmed, 1u << k, __ATOMIC_RELAXED);  /* a new buffer: the wl_buffer of the old one goes, also when this picture is never shown */
     }
@@ -810,7 +859,7 @@ static void flt_timed(struct sharpen *s, const struct timespec *t0, int fresh, i
 
 int sharpen_gave_up(struct sharpen *s, int ow, int oh)
 {
-    return s && ((s->flt_slow >= 12 && s->flt_ow == ow && s->flt_oh == oh) || (s->nobuf_w == ow && s->nobuf_h == oh));
+    return s && ((s->flt_slow >= 12 && s->flt_ow == ow && s->flt_oh == oh) || (nobuf(s, ow, oh) && !ring_has(s, ow, oh)));
 }
 
 static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpness, int *slot, int *fresh)
@@ -836,8 +885,7 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
     glDisable(GL_BLEND);
     if (neural) {
         if (nn_capture(s->nn, s->in[buf].tex, iw, ih, 0, s->vbo) == 0 && (nn_aa(s, 0, ow), 1) && neural_frame(s, 0, o, k, ow, oh, sharpness, slot) == 0) return 0;
-        static int said_nn;
-        if (!said_nn++) fprintf(stderr, "[sharpen] the neural pass failed (gl error 0x%x): SGSR 1 runs\n", glGetError());
+        nn_failed(s);
         if (!s->fast_prog) return -1;
     }
     if (shrink) {  /* the larger picture is shrunk with the Lanczos 2 area filter, then anti-aliased */
@@ -978,7 +1026,7 @@ int sharpen_render_async(struct sharpen *s, int buf, int ow, int oh, float sharp
 
 void sharpen_render_done(struct sharpen *s)
 {
-    if (!s) return;
+    if (!s || !s->pend_timed) return;  /* nothing to measure: never wait for the neural pass here, which holds the lock for its whole run (pend_timed is this thread's) */
     pthread_mutex_lock(&s->lock);
     if (s->pend_timed) { s->pend_timed = 0; flt_timed(s, &s->pend_t0, s->pend_fresh, s->pend_iw, s->pend_ih, s->pend_ow, s->pend_oh); }
     pthread_mutex_unlock(&s->lock);

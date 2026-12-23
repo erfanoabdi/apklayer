@@ -34,7 +34,7 @@
  * GLES only: it rides the sharpen stage (sharpen_win.c), on a window whose render filter is ready and whose buffers are imported (sharpen_win_ready).
  * It never attaches an app dmabuf (always an output slot) and never waits on the GPU in the normal path: a refresh whose picture is not drawn yet commits
  * it when its fence signals (fgwin_poll); only such fences wake the main loop (watch), the others are looked at when the next refresh is. It falls back to the plain present on every edge: off, not ready, resize, suspended/turned window, all output
- * slots held with none of ours queued (-2), a draw failure (-1, off for this window), a forgotten buffer, or no frame callback for a second (the watchdog).
+ * slots held with none of ours queued (-2), a draw failure (-1: off for this window, tried again after 2 s, then ever later: latch_off), a forgotten buffer, or no frame callback for a second (the watchdog).
  * Pacing statistics go to shell.log every 10 s (APKLAYER_FRAMEGEN_DEBUG=0: none). */
 #include <math.h>
 #include <string.h>
@@ -224,9 +224,9 @@ static void cancel_flight(struct fgwin *fg)
     drop_from(fg, 0);
     if (fg->spb >= 0) { struct pollfd pf = { fg->sfence, POLLIN, 0 }; (void)poll(&pf, 1, FG_DRAIN_MS); still_end(fg, 0); }
     fg->still = fg->still_run = 0;
-    for (int i = 0; i < fg->nz; i++) {  /* rare (resize, shutdown, a fault): the app must not draw into a buffer the GPU still reads */
+    for (int i = 0, ms = FG_DRAIN_MS; i < fg->nz; i++) {  /* rare (resize, shutdown, a fault): the app must not draw into a buffer the GPU still reads */
         struct pollfd pf = { fg->zq[i].fence, POLLIN, 0 };
-        (void)poll(&pf, 1, FG_DRAIN_MS);
+        if (poll(&pf, 1, ms) == 0) ms = 0;                 /* a GPU that hangs: not 50 ms for every picture (up to a second for the whole shell) */
         pic_done(fg, &fg->zq[i]);
         if (fg->s) sharpen_slot_release(fg->s, fg->zq[i].slot);
     }
@@ -257,11 +257,18 @@ static void abort_to_plain(struct fgwin *fg, int show_cur)
     }
 }
 
+/* a failure: off for this window, and tried again after FG_RETRY_S (fgwin_poll). Most pass by themselves (the GPU's memory full while a game loads, no file
+ * descriptor left, the compositor holding every slot); it used to stay off until the window closed. One that does not costs a try ever more rarely:
+ * one frame shown unfiltered */
 static void latch_off(struct fgwin *fg, const char *why)
 {
+    long long t = now_ms();
     abort_to_plain(fg, 1);
+    fg->retry_s = !fg->retry_s || t - fg->on_ms > FG_RETRY_OK_MS ? FG_RETRY_S : fg->retry_s * 4 > FG_RETRY_MAX_S ? FG_RETRY_MAX_S : fg->retry_s * 4;
+    fg->retry_ms = t + fg->retry_s * 1000LL;
     fg->dead = 1;
-    fprintf(stderr, "[shell] %s: frame generation off for this window (%s)\n", fg->w->title, why);
+    fg->slot_misses = 0;
+    fprintf(stderr, "[shell] %s: frame generation off for this window for %d s (%s)\n", fg->w->title, fg->retry_s, why);
 }
 
 static void frame_done(void *data, struct wl_callback *cb, uint32_t ms);
@@ -496,7 +503,7 @@ static void release_all(struct fgwin *fg, int buf)
     fg->shown = 0;
 }
 
-/* the GPU memory goes back (framegen_release): idle for FG_IDLE_FREE_MS, or off for this window; the next frame's draw makes it again */
+/* the GPU memory goes back (framegen_release): idle for FG_IDLE_FREE_MS or after a failure, or (off) the setting switched off; the next frame's draw makes it again */
 static void free_mem(struct fgwin *fg, int off)
 {
     if (!fg->s || fg->freed > off) return;
@@ -531,7 +538,7 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
     int n = want_n(w);
     struct fgwin *fg = w->fg;
     if (n < 2 || (fg && fg->dead)) {  /* off (also switched off while it ran: the pictures it held go back) */
-        if (fg) { release_all(fg, fg->slots ? -1 : keep); free_mem(fg, 1); }
+        if (fg) { release_all(fg, fg->slots ? -1 : keep); free_mem(fg, n < 2); }  /* after a failure the Vulkan device stays: made anew at each try, it stopped the picture for up to 0.3 s */
         return NULL;
     }
     if (!fg) {
@@ -646,6 +653,11 @@ void fgwin_poll(struct window *w)
 {
     struct fgwin *fg = w->fg;
     if (!fg) return;
+    if (fg->dead && now_ms() >= fg->retry_ms) {            /* here only, so that fgwin_want does not change while a frame is on its way */
+        fg->dead = 0;
+        fg->on_ms = now_ms();
+        fprintf(stderr, "[shell] %s: frame generation is tried again\n", w->title);
+    }
     if (fg->cycle_ms && now_ms() - fg->cycle_ms > FG_CYCLE_MS) { abort_to_plain(fg, 1); return; }  /* no callback for a second (occluded): plain until the next frame */
     harvest(fg);
     if (fg->spb >= 0) {

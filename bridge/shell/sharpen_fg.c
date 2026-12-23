@@ -14,6 +14,8 @@
 #include "sharpen_int.h"
 #include "sharpen_flow.h"
 
+#define ZFG_HANG_S 0.25  /* ZeroFG's contexts all busy for so long: it hangs, the picture goes on without it */
+
 static int fg_into(struct sharpen *s, int a, int b, float t, struct slot *o, int ow, int oh, int src_slots);
 
 /* the end of a framegen draw: the timer's before the fence, so one flush submits both; a picture the filter upscales next (fg_chain) ends with that pass,
@@ -109,6 +111,7 @@ static int zfg_want(struct sharpen *s, int b, struct slot *o, int src_slots)
     int own = src_slots || z->modifier == 0x00ffffffffffffffull || z->fd < 0;  /* a picture in a buffer of ours (zfg_stage's copy) */
     int w = src_slots ? s->out[b].w : s->in[b].w, h = src_slots ? s->out[b].h : s->in[b].h;
     uint32_t fourcc = own ? DRM_FORMAT_XRGB8888 : z->fourcc;
+    if (!s->zfg && s->zfg_fail >= 3 && sh_now() >= s->zfg_until) { s->zfg_tried = 0; s->zfg_until = sh_now() + 1800; }  /* it worked and then failed: once more */
     if (!s->zfg_tried) {
         s->zfg_tried = 1;
         struct zfg_buf probe = slot_zbuf(o);  /* a buffer of ours: the app's may have no explicit modifier */
@@ -121,12 +124,17 @@ static int zfg_want(struct sharpen *s, int b, struct slot *o, int src_slots)
 
 /* Frame generation by ZeroFG (sharpen_zfg.h) into slot o (an output slot, or gmid): the pictures are the app's buffers or (src_slots) the filter's output slots, whose GL work it waits
  * for. Its sync fd becomes s->fence (the async callers hand it on; a plain call waits for it). 0, or -1: our motion pass draws it (ZeroFG declined; three
- * failures in a row switch ZeroFG off for this window) */
+ * failures in a row switch ZeroFG off for this window, and it is started again after 30 s, then ever later); -3: later; -4: it hangs */
 static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, int src_slots)
 {
     struct zfg_buf za = src_slots ? slot_buf(s, a) : s->zin[a], zb = src_slots ? slot_buf(s, b) : s->zin[b], zo = slot_zbuf(o);
     int gl = src_slots, da = 0, db = 0;
-    if (s->async && zfg_busy(s->zfg)) return -3;  /* pictures drawn ahead fill its contexts: later, never a wait on the main thread */
+    if (s->async && zfg_busy(s->zfg)) {  /* pictures drawn ahead fill its contexts: later, never a wait on the main thread */
+        double now = sh_now();
+        if (s->zfg_busy_t <= 0) s->zfg_busy_t = now;
+        return now - s->zfg_busy_t < ZFG_HANG_S ? -3 : -4;
+    }
+    s->zfg_busy_t = 0;
     /* an app buffer of no explicit modifier, or with metadata planes (fd -1: ZeroFG takes one plane), goes through a copy of ours */
     if (!src_slots && (za.modifier == 0x00ffffffffffffffull || zb.modifier == 0x00ffffffffffffffull || za.fd < 0 || zb.fd < 0)) {
         /* at the app's own size: ZeroFG works on the game's pixels, the blit into the slot scales (a render scale below 100 %: fewer pixels) */
@@ -161,7 +169,13 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
     if (zfg_draw(s->zfg, &za, &zb, s->fg_ida >= 0 ? (uint64_t)s->fg_ida + 1 : 0, s->fg_idb >= 0 ? (uint64_t)s->fg_idb + 1 : 0, t, &zk, direct ? amt : 0.0f, wait, &fence) < 0) {
         if (da > 0) s->zst_id[a] = -2;  /* no submission waited for the copies: made again */
         if (db > 0) s->zst_id[b] = -2;
-        if (++s->zfg_fail >= 3) { fprintf(stderr, "[sharpen] ZeroFG failed 3 times in a row: our motion pass from now on\n"); zfg_close(s->zfg); s->zfg = NULL; }
+        if (++s->zfg_fail >= 3) {
+            s->zfg_s = s->zfg_s <= 0 ? 30 : s->zfg_s * 4 > 1800 ? 1800 : s->zfg_s * 4;
+            s->zfg_until = sh_now() + s->zfg_s;
+            fprintf(stderr, "[sharpen] ZeroFG failed %d times in a row: our motion pass for %.0f s\n", s->zfg_fail, s->zfg_s);
+            zfg_close(s->zfg);
+            s->zfg = NULL;
+        }
         return -1;
     }
     s->zfg_fail = 0;
@@ -267,7 +281,7 @@ static int fg_into(struct sharpen *s, int a, int b, float t, struct slot *o, int
 #ifdef HAVE_SHARPEN_ZFG
     int zw = zfg_want(s, b, o, src_slots);
     int zr = zw > 0 && a != b && t > 0.0f && t < 1.0f ? zfg_impl(s, a, b, t, o, src_slots) : -1;
-    if (zw == 0) t = t < 0.5f ? 0.0f : 1.0f;  /* the engine is still being made: the nearer real frame */
+    if ((zw == 0 && s->zfg_fail < 3) || zr == -4) t = t < 0.5f ? 0.0f : 1.0f;  /* the engine is still being made (made again after failures: our motion pass goes on), or its GPU work hangs: the nearer real frame */
     if (zr == -3) return -3;  /* ZeroFG busy with pictures drawn ahead: the caller draws this one later */
     if (zr == 0) return 0;
 #endif
@@ -388,7 +402,7 @@ int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int ow
 }
 /* SGSR 1 on frame generation's picture (or a real frame) at the game's size, into output slot o (ow x oh). The source is an app buffer (external) or gmid (2D),
  * sampled as the filter samples the app's buffer (bilinear, clamped): the same pixels as filtering a frame. */
-static void up_pass(struct sharpen *s, GLenum tgt, GLuint tex, int sw, int sh, struct slot *o, int ow, int oh, float sharp)
+void sh_up_pass(struct sharpen *s, GLenum tgt, GLuint tex, int sw, int sh, struct slot *o, int ow, int oh, float sharp)
 {
     GLuint prog = tgt != GL_TEXTURE_2D ? s->fast_prog : s->fast31_prog ? s->fast31_prog : s->fast2d_prog;
     glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
@@ -439,7 +453,7 @@ static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, flo
     if (a == b || t <= 0.0f || t >= 1.0f) {  /* a real frame: the filter on the app's buffer itself, as the filter alone draws it */
         if (!s->fg_untimed) gt_begin(&s->up_time);
         int buf = t <= 0.0f && a != b ? a : b, plain = sh_fast_bind(s, buf) != s->fast_prog;
-        up_pass(s, plain ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES, plain ? s->in[buf].tex2d : s->in[buf].tex, gw, gh, o, ow, oh, sharp);
+        sh_up_pass(s, plain ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES, plain ? s->in[buf].tex2d : s->in[buf].tex, gw, gh, o, ow, oh, sharp);
         gt_stop(&s->up_time);
     } else {
         int fresh_g = !s->gmid.bo || s->gmid.w != gw || s->gmid.h != gh;
@@ -452,7 +466,7 @@ static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, flo
         gl_wait_fence(s);
         if (fresh_g) glFinish();  /* as zmid's first read (zfg_impl): ZeroFG may have written gmid itself */
         if (!s->fg_untimed) gt_begin(&s->up_time);
-        up_pass(s, GL_TEXTURE_2D, s->gmid.tex, gw, gh, o, ow, oh, sharp);  /* gmid is written again only after this read: GL keeps the order, ZeroFG waits (fg_chain) */
+        sh_up_pass(s, GL_TEXTURE_2D, s->gmid.tex, gw, gh, o, ow, oh, sharp);  /* gmid is written again only after this read: GL keeps the order, ZeroFG waits (fg_chain) */
         gt_stop(&s->up_time);
     }
     sh_gpu_end(s);  /* waited for, or s->fence for the async caller */
