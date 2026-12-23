@@ -22,4 +22,5 @@ int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int 
 /* its pictures go back (made again by the next draw); the programs stay */
 void sflow_trim(struct sflow *f);
 GLuint sflow_static(struct sflow *f, long long ida, long long idb);  /* the static-content mask (a HUD) of the pair sflow_draw drew last, at the output size */
+GLuint sflow_cut(struct sflow *f, long long ida, long long idb);  /* the same pair's cut test, 1 x 1: red 1 where the two frames do not belong together (its pictures are b whole) */
 #endif

@@ -39,14 +39,15 @@
  * amt 0.6 brings it to 0.94-0.95 (CHANGELOG 2026-12-09). The hybrid (w2 > 0): each tap is mix(ZeroFG's, our motion pass's picture in tex2, w2) first, the
  * two engines' errors are independent enough that their average beats either (Xiph game footage, CHANGELOG 2026-12-09).
  * w2 is the weight where the two pictures agree. Where they differ, the average would show both at once: there it goes to ZeroFG's, except on static content
- * (sm, the motion pass's mask: a HUD), which stays at w2 or goes to ours */
+ * (sm, the motion pass's mask: a HUD), which stays at w2 or goes to ours; and all of it where our motion does not hold (ct, sflow_cut) */
 static const char *FS_ZCAS =
     "precision highp float;\n"
-    "uniform sampler2D tex; uniform sampler2D tex2; uniform sampler2D sm; uniform vec2 px; uniform vec2 px2; uniform float amt; uniform float w2; varying vec2 uv; float w0;\n"
+    "uniform sampler2D tex; uniform sampler2D tex2; uniform sampler2D sm; uniform sampler2D ct; uniform vec2 px; uniform vec2 px2; uniform float amt; uniform float w2; varying vec2 uv; float w0;\n"
     "vec3 T(float x, float y) { vec3 z = texture2D(tex, uv + vec2(x, y) * px).rgb; return w0 > 0.0 ? mix(z, texture2D(tex2, uv + vec2(x, y) * px2).rgb, w0) : z; }\n"
     "void main() {\n"
     "  w0 = w2;\n"
-    "  if (w2 > 0.0) { float k = smoothstep(0.1, 0.275, dot(abs(texture2D(tex, uv).rgb - texture2D(tex2, uv).rgb), vec3(1.0 / 3.0)));\n"  /* the two disagree: one of them, not a double image: ZeroFG's, on static content (a HUD) ours */
+    "  if (w2 > 0.0 && texture2D(ct, vec2(0.5)).r > 0.5) w0 = 0.0;\n"  /* our field carries little of one frame into the other: a cut, or a turn past its reach that ZeroFG's still follows: its picture alone (b whole on a cut) */
+    "  else if (w2 > 0.0) { float k = smoothstep(0.1, 0.275, dot(abs(texture2D(tex, uv).rgb - texture2D(tex2, uv).rgb), vec3(1.0 / 3.0)));\n"  /* the two disagree: one of them, not a double image: ZeroFG's, on static content (a HUD) ours */
     "    if (k > 0.0) { float m0 = texture2D(sm, uv).r, m = m0;\n"
     "      for (int i = 0; i < 12; i++) { float a = float(i) * 2.4; m += texture2D(sm, uv + sqrt((float(i) + 0.5) / 12.0) * 10.0 * vec2(cos(a), sin(a)) * px2).r; }\n"  /* a lone marked pixel in the moving world is no HUD */
     "      m /= 13.0; w0 = mix(w2, w2 * smoothstep(0.1, 0.35, m) + (1.0 - w2) * smoothstep(0.25, 0.5, m) * m0, k); } }\n"
