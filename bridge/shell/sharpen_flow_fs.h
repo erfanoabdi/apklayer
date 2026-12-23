@@ -50,7 +50,7 @@ static const char *FS_SEARCH =
     "  return pcost(A, B); }\n"
     "void main() { for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) A[(y + 1) * 3 + x + 1] = texture2D(la, uv + vec2(float(x), float(y)) * px).rgb;\n"
     "  vec2 best = vec2(0.0); float bc = costf(best);\n"
-    "  for (int y = -6; y <= 6; y++) for (int x = -6; x <= 6; x++) { vec2 d = vec2(float(x), float(y)) * px; float c = costf(d) + 0.01 * length(d / px); if (c < bc) { bc = c; best = d; } }\n"
+    "  for (int y = -6; y <= 6; y++) for (int x = -6; x <= 6; x++) { vec2 d = vec2(float(x), float(y)) * px; float l = 0.01 * length(d / px); if (l >= bc) continue; float c = costf(d) + l; if (c < bc) { bc = c; best = d; } }\n"
     "  gl_FragColor = vec4(enc(best.x), enc(best.y)); }\n";
 
 /* the global motion: a candidate tested at every level, exact to a fraction of an output pixel, so a camera pan, zoom or
@@ -165,7 +165,7 @@ static const char *FS_GFIT =
     "void main() { vec4 e = texture2D(cmv, uv); vec2 c0 = vec2(dec(e.xy), dec(e.zw));\n" \
     "  c0 = floor(c0 / px + 0.5) * px;\n" \
     "  vec2 best = vec2(0.0); float bc = cost(best) + 0.01 * length(c0 / px) + 0.02;\n" \
-    "  for (int y = -" R "; y <= " R "; y++) for (int x = -" R "; x <= " R "; x++) { vec2 o = vec2(float(x), float(y)); vec2 d = c0 + o * px; float c = cost(d) + 0.01 * length(o); if (c < bc) { bc = c; best = d; } }\n" \
+    "  for (int y = -" R "; y <= " R "; y++) for (int x = -" R "; x <= " R "; x++) { vec2 o = vec2(float(x), float(y)); vec2 d = c0 + o * px; float l = 0.01 * length(o); if (l >= bc) continue; float c = cost(d) + l; if (c < bc) { bc = c; best = d; } }\n" \
     "  { vec2 g = glob(); float c = cost(g) + " GPEN "; if (c < bc) { bc = c; best = g; } }\n" \
     F \
     "  gl_FragColor = vec4(enc(best.x), enc(best.y)); }\n"
@@ -186,7 +186,9 @@ static const char *FS_REFINE2 = REFINE("2", "");  /* the 1/16 level: +-2 around 
     "float sfit(float m, float c, float p) { float den = max(m, p) - c; return den > 1e-4 ? clamp(0.5 * (m - p) / den, -0.5, 0.5) : 0.0; }\n" \
     "void main() { vec2 v[6]; v[0] = at(vec2(0.0)); v[1] = at(vec2(-1.0, 0.0)); v[2] = at(vec2(1.0, 0.0)); v[3] = at(vec2(0.0, -1.0)); v[4] = at(vec2(0.0, 1.0)); v[5] = glob();\n" \
     "  vec2 best = v[0]; float bc = 1e9;\n" \
-    "  for (int i = 0; i < 6; i++) { float sm = 0.0; for (int j = 1; j < 5; j++) sm += length((v[i] - v[j]) / px);\n" \
+    "  for (int i = 0; i < 6; i++) { bool sn = false; for (int j = 0; j < i; j++) sn = sn || v[i] == v[j]; if (sn) continue;\n"  /* the same vector again never wins: its cost is known */ \
+    "    float sm = 0.0; for (int j = 1; j < 5; j++) sm += length((v[i] - v[j]) / px);\n" \
+    "    if (0.03 * sm >= bc) continue;\n"  /* nor one whose other terms cost as much already */ \
     "    float c = cost(v[i]) + 0.03 * sm + (i == 0 ? 0.0 : 0.005); if (c < bc) { bc = c; best = v[i]; } }\n" \
     SUB \
     "  gl_FragColor = vec4(enc(best.x), enc(best.y)); }\n"
@@ -326,17 +328,28 @@ static const char *FS_SMASK =
     "  return max(o, (1.0 - smoothstep(0.03, 0.06, e)) * smoothstep(SE0, SE1, c)); }\n"
     "void main() { kg = 1.0 + 8.0 * dec(texture2D(gk, vec2(0.5)).xy); float v = stat(uv); gl_FragColor = vec4(v, v, v, 1.0); }\n";
 
+/* where the static mask has marks at all, once per pair: 1 for a cell of 32 x 32 pixels with one over 0.1. Drawn in two steps of 4 x 4 taps,
+ * 8 x 8 pixels (d = 2: each tap the mean of 2 x 2 texels), then 4 x 4 of those (d = 1): one step of 16 x 16 took twice the time. Read bilinearly at a pixel it is over 0 wherever a mark lies within 13 pixels to a side: FS_SFILL and FS_INTERP skip their mask reads elsewhere (most
+ * of a moving world), the same pixels for less */
+static const char *FS_SCELL =
+    "precision highp float;\n"
+    "uniform sampler2D sm; uniform vec2 spx; uniform float d;\n"
+    "void main() { vec2 o = floor(gl_FragCoord.xy) * 4.0 * d + 0.5 * d; float m = 0.0;\n"
+    "  for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) m = max(m, texture2D(sm, (o + d * vec2(float(x), float(y))) * spx).r);\n"
+    "  gl_FragColor = vec4(step(0.02, m)); }\n";
+#define NEAR "uniform sampler2D cm; uniform vec2 cs;\nbool near() { return texture2D(cm, uv * cs).r > 0.02; }\n"
+
 /* the static mask's holes filled, once per pair at the output size: a pixel about the same in a and b (a flat bar, a glyph's inside, a stroke over
  * a bright sky the patch test cannot tell from the world) with marked pixels on both sides (left and right, or above and below, within 12 pixels) */
 static const char *FS_SFILL =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
     "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D sm; uniform sampler2D gk; uniform vec2 px; varying vec2 uv;\n"
-    ENC
+    ENC NEAR
     "const float FE = 0.04;\n"
     "float side(vec2 o) { float m = 0.0; for (int i = 1; i <= 6; i++) m = max(m, texture2D(sm, uv + float(i) * 2.0 * o).r); return m; }\n"
     "void main() { float m = texture2D(sm, uv).r;\n"
-    "  if (m < 0.5) { float kg = 1.0 + 8.0 * dec(texture2D(gk, vec2(0.5)).xy);\n"
+    "  if (m < 0.5 && near()) { float kg = 1.0 + 8.0 * dec(texture2D(gk, vec2(0.5)).xy);\n"
     "    float e = dot(abs(kg * texture2D(texA, uv).rgb - texture2D(texB, uv).rgb), vec3(0.299, 0.587, 0.114));\n"
     "    if (e < FE) { vec2 hx = vec2(px.x, 0.0), hy = vec2(0.0, px.y);\n"
     "      float f = side(hx), v = side(hy); if (f > 0.3) f = min(f, side(-hx)); if (v > 0.3) v = min(v, side(-hy)); f = max(f, v);\n"  /* a side of 0.3 or less fills nothing: the other one is not read */
@@ -395,7 +408,7 @@ static const char *FS_INTERP =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
     "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D mv; uniform vec2 msz; uniform float t; uniform float ag; uniform sampler2D sm; uniform sampler2D gk; uniform sampler2D gmv; uniform sampler2D oc; uniform vec2 opx; varying vec2 uv; float kg;\n"
-    ENC GLOB
+    ENC GLOB NEAR
     "const float LO = 0.06; const float HI = 0.25; const float EM = 20.0; const float SS = 0.3; const float LQ = 0.0025;\n"  /* SS: a sample on the mask (translucent text is marked only partly) */
     "vec2 at(vec2 c) { vec4 e = texture2D(mv, (c + 0.5) / msz); return vec2(dec(e.xy), dec(e.zw)); }\n"
     "float miss2(vec2 d) { vec2 pa = uv - t * d, pb = uv + (1.0 - t) * d; if (any(greaterThan(abs(pa - 0.5), vec2(0.5))) != any(greaterThan(abs(pb - 0.5), vec2(0.5)))) return 0.12;\n"  /* one sample outside: not verifiable, below a clear miss */
@@ -455,8 +468,8 @@ static const char *FS_INTERP =
     "      if (s > 0.5) { d = vec2(dec(e.xy), dec(e.zw)); w = (s < 1.5 ? texture2D(texA, uv - t * d).rgb : texture2D(texB, uv + (1.0 - t) * d).rgb / kg) * mix(1.0, kg, t); a = w; b = w; dw = 0.0; } }\n"
     "  }\n"
     "  if (dot(d, d) == 0.0) { gl_FragColor = vec4(w, 1.0); return; }\n"  /* no motion: the same reads */
-    "  vec2 q = 0.5 * opx; float r = max(max(texture2D(sm, uv + q).r, texture2D(sm, uv - q).r), max(texture2D(sm, uv + vec2(q.x, -q.y)).r, texture2D(sm, uv + vec2(-q.x, q.y)).r));\n"
-    "  r = max(r, texture2D(sm, uv).r); float st = max(smoothstep(0.1, 0.5, r), hide);\n"  /* static here or 1 pixel round (each diagonal tap covers 2 x 2, a 1-pixel
+    "  float r = 0.0; if (near()) { vec2 q = 0.5 * opx; r = max(max(texture2D(sm, uv + q).r, texture2D(sm, uv - q).r), max(texture2D(sm, uv + vec2(q.x, -q.y)).r, texture2D(sm, uv + vec2(-q.x, q.y)).r)); r = max(r, texture2D(sm, uv).r); }\n"
+    "  float st = max(smoothstep(0.1, 0.5, r), hide);\n"  /* static here or 1 pixel round (each diagonal tap covers 2 x 2, a 1-pixel
                                                                                            * stroke reads a quarter in it: the pixel's own tap too): the layer, also on a HUD's anti-aliased edge */
     "  if (st == 0.0 && dw < 0.1) { gl_FragColor = vec4(w, 1.0); return; }\n"  /* below 0.1 every fallback weight below is 0: no fallback reads (most pixels) */
     "  vec3 a0 = texture2D(texA, uv).rgb, b0 = texture2D(texB, uv).rgb;\n"
