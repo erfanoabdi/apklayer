@@ -424,6 +424,7 @@ int runHub(const Layout& l, const Instance& inst) {
     const std::string lockPath = join(inst.stateDir, "hub.lock");
     int lock = open(lockPath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
     NativeEnv ne = nativeEnv(l, inst);
+    ne.env.erase("APKLAYER_WINDOW_OPEN");  // an app the hub starts reads the setting as it is then (cli/config.cpp), not as it was at the hub's start
     // the always-on unit's hub is the instance's (cli/autostart.cpp): were it to return beside another launcher's hub, systemd would count the
     // unit done and its ExecStopPost stop would end the instance. That launcher (one an app of the previous stack started during a restart) ends instead.
     bool unit = currentUnit() == "apklayer-instance@" + inst.id + ".service";

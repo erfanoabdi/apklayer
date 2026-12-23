@@ -449,6 +449,10 @@ run = ["python3 -u tests/vm/window-geometry.py"]
 needs = ["com.android.test.uibench"]
 run = ["python3 -u tests/vm/fullscreen.py", "python3 -u tests/vm/fullscreen.py --mobile", "python3 -u tests/vm/fullscreen-key.py"]
 
+[window-open]  # how a window opens (`apklayer config` window-open: normal, maximized, fullscreen): the shell and the display client alone under a headless KWin of its own
+optional = true
+run = ["python3 -u tests/vm/window-open.py"]
+
 [render-scale]  # the per-app render scale of a fullscreen game (APKLAYER_RENDER_SCALE, settings render-scale[.<package>])
 needs = ["com.android.test.uibench"]
 run = ["python3 -u tests/vm/render-scale.py"]
