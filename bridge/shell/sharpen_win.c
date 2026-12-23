@@ -208,6 +208,7 @@ static void job_post(struct swin *sw, int buf, int nocap, int ow, int oh, float 
  * Returns 0, -1 when the slot has no dmabuf (the slot is released). Shared by the filter's present (commit_slot) and the frame-generation present. */
 static int attach_slot(struct window *w, struct swin *sw, int slot, int fresh, int ow, int oh)
 {
+    sharpen_win_trim(w);  /* first: a slot made again for a picture that was dropped (a resize) still has the old buffer's wl_buffer */
     if (fresh || !sw->wl[slot]) {
         struct sharpen_out o;
         if (sharpen_slot_info(sw->s, slot, &o) < 0) { sharpen_slot_release(sw->s, slot); return -1; }
@@ -230,11 +231,10 @@ static int attach_slot(struct window *w, struct swin *sw, int slot, int fresh, i
     wl_surface_attach(w->surface, sw->wl[slot], 0, 0);
     surface_damage(w->surface, 0, 0, ow, oh);
     wl_surface_commit(w->surface);
-    sharpen_win_trim(w);
     return 0;
 }
 
-/* the wl_buffers of slots whose memory was given back (the compositor's import holds it until then) */
+/* the wl_buffers of slots whose buffer was given back or made again (the compositor's import holds its memory until then) */
 void sharpen_win_trim(struct window *w)
 {
     struct swin *sw = w->sharp;
