@@ -240,6 +240,7 @@ public class ShadowHostPackageManager extends ShadowApplicationPackageManager {
     @Implementation
     protected android.content.pm.ApplicationInfo getApplicationInfo(String packageName, int flags) throws PackageManager.NameNotFoundException {
         android.content.pm.ApplicationInfo info;
+        if (packageName == null) throw new PackageManager.NameNotFoundException();  // as the package service (Settings' app page: an app with no installer)
         try { info = super.getApplicationInfo(packageName, flags); }
         catch (PackageManager.NameNotFoundException unknown) { if (!registerInstalled(packageName)) throw unknown; info = super.getApplicationInfo(packageName, flags); }
         installedPaths(info);

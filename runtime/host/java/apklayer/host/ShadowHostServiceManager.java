@@ -26,6 +26,10 @@ public class ShadowHostServiceManager extends ShadowServiceManager {
         addBinderService(binderServices, "network_management", android.os.INetworkManagementService.class);
         addBinderService(binderServices, "lock_settings", com.android.internal.widget.ILockSettings.class);
         addBinderService(binderServices, "print", android.print.IPrintManager.class);  // PrintManager exists; its jobs are ShadowHostPrintManager's
+        addBinderService(binderServices, "system_update", android.os.ISystemUpdateManager.class);  // Settings' System page
+        addBinderService(binderServices, "deviceidle", android.os.IDeviceIdleController.class);  // Settings' app page: battery optimisation
+        addBinderService(binderServices, "app_hibernation", android.apphibernation.IAppHibernationService.class);
+        addBinderService(binderServices, "task_continuity", android.companion.datatransfer.continuity.ITaskContinuityManager.class);
         addBinderService(binderServices, "device_state", android.hardware.devicestate.IDeviceStateManager.class);  // the tree's SystemUI: DeviceStateManager
     }
 
@@ -68,7 +72,7 @@ public class ShadowHostServiceManager extends ShadowServiceManager {
         try {
             Object entry = binderServices.get(name);
             String type = entry == null ? null : String.valueOf((Object) ReflectionHelpers.getField(entry, "binderType"));
-            if ("NULL_PROXY".equals(type) || "DEEP_PROXY".equals(type)) {
+            if ("NULL_PROXY".equals(type) || "DEEP_PROXY".equals(type) || "DELEGATING_PROXY".equals(type)) {  // delegating: media_router, whose delegate leaves methods at null
                 String descriptor = binder.getInterfaceDescriptor();
                 IInterface fake = binder.queryLocalInterface(descriptor);
                 if (fake != null && binder instanceof android.os.Binder) ((android.os.Binder) binder).attachInterface(wrap(name, fake), descriptor);
@@ -103,14 +107,25 @@ public class ShadowHostServiceManager extends ShadowServiceManager {
                 return org.robolectric.RuntimeEnvironment.getApplication().getResources().getConfiguration().densityDpi;
             // an app's own link handling (Settings' "Open by default"): its web hosts, none verified
             if ("domain_verification".equals(name) && method.getName().equals("getDomainVerificationUserState")) return HostDomainVerification.userState((String) args[0], (Integer) args[1]);
-            // the packages with a verification request pending: none, and a list, not the fake's null (Play services' DomainVerificationModuleInitIntentOperation iterates it, and ended its process)
-            if ("domain_verification".equals(name) && method.getName().equals("queryValidVerificationPackageNames")) return new java.util.ArrayList<String>();
+            // no screen lock set: CREDENTIAL_TYPE_NONE; the fake's 0 is no type at all (Settings' Security page threw on it)
+            if ("lock_settings".equals(name) && method.getName().equals("getCredentialType")) return -1;
             // tethering answers through a listener, and TetheringManager waits for it (ConditionVariable.block(60 s) on the app's clock, which stands
             // while the main thread waits): Play services' main thread hung in isTetheringSupported, its providers with it, and the hub's binder threads
             // that asked them; nothing started any more. A device without tethering answers TETHER_ERROR_UNSUPPORTED (3).
             if (args != null) for (Object arg : args) if (arg instanceof android.net.IIntResultListener listener) listener.onResult(3);
             try {
-                return method.invoke(fake, args);
+                Object answer = method.invoke(fake, args);
+                if (answer != null) return answer;
+                if (method.getReturnType() == android.media.RoutingSessionInfo.class)  // the device's own route, which Settings' Sound page reads
+                    return new android.media.RoutingSessionInfo.Builder("SYSTEM_SESSION", args != null && args.length > 0 && args[0] instanceof String caller ? caller : "android")
+                            .addSelectedRoute("DEVICE_ROUTE").setSystemSession(true).build();
+                if (method.getName().equals("retrieveSystemUpdateInfo")) return new android.os.Bundle();  // no update known
+                if (method.getName().equals("getZenModeConfig")) return new android.service.notification.ZenModeConfig();  // Settings reads its manual rule
+                if (method.getReturnType() == java.util.Map.class) return new java.util.HashMap<>();  // MediaRouter2 iterates the router's system routes
+                // a list is empty, not the fake's null: Play services ended iterating domain_verification's pending packages, Settings' Notifications page
+                // (getConversations) and Sound page (getAudioProductStrategies) theirs
+                if (method.getReturnType() == java.util.List.class) return new java.util.ArrayList<>();
+                return method.getReturnType() == android.content.pm.ParceledListSlice.class ? android.content.pm.ParceledListSlice.emptyList() : null;
             } catch (InvocationTargetException e) {
                 throw e.getCause();
             }
