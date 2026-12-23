@@ -239,9 +239,8 @@ struct window {
     int32_t pending_damage[4];
     struct swin *sharp;         /* the upscale pass of this window (sharpen_win.c), NULL until a frame asks for it */
     struct fgwin *fg;           /* the frame-generation scheduler of this window (framegen.c), NULL until APKLAYER_FRAMEGEN engages it */
-    int filter;                 /* the app wants the render filter (DMABUF_FRAME flags word, bit 0) */
-    int neural;                 /* ... as the neural upscaler (bit 18) */
-    int fast;                   /* ... as the one-pass SGSR 1 filter, render-filter fast (bit 19) */
+    int filter;                 /* the app wants the render filter (DMABUF_FRAME flags word, bit 0): SGSR 1 */
+    int neural;                 /* ... or the neural upscaler (bit 18) */
     int fg_said;                /* the framegen value the app's refresh rate was last told for (client.c: a change re-sends the rate, vsync.c) */
     int framegen;               /* the app's frame-generation multiplier (DMABUF_FRAME flags bits 14-16: 0 off, else 2, 4 or 6); APKLAYER_FRAMEGEN overrides it (framegen.c) */
     int plain_buf;              /* the app buffer on screen as it is (dmabuf.c), -1: none: the filter shows it again once the pass is ready */
@@ -442,7 +441,7 @@ void sharpen_win_ep_del(int fd);
 int fgwin_want(const struct window *w);       /* frame generation is asked for on this window (the setting or APKLAYER_FRAMEGEN) */
 int fgwin_set(const struct window *w);        /* the window's framegen setting is on (whatever its state: paused, latched off) */
 int fgwin_frame(struct window *w, int buf);   /* 1 = framegen owns this frame, 0 = fall back to the plain present */
-int fgwin_upscales(const struct window *w);   /* the render filter runs after frame generation, on each picture at the game's size (1 fast, 2 FSR 1's EASU + RCAS), 0 before it */
+int fgwin_upscales(const struct window *w);   /* the render filter runs after frame generation, on each picture at the game's size (1), or before it (0) */
 int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh);  /* the render filter's picture in output slot `slot`: 1 = framegen keeps it (and shows it) */
 void fgwin_forget(struct window *w, int buf); /* an app buffer was dropped: clear retention, abort a cycle that used it */
 void fgwin_poll(struct window *w);            /* main loop: commit the tween in flight when its fence signals */

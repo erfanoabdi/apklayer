@@ -1,6 +1,6 @@
 /* Frame generation's GPU side (apklayer patch; split out of sharpen.c): the in-between picture of two app buffers or two filtered pictures (output slots)
  * at t, by ZeroFG (sharpen_zfg.h) where it runs, else our motion pass (sharpen_flow.c), else a plain blend; and (framegen_up_render_async) the same at the
- * app buffers' own size with the render filter upscaling it after (render-filter fast's one pass, or EASU + RCAS), so the motion estimate and the picture
+ * app buffers' own size with the render filter upscaling it after (SGSR 1's one pass), so the motion estimate and the picture
  * cost the game's pixels and not the window's (mp100's Vega 8, Endfield at 1376x576 in 3440x1440: framegen over the filter's window-sized pictures took the
  * GPU to 99 % and the game to 17 fps; CHANGELOG 2026-12-12). The scheduler is framegen.c. */
 #define _GNU_SOURCE
@@ -225,7 +225,7 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
 
 
 /* Frame generation (apklayer patch): a straight blend mix(in[a], in[b], t) into an output slot, t clamped to 0..1 (0 = a, 1 = b). A single fullscreen-triangle
- * pass with FS_MIX, modelled on render_impl's shrink branch (no FSR/AA/temporal/neural/budget).  Returns the same
+ * pass with FS_MIX, modelled on render_impl's shrink branch (no filter/AA/neural/budget).  Returns the same
  * 0/-1/-2 contract as render_impl. */
 static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int src_slots)
 {
@@ -383,17 +383,16 @@ int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int ow
     *fence = -1;
     return framegen_async(s, a, b, t, ow, oh, slot, fresh, fence, 1);
 }
-/* The render filter on frame generation's picture (or a real frame) at the game's size, into output slot o (ow x oh): kind 1 render-filter fast (FS_FAST,
- * one pass), kind 2 FSR 1's EASU into the intermediate picture, then RCAS (no CMAA2, no temporal pass: its history must hold real frames only). The source
- * is an app buffer (external) or gmid (2D), sampled as the filter samples the app's buffer (bilinear, clamped): the same pixels as filtering a frame. */
-static void up_pass(struct sharpen *s, int kind, GLenum tgt, GLuint tex, int sw, int sh, struct slot *o, int ow, int oh, float sharp)
+/* SGSR 1 on frame generation's picture (or a real frame) at the game's size, into output slot o (ow x oh). The source is an app buffer (external) or gmid (2D),
+ * sampled as the filter samples the app's buffer (bilinear, clamped): the same pixels as filtering a frame. */
+static void up_pass(struct sharpen *s, GLenum tgt, GLuint tex, int sw, int sh, struct slot *o, int ow, int oh, float sharp)
 {
-    GLuint prog = kind == 1 ? (tgt == GL_TEXTURE_2D ? (s->fast31_prog ? s->fast31_prog : s->fast2d_prog) : s->fast_prog) : (tgt == GL_TEXTURE_2D ? s->up2d_prog : s->up_prog);
+    GLuint prog = tgt != GL_TEXTURE_2D ? s->fast_prog : s->fast31_prog ? s->fast31_prog : s->fast2d_prog;
     glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
     glDisable(GL_BLEND);
-    glBindFramebuffer(GL_FRAMEBUFFER, kind == 1 ? o->fbo : sh_mid_ensure(s, ow, oh));
+    glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
     sh_discard(s);
     glViewport(0, 0, ow, oh);
     glUseProgram(prog);
@@ -407,16 +406,7 @@ static void up_pass(struct sharpen *s, int kind, GLenum tgt, GLuint tex, int sw,
     }
     glUniform1i(glGetUniformLocation(prog, "tex"), 0);
     glUniform2f(glGetUniformLocation(prog, "src"), (float)sw, (float)sh);
-    if (kind == 1) glUniform1f(glGetUniformLocation(prog, "sharp"), sh_sgsr_sharpness(sharp));
-    else glUniform1f(glGetUniformLocation(prog, "down"), 0.0f);
-    sh_draw();
-    if (kind == 1) return;
-    glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);  /* RCAS, as render_impl's pass 2 without the temporal pass */
-    glUseProgram(s->cas_prog);
-    glBindTexture(GL_TEXTURE_2D, s->mid_tex);
-    glUniform1i(glGetUniformLocation(s->cas_prog, "tex"), 0);
-    glUniform2f(glGetUniformLocation(s->cas_prog, "px"), 1.0f / (float)ow, 1.0f / (float)oh);
-    glUniform1f(glGetUniformLocation(s->cas_prog, "sharp"), sharp);
+    glUniform1f(glGetUniformLocation(prog, "sharp"), sh_sgsr_sharpness(sharp));
     sh_draw();
 }
 
@@ -432,10 +422,10 @@ static void gl_wait_fence(struct sharpen *s)
 }
 
 /* framegen_up_render_async's work, the context current: 0 with the slot, -1, -2 (all output slots held), -3 (ZeroFG's contexts full) */
-static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int kind, float sharp, int *slot, int *fresh)
+static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, float sharp, int *slot, int *fresh)
 {
     if (!s || !s->ready || a < 0 || a >= BUFS || b < 0 || b >= BUFS || !s->in[a].image || !s->in[b].image || ow <= 0 || oh <= 0 || !s->mix_prog) return -1;
-    if (kind == 1 ? !s->fast_prog || !s->fast2d_prog : kind != 2 || !s->up_prog || !s->up2d_prog || !s->cas_prog) return -1;
+    if (!s->fast_prog || !s->fast2d_prog) return -1;
     int gw = s->in[a].w, gh = s->in[a].h;
     if (s->in[b].w != gw || s->in[b].h != gh) return -1;
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
@@ -445,8 +435,8 @@ static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int
     sharp = sharp < 0 ? 0 : sharp > 1 ? 1 : sharp;
     if (a == b || t <= 0.0f || t >= 1.0f) {  /* a real frame: the filter on the app's buffer itself, as the filter alone draws it */
         if (!s->fg_untimed) gt_begin(&s->up_time);
-        int buf = t <= 0.0f && a != b ? a : b, plain = kind == 1 && sh_fast_bind(s, buf) != s->fast_prog;
-        up_pass(s, kind, plain ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES, plain ? s->in[buf].tex2d : s->in[buf].tex, gw, gh, o, ow, oh, sharp);
+        int buf = t <= 0.0f && a != b ? a : b, plain = sh_fast_bind(s, buf) != s->fast_prog;
+        up_pass(s, plain ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES, plain ? s->in[buf].tex2d : s->in[buf].tex, gw, gh, o, ow, oh, sharp);
         gt_stop(&s->up_time);
     } else {
         int fresh_g = !s->gmid.bo || s->gmid.w != gw || s->gmid.h != gh;
@@ -459,7 +449,7 @@ static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int
         gl_wait_fence(s);
         if (fresh_g) glFinish();  /* as zmid's first read (zfg_impl): ZeroFG may have written gmid itself */
         if (!s->fg_untimed) gt_begin(&s->up_time);
-        up_pass(s, kind, GL_TEXTURE_2D, s->gmid.tex, gw, gh, o, ow, oh, sharp);  /* gmid is written again only after this read: GL keeps the order, ZeroFG waits (fg_chain) */
+        up_pass(s, GL_TEXTURE_2D, s->gmid.tex, gw, gh, o, ow, oh, sharp);  /* gmid is written again only after this read: GL keeps the order, ZeroFG waits (fg_chain) */
         gt_stop(&s->up_time);
     }
     sh_gpu_end(s);  /* waited for, or s->fence for the async caller */
@@ -473,7 +463,7 @@ static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int
     return 0;
 }
 
-int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int kind, float sharp, int *slot, int *fresh, int *fence)
+int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, float sharp, int *slot, int *fresh, int *fence)
 {
     int rc = -1;
     *fence = -1;
@@ -481,7 +471,7 @@ int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int ow, i
     pthread_mutex_lock(&s->lock);
     s->async = 1;
     s->fence = -1;
-    LOCKED(s, rc = up_impl(s, a, b, t, ow, oh, kind, sharp, slot, fresh));
+    LOCKED(s, rc = up_impl(s, a, b, t, ow, oh, sharp, slot, fresh));
     s->async = 0;
     if (rc == 0) *fence = s->fence;
     else if (s->fence >= 0) close(s->fence);

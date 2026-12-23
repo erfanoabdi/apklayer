@@ -105,7 +105,7 @@ void framegen_set_timed(struct sharpen *s, int on) { (void)s; (void)on; }
 double framegen_gpu_us(struct sharpen *s) { (void)s; return 500; }
 void sharpen_render_done(struct sharpen *s) { (void)s; }
 void sharpen_slot_release(struct sharpen *s, int slot) { (void)s; if (slot >= 0 && slot != shown_slot) { slot_used[slot] = 0; if (slot_new[slot]) { nunshown++; waste_ms += slot_ms[slot]; slot_new[slot] = 0; } } }
-int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int kind, float sh, int *slot, int *fresh, int *fence) { (void)s; (void)ow; (void)oh; (void)kind; (void)sh; return draw(a, b, t, slot, fresh, fence); }
+int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, float sh, int *slot, int *fresh, int *fence) { (void)s; (void)ow; (void)oh; (void)sh; return draw(a, b, t, slot, fresh, fence); }
 int sharpen_gave_up(struct sharpen *s, int ow, int oh) { (void)s; (void)ow; (void)oh; return 0; }
 float sharpen_win_sharpness(const struct window *w) { (void)w; return 0.87f; }
 int sharpen_slots_free(struct sharpen *s) { (void)s; int n = 0; for (int i = 0; i < 16; i++) n += !slot_used[i]; return n; }

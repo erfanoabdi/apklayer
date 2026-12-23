@@ -1,8 +1,6 @@
-/* The cheap render filter (`render-filter fast`, apklayer patch): ONE pass from the app's buffer into the output dmabuf, no intermediate picture, no
- * anti-aliasing and no temporal pass (sharpen.c, render_impl). For weak GPUs, where FSR 1's chain (EASU,
- * RCAS, CMAA2, the temporal pass) costs the game frames (AMD Vega 8 at Endfield's 1088x680 -> 1663x1039: FSR 1 ~4.5 ms vs one pass ~0.8 ms, CHANGELOG
- * 2026-12-12). Frame generation upscales its in-between picture with the same shader read as a GL_TEXTURE_2D (fast2d_prog, program_2d; sharpen_fg.c),
- * so it is a peer of FSR 1's EASU+RCAS upscale (sharpen_fg.c kind 2) on the frame-generation path too.
+/* The render filter (`render-filter sgsr1`, apklayer patch): ONE pass from the app's buffer into the output dmabuf, no intermediate picture, no
+ * anti-aliasing and no temporal pass, so nothing of an earlier frame can ghost (sharpen.c, render_impl). Frame generation upscales its in-between picture
+ * with the same shader read as a GL_TEXTURE_2D (fast2d_prog, program_2d; sharpen_fg.c).
  *
  * This is Snapdragon Game Super Resolution 1 (Qualcomm, BSD-3-Clause, sgsr1_shader_mobile.frag, RGBA mode, github.com/SnapdragonStudios/snapdragon-gsr)
  * with its own numbers: the green edge vote against 8/255, the 12-tap fastLanczos2 kernel, EdgeSharpness 2.0, green kept inside its four nearest, the

@@ -22,7 +22,7 @@ static const char *const KNAME[4] = { "K_EDGES", "K_ARGS", "K_CAND", "K_APPLY" }
 struct cmaa {
     GLuint (*prog)(const char *fs);
     GLuint edges, args, cand, apply;          /* the compute programs (the per level numbers are uniforms) */
-    GLuint blit_ext, blit_2d;
+    GLuint blit_2d;
     GLuint ssbo[6];                           /* control, candidates, blend locations, blend items, indirect arguments */
     GLuint edge_tex, work_tex, work_fbo;
     int w, h;
@@ -76,13 +76,12 @@ struct cmaa *cmaa_create(GLuint (*prog)(const char *fs))
     c->barrier = (void *)eglGetProcAddress("glMemoryBarrier");
     c->tex_storage = (void *)eglGetProcAddress("glTexStorage2D");
     c->bind_base = (void *)eglGetProcAddress("glBindBufferBase");
-    c->blit_ext = prog("#extension GL_OES_EGL_image_external : require\nprecision mediump float; uniform samplerExternalOES tex; varying vec2 uv; void main() { gl_FragColor = vec4(texture2D(tex, uv).rgb, 1.0); }");
     c->blit_2d = prog("precision mediump float; uniform sampler2D tex; varying vec2 uv; void main() { gl_FragColor = vec4(texture2D(tex, uv).rgb, 1.0); }");
     c->args = compute_program(K_ARGS);
     c->cand = compute_program(K_CAND);
     c->apply = compute_program(K_APPLY);
     c->edges = compute_program(K_EDGES);  /* a shader that does not build here is found at start, not at the first frame */
-    if (!c->dispatch || !c->dispatch_indirect || !c->bind_image || !c->barrier || !c->tex_storage || !c->bind_base || !c->blit_ext || !c->blit_2d || !c->args || !c->cand || !c->apply || !c->edges) {
+    if (!c->dispatch || !c->dispatch_indirect || !c->bind_image || !c->barrier || !c->tex_storage || !c->bind_base || !c->blit_2d || !c->args || !c->cand || !c->apply || !c->edges) {
         free(c);
         return NULL;
     }
@@ -141,13 +140,13 @@ static int ensure(struct cmaa *c, int w, int h)
     return 1;
 }
 
-static void blit(GLuint p, GLenum target, GLuint tex, GLuint fbo, int w, int h, GLuint vbo)
+static void blit(GLuint p, GLuint tex, GLuint fbo, int w, int h, GLuint vbo)
 {
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glViewport(0, 0, w, h);
     glUseProgram(p);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(target, tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
     glUniform1i(glGetUniformLocation(p, "tex"), 0);
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glEnableVertexAttribArray(0);
@@ -174,12 +173,12 @@ static int runs(float ratio)
     return n < 1 ? 1 : n > 4 ? 4 : n;
 }
 
-int cmaa_run(struct cmaa *c, int ext, GLuint src, int w, int h, float ratio, GLuint dst, GLuint vbo)
+int cmaa_run(struct cmaa *c, GLuint src, int w, int h, float ratio, GLuint dst, GLuint vbo)
 {
     if (!c || w < 4 || h < 4 || !ensure(c, w, h)) return -1;
     float t[2] = { TH, COLOR_K };
     glDisable(GL_BLEND);
-    blit(ext ? c->blit_ext : c->blit_2d, ext ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D, src, c->work_fbo, w, h, vbo);
+    blit(c->blit_2d, src, c->work_fbo, w, h, vbo);
     for (int i = 0; i < 6; i++) c->bind_base(GL_SHADER_STORAGE_BUFFER, (GLuint)i, c->ssbo[i]);
     c->bind_image(0, c->edge_tex, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
     c->bind_image(2, c->work_tex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
@@ -208,7 +207,7 @@ int cmaa_run(struct cmaa *c, int ext, GLuint src, int w, int h, float ratio, GLu
         c->barrier(all);
     }
     glUseProgram(0);
-    blit(c->blit_2d, GL_TEXTURE_2D, c->work_tex, dst, w, h, vbo);
+    blit(c->blit_2d, c->work_tex, dst, w, h, vbo);
     return glGetError() == GL_NO_ERROR ? 0 : -1;
 }
 

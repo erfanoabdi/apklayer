@@ -314,7 +314,7 @@ static int draw_one(struct fgwin *fg, const struct pick *p, long long idx)
     int timed = fgc_debug() && !fg->gpu_fence_only && (fg->gpu_us <= 0 || fg->tick % FG_TIMED == 0);  /* all until the first result */
     framegen_set_timed(s, timed);
     int rc = fg->slots ? framegen_slots_render_async(s, p->a, p->b, t, fg->ow, fg->oh, &slot, &fresh, &fence)
-           : fg->up ? framegen_up_render_async(s, p->a, p->b, t, fg->uw, fg->uh, fg->up, fg->up_sharp, &slot, &fresh, &fence)
+           : fg->up ? framegen_up_render_async(s, p->a, p->b, t, fg->uw, fg->uh, fg->up_sharp, &slot, &fresh, &fence)
                     : framegen_render_async(s, p->a, p->b, t, fg->ow, fg->oh, &slot, &fresh, &fence);
     if (rc == -3) return 1;                                /* the neural pass holds the GPU context: drawn at a later refresh */
     if (rc == -2 && (fg->nq || fg->nz)) return 1;          /* the ring is with our own queue: enough drawn ahead for now */
@@ -515,18 +515,12 @@ int fgwin_want(const struct window *w) { return want_n(w) >= 2 && !fg_global_off
 
 /* Frame generation at the game's size (2026-12-12): with a render filter on, the pictures are drawn at the app's buffer size (the raw path) and the filter
  * upscales each one after (framegen_up_render_async), instead of framegen working on the filter's window-sized pictures (mp100, Endfield 1376x576 in
- * 3440x1440: GPU 99 %, the game 43 -> 17 fps). render-filter fast (the setting or APKLAYER_SHARPEN_FAST=1) by default; FSR 1 keeps its chain (CMAA2,
- * temporal pass) before framegen unless APKLAYER_FRAMEGEN_AT_GAME_SIZE=2 (EASU + RCAS on each picture), neural keeps it too. =0: as before for all. */
+ * 3440x1440: GPU 99 %, the game 43 -> 17 fps). The neural upscaler still runs before framegen; so does SGSR 1 with APKLAYER_FRAMEGEN_AT_GAME_SIZE=0. */
 int fgwin_upscales(const struct window *w)
 {
-    static int mode = -1, env_fast;
-    if (mode < 0) {
-        const char *e = getenv("APKLAYER_FRAMEGEN_AT_GAME_SIZE"), *f = getenv("APKLAYER_SHARPEN_FAST");
-        mode = e && *e ? atoi(e) : 1;
-        env_fast = f && !strcmp(f, "1");
-    }
-    if (mode <= 0 || !w->filter || w->neural || !fgwin_want(w)) return 0;
-    return w->fast || env_fast ? 1 : mode >= 2 ? 2 : 0;
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_AT_GAME_SIZE"); on = !(e && *e && atoi(e) <= 0); }
+    return on && w->filter && !w->neural && fgwin_want(w);
 }
 int fgwin_set(const struct window *w) { return want_n(w) >= 2; }  /* the setting alone (vsync.c: the app's vsync uncapped for the app's whole run) */
 
@@ -620,7 +614,7 @@ int fgwin_frame(struct window *w, int buf)
     }
     if (ow != fg->ow || oh != fg->oh || up != fg->up || (up && (uw != fg->uw || uh != fg->uh))) {  /* a new size: no blend across it */
         release_all(fg, buf); fg->ow = ow; fg->oh = oh;
-        if (up != fg->up) fprintf(stderr, "[shell] %s: frame generation at %dx%d%s\n", w->title, ow, oh, up == 1 ? ", the fast upscaler after it" : up == 2 ? ", FSR 1 (EASU + RCAS) after it" : "");
+        if (up != fg->up) fprintf(stderr, "[shell] %s: frame generation at %dx%d%s\n", w->title, ow, oh, up ? ", SGSR 1 after it" : "");
         fg->up = up; fg->uw = uw; fg->uh = uh;
     }
     fg->up_sharp = sharpen_win_sharpness(w);

@@ -335,7 +335,7 @@ int nn_run(struct nn *c, int snap, GLuint dst, int ow, int oh, GLuint vbo)
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, sntex);
     glUniform1i(glGetUniformLocation(c->shuffle, "lin"), 1);
-    { const char *e = getenv("APKLAYER_NN_CLAMP"); glUniform1f(glGetUniformLocation(c->shuffle, "cm"), e ? (float)atof(e) : 0.0f); }  /* the margin of the clamp to the source 3x3 min/max (0: hard, as FSR 1's own clamp); a negative value turns it off (test knob) */
+    { const char *e = getenv("APKLAYER_NN_CLAMP"); glUniform1f(glGetUniformLocation(c->shuffle, "cm"), e ? (float)atof(e) : 0.0f); }  /* the margin of the clamp to the source 3x3 min/max (0: hard); a negative value turns it off (test knob) */
     glActiveTexture(GL_TEXTURE0);
     c->bind_image(1, c->out2x, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
     c->dispatch((2 * w + 7) / 8, (2 * h + 7) / 8, 1);

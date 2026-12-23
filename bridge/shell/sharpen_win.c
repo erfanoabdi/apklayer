@@ -55,7 +55,7 @@ struct swin {
     int snap_wait, snap_retry, swow, swoh;  /* a captured frame waits for a free output buffer (all are with the compositor); retry: a slot was freed while a job ran */
     float jsh;
     int queued;                     /* the newest frame that arrived while a job ran or a frame was in flight (-1: none) */
-    /* the FSR frame in flight (apklayer patch): submitted on the main thread, committed when its fence signals (sharpen_win_poll), never waited for */
+    /* the filtered frame in flight (apklayer patch): submitted on the main thread, committed when its fence signals (sharpen_win_poll), never waited for */
     int fence_fd, f_buf, f_slot, f_fresh, f_ow, f_oh, f_keep, f_dead;
     long long f_ms;
 };
@@ -205,7 +205,7 @@ static void job_post(struct swin *sw, int buf, int nocap, int ow, int oh, float 
 }
 
 /* attach output slot `slot` to the window surface and commit (no app-buffer give-back): its wl_buffer is built and cached on the first use of the slot.
- * Returns 0, -1 when the slot has no dmabuf (the slot is released). Shared by the FSR present (commit_slot) and the frame-generation present. */
+ * Returns 0, -1 when the slot has no dmabuf (the slot is released). Shared by the filter's present (commit_slot) and the frame-generation present. */
 static int attach_slot(struct window *w, struct swin *sw, int slot, int fresh, int ow, int oh)
 {
     if (fresh || !sw->wl[slot]) {
@@ -431,7 +431,7 @@ int sharpen_win_timeout(void)
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && windows[i].sharp && ((struct swin *)windows[i].sharp)->wstate != 0 && wake_fd < 0) return 2;  /* a render thread job is in flight: look again soon (with the eventfd it wakes the loop itself) */
     for (int i = 0; i < MAX_WINDOWS; i++)
-        if (windows[i].client) {  /* the fence wakes the loop; 1000 is the hung-GPU watchdog (FSR and framegen), less: framegen's next picture */
+        if (windows[i].client) {  /* the fence wakes the loop; 1000 is the hung-GPU watchdog (the filter and framegen), less: framegen's next picture */
             int f = windows[i].sharp && ((struct swin *)windows[i].sharp)->fence_fd >= 0 ? 1000 : -1, g = fgwin_timeout(&windows[i]);
             if (f < 0 || (g >= 0 && g < f)) f = g;
             if (f >= 0 && (ms < 0 || f < ms)) ms = f;
@@ -458,7 +458,7 @@ int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh)
     return 0;
 }
 
-/* the sharpness: FSR 1's RCAS constant exp2(-stops) of the app's render-sharpness: off 0 (no sharpening), low 1 stop (0.5), medium 0.2 stops (0.87, the reference's default), high 0 stops (1, the sharpest the reference allows) */
+/* the app's render-sharpness as RCAS's constant exp2(-stops): off 0 (no sharpening), low 1 stop (0.5), medium 0.2 stops (0.87), high 0 stops (1); SGSR 1 maps it to its own (sh_sgsr_sharpness) */
 float sharpen_win_sharpness(const struct window *w)
 {
     static const float lvl[5] = { 0.8706f, 0.0f, 0.5f, 0.8706f, 1.0f };
@@ -546,7 +546,7 @@ int sharpen_win_show(struct window *w, int buf)
         sw->pending = -1;
     }
     float sh = sharpen_win_sharpness(w);
-    if (w->neural && worker_start(sw) == 0) {  /* the neural pass: off the main thread. The pass itself falls back to FSR 1 where the network is unavailable. */
+    if (w->neural && worker_start(sw) == 0) {  /* the neural pass: off the main thread. The pass itself falls back to SGSR 1 where the network is unavailable. */
         sharpen_set_neural(sw->s, 1);
         if (sw->wstate != 0) {  /* a job is running: only the newest frame waits */
             if (sw->queued >= 0 && sw->queued != buf) give_back(w, sw->queued, "replaced while the pass runs");
@@ -555,7 +555,6 @@ int sharpen_win_show(struct window *w, int buf)
         return 1;
     }
     sharpen_set_neural(sw->s, w->neural);
-    sharpen_set_fast(sw->s, w->fast);
     static int async = -1;  /* APKLAYER_SHARPEN_ASYNC=0: wait for the GPU on this thread as before (a test knob) */
     if (async < 0) { const char *e = getenv("APKLAYER_SHARPEN_ASYNC"); async = !(e && !strcmp(e, "0")); }
     int fence = -1;

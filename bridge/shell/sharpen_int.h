@@ -59,13 +59,11 @@ struct sharpen {
     PFNEGLWAITSYNCKHRPROC wait_sync;
     struct slot zst[BUFS]; long long zst_id[BUFS]; /* an app buffer without an explicit modifier (Vulkan cannot import it) copied to one, per frame number */
 #endif
-    GLuint up_prog, cas_prog, down_prog, mid_tex, mid_fbo, vbo;
+    GLuint cas_prog, down_prog, mid_tex, mid_fbo, vbo;
     int mid_w, mid_h;
     uint64_t tick;
     struct cmaa *cmaa;                            /* CMAA2 (ultra), NULL without an ES 3.1 context (then SMAA ultra runs) */
     struct smaa *smaa;                            /* SMAA 1x (sharpen_smaa.c), NULL when its tables or shaders failed */
-    GLuint up2d_prog;                             /* EASU reading a GL_TEXTURE_2D: the anti-aliased source (SMAA / CMAA2 run before the upscale) */
-    struct rt sm_src;                             /* their output: the source-sized picture before EASU, or the output-sized one before RCAS */
     GLuint blit_prog;                             /* a copy (FS_BLIT), where SMAA / CMAA2 fail */
     struct sflow *flow; int flow_tried;           /* the motion pass of frame generation (sharpen_flow.c); NULL: blends without motion */
     int fg_untimed;                               /* framegen_set_timed(0): this picture goes without timer queries */
@@ -74,28 +72,24 @@ struct sharpen {
     int fg_sharp;                                 /* the motion pass's samples sharp (framegen_set_sharp; on by default) */
     GLuint mix2d_prog;                            /* FS_MIX2D: the same blend of two output slots (filtered pictures; framegen_slots_render) */
     GLuint mix_prog;                              /* FS_MIX: mix(in[a], in[b], t), the frame-generation blend (framegen_render, GLES backend only; apklayer patch) */
-    struct tmpl *tmpl_nn;                         /* the temporal pass of the neural output (its source is the snapshot, a plain texture) */
-    struct tmpl *tmpl;                            /* the temporal pass, NULL where it does not build or APKLAYER_SHARPEN_TEMPORAL=off (a test knob) */
-    struct rt t0;                                 /* the filter's output before SMAA / CMAA2 on it */
+    struct tmpl *tmpl_nn;                         /* the temporal pass of the neural output (its source is the snapshot, a plain texture), NULL where it does not build or APKLAYER_SHARPEN_TEMPORAL=off (a test knob) */
+    struct rt t0;                                 /* the shrunk picture before SMAA / CMAA2 on it */
     int tmp_off;
     int nn_want, nn_want_env, nn_tried, nn_slow;  /* nn_slow: frames in a row over the budget; at 12 the pass is switched off for this window */
     double nn_ms;                                 /* moving average of a neural frame, ms */
-    double fsr_ms;                                /* the same for an FSR 1 frame (passes and the GPU wait); fsr_slow: frames in a row over the budget, at 12 the window is shown unfiltered */
-    int fsr_slow;
-    int fsr_ow, fsr_oh, fsr_skip;                 /* the output size the guard measures (a new one starts it again) and the warm-up frames it does not count */
+    double flt_ms;                                /* the same for an SGSR 1 frame (the pass and the GPU wait); flt_slow: frames in a row over the budget, at 12 the window is shown unfiltered */
+    int flt_slow;
+    int flt_ow, flt_oh, flt_skip;                 /* the output size the guard measures (a new one starts it again) and the warm-up frames it does not count */
     struct gmarks passes;                         /* APKLAYER_SHARPEN_PASSTIME=N: each pass's GPU time, printed every N frames (a test knob) */
-    struct gtimer fsr_time;                       /* the FSR passes' GPU execution time: the budget's measure where timer queries work (the fence's wall time
+    struct gtimer flt_time;                       /* the pass's GPU execution time: the budget's measure where timer queries work (the fence's wall time
                                                    * also holds the wait behind the game's own work in the queue: a busy AMD iGPU tripped the guard on it) */
-    double fsr_gms;                               /* its moving average, ms (fsr_ms: the wall time's) */
-    int fsr_nogpu;                                /* frames in a row without a GPU time (still in flight): at 8 the wall time decides */
-    int fsr_notmp, fsr_good, fsr_back;            /* the guard's first step, the temporal pass dropped (1: its pictures still to free, 2: freed); fsr_good: frames
-                                                   * in a row under half the budget since, at 120 it comes back (twice that after each return, fsr_back) */
+    double flt_gms;                               /* its moving average, ms (flt_ms: the wall time's) */
+    int flt_nogpu;                                /* frames in a row without a GPU time (still in flight): at 8 the wall time decides */
     double nn_busy, nn_t0;                        /* ms spent in neural frames since nn_t0 (ms, CLOCK_MONOTONIC): the duty-cycle guard */                        /* sharpen_set_neural; the network is made at the first frame that wants it */
     struct nn *nn;                                /* the neural upscale pass (sharpen_nn.c), NULL unless APKLAYER_SHARPEN_NN=1 and ES 3.1 compute and the weights are there */
-    GLuint fast_prog;                             /* FS_FAST (sharpen_fast.h): render-filter fast, one pass, no AA / temporal (apklayer patch) */
-    int fast, fast_env;                           /* sharpen_set_fast; APKLAYER_SHARPEN_FAST=1 is a test knob */
-    int aa_off, aa_smaa;                          /* APKLAYER_SHARPEN_AA=off|smaa: test knobs (FSR 1 alone; SMAA ultra where CMAA2 would run), not settings */
-    int fp32;                                     /* the passes in highp, bit 0 EASU, bit 1 RCAS: APKLAYER_SHARPEN_FP16=0 both, =easu / =rcas only that one in 16 bit (A/B) */
+    GLuint fast_prog;                             /* FS_FAST (sharpen_fast.h): SGSR 1, one pass (apklayer patch) */
+    int aa_off, aa_smaa;                          /* APKLAYER_SHARPEN_AA=off|smaa: test knobs (no anti-aliasing; SMAA ultra where CMAA2 would run), not settings */
+    int fp32;                                     /* RCAS in highp: APKLAYER_SHARPEN_FP16=0 (A/B) */
     struct slot out[SLOTS];
     uint32_t trimmed;                             /* slots whose buffer was freed (sharpen_trimmed): their wl_buffers go too */
     int peak, peak0, picks;                       /* output slots held at once, at most, in this stretch of picks and the one before (slots_trim) */
@@ -123,7 +117,6 @@ GLuint sh_fast_bind(struct sharpen *s, int buf);
 float sh_sgsr_sharpness(float v);
 GLuint sh_program_2d(const char *fs);                              /* the same, its samplerExternalOES made sampler2D */
 GLuint sh_rt_ensure(struct rt *r, int w, int h);                   /* a w x h RGBA8 render target (0: failed) */
-GLuint sh_mid_ensure(struct sharpen *s, int ow, int oh);           /* EASU's output picture (s->mid_tex) */
 int sh_pick_slot(struct sharpen *s, int ow, int oh, int *fresh);   /* a free output slot made at ow x oh; -2 all held, -1 no buffer */
 int sh_slot_make(struct sharpen *s, struct slot *o, int w, int h); /* a dmabuf of a modifier the compositor takes, imported as a GL target */
 void sh_slot_free(struct sharpen *s, struct slot *o);
