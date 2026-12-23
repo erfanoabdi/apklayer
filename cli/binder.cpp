@@ -80,7 +80,8 @@ int binderCommand(const Instance& inst, const std::vector<std::string>& args) {
     // rows: the instance's binder and where that comes from; whether its kernel devices exist, else what makes them
     std::string from = getenv("APKLAYER_BINDER") ? "environment" : exists(binderChoiceFile(inst.root)) ? "instance" : "default";
     printf("binder\t%s\t%s\n", userspaceBinder(inst.root) ? "userspace" : "kernel", from.c_str());
-    if (exists(binderDevice(inst.id))) puts("kernel\tready");
+    if (inst.id == "default" && isHalium()) puts("kernel\tunavailable");  // no command to offer: there are no nodes it could make
+    else if (exists(binderDevice(inst.id))) puts("kernel\tready");
     else printf("kernel\tmissing\t%s\n", binderSetupCommand(inst.id).c_str());
     return 0;
 }
