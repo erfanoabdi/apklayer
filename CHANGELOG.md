@@ -1,3 +1,7 @@
+## 2026-12-24: The app's network security config before its first code
+- AndroidNSSP was installed after Application.onCreate. An HTTP client made in onCreate or in a content provider got Conscrypt's trust manager with the system's roots alone, and kept it: an app whose servers use a private CA from its own network_security_config failed every request ("Trust anchor for certification path not found"). It is installed before the providers and onCreate now, as Android's bindApplication does, also in component hosts.
+- NixOS phone (arm64, Mali): such an app loads its content.
+
 ## 2026-12-23: release 0.5.26 prepared
 - Droidian phone, built 0.5.26 deb + bundle: Settings search (tap on a result raises the window), video, both cameras pass; apklayer data moved to /userdata.
 - Settings closed at its first launch in a new instance ("Device is not provisioned"): it writes the flag itself now.
