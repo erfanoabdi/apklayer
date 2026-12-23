@@ -193,7 +193,7 @@ int fgc_fast(struct fgwin *fg)
     double per = fgc_period_us(fg), mx = 0;
     if (!fg->ia_n) { fg->fast_r = 0; fg->fast_ms = 0; return 0; }  /* the first frame, or after a gap */
     double last = (double)fg->ia[(fg->ia_head + FG_WIN - 1) % FG_WIN], d = last / per;
-    if (fg->fast_r > 0) d = fmin(d, 2 * fg->fast_r);       /* one long frame counts as two: a hitch is no other rate */
+    if (fg->fast_r > 0) d = fmin(d, 2 * fmax(fg->fast_r, fg->app_us / per));  /* one long frame counts as two: a hitch is no other rate. The median too: a mean begun with two frames 0.1 ms apart could not grow for 8 to 20 s */
     fg->fast_r = fg->fast_r > 0 ? fg->fast_r + (d - fg->fast_r) * fmin(1, d * per / (FG_FAST_AVG_MS * 1000.0)) : d;  /* the mean over time: the median of frames that come in pairs is no rate */
     for (int i = 0; i < fg->ia_n; i++) mx = fmax(mx, (double)fg->ia[i]);
     if (fg->fast == 1 && fg->ia_n > 1 && fmin(last, (double)fg->ia[(fg->ia_head + FG_WIN - 2) % FG_WIN]) > 0.9 * per) { fg->fast_ms = 0; return 0; }  /* two long frames in a row: refreshes go by without a new one */
