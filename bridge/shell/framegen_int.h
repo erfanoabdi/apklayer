@@ -75,7 +75,7 @@ struct fgwin {
     struct fgpic zq[FG_Q];    /* dropped while still drawing */
     int nz;
     int late;                 /* a refresh came before its picture was drawn: commit it when its fence signals (fgwin_poll) */
-    int idled;                /* cur was on screen and nothing newer here: the wait for the app is no late picture (fgc_backoff) */
+    int idled;                /* no new picture was due: cur was on screen and nothing newer here, or a still pair held (fgc_backoff) */
     int asleep, slept;        /* no commit until the next picture's refresh: the main loop's timeout wakes us (fgc_wake_us); how often (fgc_may_sleep) */
     int no_stamp, tick;       /* the fences tell no signal time: a pair's first picture is watched; pictures drawn (FG_TIMED) */
     int depth;                /* pictures drawn ahead in use (the pacing line) */

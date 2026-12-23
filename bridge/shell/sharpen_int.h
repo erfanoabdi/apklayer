@@ -45,6 +45,7 @@ struct sharpen {
     PFNEGLCREATESYNCKHRPROC create_sync;      /* native fences: wait for the GPU asleep in poll(), glFinish spins a CPU core on NVIDIA */
     PFNEGLDESTROYSYNCKHRPROC destroy_sync;
     PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_fence;
+    PFNEGLWAITSYNCKHRPROC wait_sync;
     struct { EGLImage image; GLuint tex; int w, h; uint32_t fourcc; GLuint tex2d; int no2d; } in[BUFS];  /* tex2d: the image as a plain 2D texture (sh_fast_bind), no2d: refused */
 #ifdef HAVE_SHARPEN_ZFG
     struct zfg_buf zin[BUFS];                     /* the app buffers as ZeroFG imports them (one plane; fd -1: none) */
@@ -56,7 +57,6 @@ struct sharpen {
     int zfg_hyb;                                  /* the hybrid ran: fg_time holds our pass's GL time (framegen_gpu_us adds it) */
     float zfg_hybw;                               /* the hybrid's weight (-1: not read yet; zfg_impl) */
     GLuint zcas_prog;
-    PFNEGLWAITSYNCKHRPROC wait_sync;
     struct slot zst[BUFS]; long long zst_id[BUFS]; /* an app buffer without an explicit modifier (Vulkan cannot import it) copied to one, per frame number */
 #endif
     GLuint cas_prog, down_prog, mid_tex, mid_fbo, vbo;

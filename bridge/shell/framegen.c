@@ -274,11 +274,11 @@ static void arm(struct fgwin *fg)
 }
 
 /* the picture at display time disp: the pair (a, b) at t (a == b: one picture alone); over: the timeline is past cur (the next frame is late);
- * pos: its place on the app's clock */
-struct pick { int a, b, over; double t, pos; };
+ * pos: its place on the app's clock; still: a pair that does not move, its older frame alone */
+struct pick { int a, b, over, still; double t, pos; };
 static struct pick pick_at(const struct fgwin *fg, double disp, double margin)
 {
-    struct pick p = { fg->cur, fg->cur, 0, 1.0, 0 };
+    struct pick p = { fg->cur, fg->cur, 0, 0, 1.0, 0 };
     if (fg->prev >= 0 && fg->ia_n >= FG_MIN_SAMPLES && fg->app_us > 0) {
         /* the timeline runs one app frame and the margin behind the display; each pair spans its own frames' arrivals, so a long frame's motion is
          * shown over its own length (the median frame time for every pair played a 50 ms frame fast and a 25 ms one slow: fgsim, uneven 18-30 fps
@@ -290,7 +290,7 @@ static struct pick pick_at(const struct fgwin *fg, double disp, double margin)
         else if (fg->pp >= 0 && T >= aq) { p.a = fg->pp; p.b = fg->prev; p.t = (T - aq) / fmax(1.0, ap - aq); }
         else p.a = p.b = fg->pp >= 0 ? fg->pp : fg->prev;
     }
-    if (p.a != p.b && fg->still_of[p.b & 15]) { p.b = p.a; p.t = 1.0; }  /* nothing moves (or not known yet): the older frame until the newer one's time */
+    if (p.a != p.b && fg->still_of[p.b & 15]) { p.b = p.a; p.t = 1.0; p.still = 1; }  /* nothing moves (or not known yet): the older frame until the newer one's time */
     if (p.t >= 1.0) p.a = p.b;
     else if (p.t <= 0.0) { p.b = p.a; p.t = 1.0; }
     p.pos = fg->arr_of[p.a & 15] + p.t * (fg->arr_of[p.b & 15] - fg->arr_of[p.a & 15]);
@@ -423,6 +423,7 @@ static void step(struct fgwin *fg, long long now)
     fg->cycle_ms = now_ms();
     struct pick np = pick_at(fg, disp, fg->margin_s);
     if (fgc_debug() && np.over) fg->st_hold++;
+    if (np.still) fg->idled = 1;                           /* the older frame stays up: no new picture is due this refresh */
     if (fg->pp >= 0 && np.a != fg->pp && np.b != fg->pp) { drop_app(fg, fg->pp); fg->pp = -1; }  /* the timeline has passed pp (back once no draw reads it) */
     plan(fg, now);
     if (fg->cur < 0) return;                               /* the plan stopped framegen */

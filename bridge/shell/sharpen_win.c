@@ -1,4 +1,4 @@
-/* The window side of the upscale pass (sharpen.h): a window whose app asked for the filter (`apklayer settings` render-filter sharp: DMABUF_FRAME's
+/* The window side of the upscale pass (sharpen.h): a window whose app asked for the filter (`apklayer settings` render-filter sgsr1 / neural: DMABUF_FRAME's
  * flags word) and renders at a size other than the window's pixels is shown through sharpen.c's output ring instead of the app's own buffer. The app's
  * buffers are still imported as wl_buffers (dmabuf.c): anything failing here shows them, as without the filter.
  *
