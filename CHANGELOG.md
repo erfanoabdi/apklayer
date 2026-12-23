@@ -1,3 +1,9 @@
+## 2026-12-24: Install confirmations by session id
+- An installer's answers to requestUserPreapproval carry EXTRA_PRE_APPROVAL, as on Android: some tell them from the install's own by it.
+- ACTION_CONFIRM_INSTALL and ACTION_CONFIRM_PRE_APPROVAL with EXTRA_SESSION_ID alone reach the installer: an app store may start the confirmation with an intent of its own (the action of the one it was given). Only for a session of the caller that waits for it.
+- The activity that started a confirmation for a result gets one (RESULT_OK or RESULT_CANCELED).
+- NixOS phone: a store that does all of this downloads and installs an app; its downloads stayed queued before.
+
 ## 2026-12-23: release 0.5.26 prepared
 - Droidian phone, built 0.5.26 deb + bundle: Settings search (tap on a result raises the window), video, both cameras pass; apklayer data moved to /userdata.
 - Settings closed at its first launch in a new instance ("Device is not provisioned"): it writes the flag itself now.
