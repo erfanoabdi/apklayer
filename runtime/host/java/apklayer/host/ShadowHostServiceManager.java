@@ -122,6 +122,14 @@ public class ShadowHostServiceManager extends ShadowServiceManager {
             // while the main thread waits): Play services' main thread hung in isTetheringSupported, its providers with it, and the hub's binder threads
             // that asked them; nothing started any more. A device without tethering answers TETHER_ERROR_UNSUPPORTED (3).
             if (args != null) for (Object arg : args) if (arg instanceof android.net.IIntResultListener listener) listener.onResult(3);
+            // and every registration gets its "started" first: getTetherableWifiRegexs blocked a binder thread for ever in Settings' search index query
+            if (args != null) for (Object arg : args) if (arg instanceof android.net.ITetheringEventCallback callback && method.getName().equals("registerTetheringEventCallback")) {
+                var started = new android.net.TetheringCallbackStartedParcel();
+                started.config = emptyArrays(new android.net.TetheringConfigurationParcel());
+                started.states = emptyArrays(new android.net.TetherStatesParcel());
+                started.tetheredClients = new java.util.ArrayList<>();
+                callback.onCallbackStarted(started);
+            }
             // content capture answers through a receiver too: none answered, the main thread waited 5 s per question (Settings' Privacy page)
             if ("content_capture".equals(name) && args != null) for (Object arg : args) if (arg instanceof com.android.internal.os.IResultReceiver result) result.send(0, null);
             try {
@@ -145,5 +153,12 @@ public class ShadowHostServiceManager extends ShadowServiceManager {
                 throw e.getCause();
             }
         });
+    }
+
+    private static <T> T emptyArrays(T parcel) throws IllegalAccessException {
+        for (java.lang.reflect.Field field : parcel.getClass().getFields())
+            if (field.getType().isArray() && !java.lang.reflect.Modifier.isStatic(field.getModifiers()))
+                field.set(parcel, java.lang.reflect.Array.newInstance(field.getType().getComponentType(), 0));
+        return parcel;
     }
 }

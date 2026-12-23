@@ -223,6 +223,10 @@ final class ActivityTask {
         if (caller != null) ((ShadowActivity) Shadow.extract(built.get())).setCallingPackage(caller);
         if (caller != null && callingActivity != null && caller.equals(callingActivity.getPackageName()))
             ((ShadowActivity) Shadow.extract(built.get())).setCallingActivity(callingActivity);  // Activity.getCallingActivity (Play services checks its sign-in caller so)
+        // without the extra the start was this process's own. Gone from the intent once read: an app forwards its intent (Settings' search result trampoline)
+        String from = intent.getStringExtra(HubActivityClient.LAUNCHED_FROM);
+        ((ShadowHostActivity) Shadow.extract(built.get())).launchedFrom = from != null ? from : info.packageName;
+        own.removeExtra(HubActivityClient.LAUNCHED_FROM);
         // the manifest's screenOrientation is the activity's requested orientation from the start (Robolectric starts it at -1): AppHost.followOrientation
         // reshapes the window, so a landscape-locked game gets a landscape surface and landscape pointer coordinates
         if (info.screenOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) built.get().setRequestedOrientation(info.screenOrientation);

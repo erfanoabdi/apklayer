@@ -12,7 +12,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## Next release
 - New runtime bundle and version bump (old runtime hangs with the new package).
-- Ship the camera/codec libs (haydn), arm32 0.5.19 runtime, the Settings APKs and android-root's etc/aconfig files (owner's OK).
+- Ship the camera/codec libs (haydn), arm32 0.5.19 runtime, the Settings and SettingsIntelligence APKs and android-root's etc/aconfig files (owner's OK).
 
 ## Droidian
 - Slow start: 11 s cold with the AOT cache.
@@ -23,7 +23,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## Bugs
 - UTM: the `webview` test group fails.
-- Settings: no permission controller (App info says "No permissions requested"; Default apps does nothing); no search bar (SettingsIntelligence not shipped); Screen saver's summary says "null"; App info's buttons untested.
+- Settings: no permission controller (App info says "No permissions requested"; Default apps does nothing); Screen saver's summary says "null"; App info's buttons untested.
+- A screen another app opens keeps its own window: Back does not return to the caller (Settings search results).
 - Drag and drop: no hover feedback, no app to desktop.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
 - Hub dialogs without a requesting package guess their owner.

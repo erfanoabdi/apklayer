@@ -101,7 +101,7 @@ Apps expect Android's own content providers (settings, media, contacts, calendar
 (the installed apps are shared by all instances):
 
 ```sh
-for a in SettingsProvider MediaProvider ContactsProvider CalendarProvider DownloadProvider UserDictionaryProvider ExternalStorageProvider TelephonyProvider DocumentsUI LineageSettingsProvider LineageParts Settings; do
+for a in SettingsProvider MediaProvider ContactsProvider CalendarProvider DownloadProvider UserDictionaryProvider ExternalStorageProvider TelephonyProvider DocumentsUI LineageSettingsProvider LineageParts Settings SettingsIntelligence; do
     bin/apklayer install --system "$AL/prebuilts/arm64/system-apps/$a.apk"
 done
 ```

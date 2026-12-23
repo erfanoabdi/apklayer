@@ -48,6 +48,9 @@ final class HubActivityClient {
     /** Intent extra with the requesting activity's flattened component (Activity.getCallingActivity: Play services' sign-in checks its caller so). */
     static final String CALLING_ACTIVITY = "apklayer.callingActivity";
 
+    /** Intent extra the hub sets on every start it routes: the launching package (Activity.getLaunchedFromPackage). */
+    static final String LAUNCHED_FROM = "apklayer.launchedFrom";
+
     static boolean enabled() { return HubClient.connected(); }
 
     /** Sends the intent to the hub; false when the hub is not used or no installed app handles it. */
