@@ -114,7 +114,9 @@ int wipeInstance(const Layout& l, const std::string& id) {
     if (id == "default")  // the shared place before data was per instance (appDataDir would move it back in)
         for (const std::string& app : listDir(l.appsDir)) removeTree(join(appDir(l, app), "data"));
     if (!listDir(root).empty()) die("could not delete everything in " + root);
-    Instance::open(l, id);  // the empty /storage and /data again
+    // not Instance::open: a phone's "default" with apklayer/ut just emptied would resolve to an older apklayer/0 (hasUtData)
+    makeDirs(join(root, "storage/emulated/0"));
+    makeDirs(join(root, "data/system/users/0"));
     printf("apklayer: wiped the data of instance %s (installed apps stay)\n", id.c_str());
     return 0;
 }
