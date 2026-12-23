@@ -49,6 +49,7 @@
 - Gralloc 5 vendors: the device's AIDL allocator (host binder) and stable-C `mapper.<name>.so` are declared and found.
 - An early-access JDK ("25-ea") started no app; the JDK image is now patched from the device's own JDK (Droidian's build lacked a class the shipped patch names).
 - camera = device with an AIDL provider: the device's `<hal>` block is declared to the instance, so apps see its cameras (mt6877: 4; before: none). `hello.camera` PASS.
+- AIDL Codec2 on mt6877, not shipped: with a c2.mtk.avc.decoder playing to a Surface, `apklayer screenshot` of the app never returns, so SurfaceFlinger seems blocked on the frames (a fence that never signals is the guess).
 - Manager on Droidian mt6877: segfaulted inside MediaTek's GL layer (libGLES_meow) under libhybris, every time in screenshot mode and now and then at launch; on Halium it uses Slint's software renderer (no GL library loaded).
 - Phosh's overview painted the navigation bar at the top of the window's thumbnail (it draws every surface at 0,0): there the bar's surface is now the whole window, transparent above the bar.
 - Regression from the IAllocator forwarding, found on the UBports haydn: with a HIDL allocator SurfaceFlinger waited for the host's AIDL one forever. It is forwarded only where the device declares it.

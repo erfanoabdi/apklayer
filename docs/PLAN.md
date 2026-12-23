@@ -16,7 +16,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## Droidian
 - Slow start: 20 s cold, 13 s with the instance running.
-- No hardware video decoding (AIDL Codec2: black picture).
+- No hardware video decoding (AIDL Codec2: black, SurfaceFlinger hangs).
 - Stack start once failed: "cannot open the display".
 
 ## Bugs
