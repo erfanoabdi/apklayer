@@ -368,6 +368,7 @@ final class HubDirectory extends Binder {
                 bindings.registered(peer);
                 broadcasts.registered(peer);
                 if (!headless) replaceHeadlessHost(peer);
+                if (!headless && packages.holds(name, android.Manifest.permission.MANAGE_DOCUMENTS)) providers.createDocumentProviders(name);
                 reply.writeNoException(); reply.writeInt(pid); return true;
             }
             case HubProtocol.STATUS -> {
