@@ -568,6 +568,9 @@ static void arrive(struct fgwin *fg, int id, int pair_ok)
         if (fg->cur >= 0 && fg->cur != id) drop_app(fg, fg->cur);
         fg->prev = -1;
     }
+    /* a buffer used again: the picture on screen, or drawn from it, is of its frame before (taken for the new one, that never came on screen) */
+    if (fg->shown_a == id || fg->shown_b == id) fg->shown_a = fg->shown_b = -2;
+    for (int i = 0; i < fg->nq; i++) if (fg->q[i].ready && (fg->q[i].a == id || fg->q[i].b == id)) fg->q[i].a = fg->q[i].b = -2;
     fg->cur = id;
     if (id >= 0 && id < 16) fg->seqof[id] = ++fg->seq;
     fg->arr_of[id & 15] = fg->arr_us;                     /* its smoothed arrival: where its pairs sit on the timeline */
