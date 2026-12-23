@@ -18,6 +18,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Shell HELLO is not verified: a client can name any package (also as the hub's dialog for another app).
 - `autofill` save checks and `credentials` (passkey, timeouts) fail at times beside 3 other groups, pass alone.
 - The handover of a running or always-on `ut` to `default` is untried on a phone.
+- `spare-race` fails with an empty class cache ("2 app-spare holders for 0 launchers", x86_64, 2026-12-23, before and after the memory-gaming merge); it passes once the AOT cache exists. The second holder is likely the one waiting for its training JVM to write the configuration (cli/spare.cpp); the test should allow it.
 - X11: PRIMARY not bridged.
 - Ubuntu Touch haydn: release the camera/codec libs (av 0001-0009); X23 recheck (also its codec list with the CLI's `ro.media.xml_variant.` copy).
 - videoview passes on the MacBook with APKLAYER_GPU=renderD129 (AMD LINEAR path, 2026-12-16); the test does not assert which GPU ran.
