@@ -71,6 +71,7 @@ int usage() {
           "  stop [package]         stop the instance's Android services (apps end with them), or one app\n"
           "  instances              id, running, binder ready, root of every instance\n"
           "  instance create|remove <id>  make an instance (with the kernel binder: prints the setup it still needs) or remove it with its data\n"
+          "  instance wipe <id>     stop it and delete everything it saved (app data, files, settings); the instance and the installed apps stay\n"
           "  encrypt enable [--remove-plaintext]|unlock|lock|status|disable|remove-plaintext  app data, storage and /data in a gocryptfs (passphrase on stdin; docs/ENCRYPTED-DATA.md)\n"
           "  instance autostart <id> [on [--no-start]|off]  always-on mode: a systemd user unit starts the instance (stack and hub) at login and keeps it up, its hub never\n"
           "                         exits when idle (background push, alarms, jobs); without on|off: prints the state\n"

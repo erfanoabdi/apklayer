@@ -629,6 +629,16 @@ private:
             if (std::string(id) == cli_.instance) { cli_.instance = defaultInstance(cli_); ui_->global<Backend>().set_instance(slint::SharedString(cli_.instance)); }
             action("Removing instance", {"instance", "remove", std::string(id)});
         });
+        b.on_wipe_instance([this](slint::SharedString id) {
+            auto instances = ui_->global<Backend>().get_instances();
+            bool alwaysOn = false;
+            for (size_t i = 0; i < instances->row_count(); i++)
+                if (auto e = instances->row_data(i); e && e->id == id) alwaysOn = e->autostart;
+            // the wipe stops it: an always-on one comes back up, as after an update
+            std::function<void()> after;
+            if (alwaysOn) after = [cli = cli_, one = std::string(id)] { cli.run({"instance", "autostart", one, "on"}); };
+            action("Wiping instance data", {"instance", "wipe", std::string(id)}, "", after);
+        });
         b.on_setup_binder([this](slint::SharedString id) {
             if (root_.empty()) { message("The setup script is not found beside the CLI"); return; }
             // binderfs devices need root: polkit asks the desktop user for the password (pkexec), the command is in the dialog otherwise. Ubuntu Touch

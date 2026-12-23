@@ -6,6 +6,7 @@
 #include "halium.h"
 #include "cds.h"
 #include "desktop.h"
+#include "encrypt.h"
 #include "fetch.h"
 #include "gapps.h"
 
@@ -92,6 +93,31 @@ std::string clean(std::string s) {  // a field of a row
     for (char& c : s) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
     return s;
 }
+
+// `instance wipe <id>`: everything the instance saved is deleted, the instance stays (empty; "default" too). Installed apps are shared by all
+// instances and stay; the logs and the always-on mark (state directory) stay.
+int wipeInstance(const Layout& l, const std::string& id) {
+    const std::string root = instanceRoot(l.dataHome, id);
+    if (!isDir(root)) die("no such instance: " + id);
+    // encrypted and unlocked: unmounted first (dies if it cannot, nothing deleted); locked: the ciphertext goes, no passphrase needed
+    if (exists(join(root, ".enc/cipher/gocryptfs.conf")) && !encryptedLocked(root)) encryptCommand(l, Instance::open(l, id), {"lock"});
+    Instance inst = Instance::open(l, id);
+    stopStack(l, inst);
+    for (const std::string& app : listDir(join(root, "app-data"))) reclaim(join(root, "app-data/" + app));  // the sandbox's app uids own these
+    for (const std::string& tmp : listDir(inst.tmpDir())) reclaim(join(inst.tmpDir(), tmp));
+    Spawn writable;  // apps leave read-only folders behind
+    writable.argv = {"chmod", "-R", "u+w", root};
+    writable.env = currentEnv();
+    runAndWait(writable);
+    for (const std::string& name : listDir(root)) removeTree(join(root, name));
+    removeTree(inst.tmpDir());
+    if (id == "default")  // the shared place before data was per instance (appDataDir would move it back in)
+        for (const std::string& app : listDir(l.appsDir)) removeTree(join(appDir(l, app), "data"));
+    if (!listDir(root).empty()) die("could not delete everything in " + root);
+    Instance::open(l, id);  // the empty /storage and /data again
+    printf("apklayer: wiped the data of instance %s (installed apps stay)\n", id.c_str());
+    return 0;
+}
 }  // namespace
 
 void listAppsTsv(const Layout& l, const Instance& inst) {
@@ -165,7 +191,8 @@ int instanceCommand(const Layout& l, const std::string& action, const std::strin
         }
         return 0;
     }
-    if (action != "remove") die("instance create|remove <id>");
+    if (action == "wipe") return wipeInstance(l, id == "ut" && hasUtData(l.dataHome) ? "default" : id);
+    if (action != "remove") die("instance create|remove|wipe <id>");
     if (!isDir(join(l.dataHome, "apklayer/" + id))) die("no such instance: " + id);
     Instance inst = Instance::open(l, id);
     bool kernel = !userspaceBinder(inst.root);
