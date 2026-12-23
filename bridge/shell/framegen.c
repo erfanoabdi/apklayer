@@ -395,11 +395,11 @@ static int commit_due(struct fgwin *fg, long long T)
     memmove(fg->q, fg->q + 1, sizeof(struct fgpic) * (size_t)(fg->nq - 1));
     fg->nq--;
     fg->late = 0;
-    long long gap = fg->shown && fg->c_idx >= 0 ? (T - fg->c_idx) / (fg->stride_k > 0 ? fg->stride_k : 1) : 1;  /* pictures due since the last commit (its own included) */
+    long long gap = fg->shown && fg->pic_idx >= 0 ? (T - fg->pic_idx) / (fg->stride_k > 0 ? fg->stride_k : 1) : 1;  /* pictures due since the last new one (its own included) */
     if (gap >= 1 && gap <= 16) { fg->due += (int)gap; fg->due_late += (int)gap - 1; }  /* refreshes that went by without one: late too (fgc_backoff) */
     flush_rel(fg, 0);
     fg->shown = 1; fg->shown_a = p.a; fg->shown_b = p.b; fg->shown_t = p.t;
-    fg->c_idx = T;
+    fg->c_idx = fg->pic_idx = T;
     fgc_stats_motion(fg, p.pos, T);
     fgc_stats_picture(fg, fgc_mono_us());
     return 1;
@@ -534,7 +534,7 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
     if (!fg) {
         fg = w->fg = calloc(1, sizeof *fg);
         if (!fg) return NULL;
-        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots; fg->dpa = fg->dpb = -2; fg->c_idx = -1; fg->spa = fg->spb = fg->sfence = -1;
+        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots; fg->dpa = fg->dpb = -2; fg->c_idx = fg->pic_idx = -1; fg->spa = fg->spb = fg->sfence = -1;
         fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced, drawn ahead)\n", w->title, n);
     }
     if (fg->slots != slots) {

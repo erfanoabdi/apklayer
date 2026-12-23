@@ -69,6 +69,7 @@ struct fgwin {
     int shown_a, shown_b, shown; double shown_t;  /* the committed picture (shown = 0: none of ours) */
     double arr_of[16];        /* the smoothed arrival of the picture in buffer/slot id (a pair spans its own two arrivals) */
     long long c_idx;          /* the refresh the last commit shows at (-1: none yet): pictures are drawn for later ones only */
+    long long pic_idx;        /* the refresh the last new picture was for (c_idx counts repeats and slept refreshes too) */
     struct fgpic q[FG_Q];     /* drawn ahead, by refresh (oldest first) */
     int nq;
     struct fgpic zq[FG_Q];    /* dropped while still drawing */
