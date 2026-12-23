@@ -8,7 +8,7 @@ framegen's shaders while the game runs), then with the cache that run left. Chec
   framegen's own statistics (the shell's log, 10 s of pictures): no picture interval over INTERVAL_MS, the wanted pictures a second (its count of late
   pictures is only printed: at 60 fps x2 it counts pictures done just after the callback that still make their refresh)
   the screen (KWin's ScreenShot2, taken after the statistics: a capture costs GPU time): the pattern as one sharp picture, not blank, torn or two frames
-  blended; the HUD block still; the picture at most AGE_MS old; the pictures go forward, and with framegen some lie between two frames of the app
+  blended; the HUD block still; the picture at most AGE_MS old; the pictures go forward, and with framegen on a game slower than the display some lie between two of its frames
   BUILD=<meson build dir> (default b) framegen-window.py [-v] [case ...]      -v: the shell's log of every case
 Needs kwin_wayland, qdbus6, dbus-daemon, python3-gi and a GPU of the host. Timing: do not run it beside another load; the case
 "off" (no framegen) is the control: when it fails, the PC was too busy and the other cases' times say nothing."""
@@ -110,7 +110,7 @@ def position(pixel, size, about):
     return sum(best) / len(best), top
 
 
-def look(name, screen, client_log, size, fg):
+def look(name, screen, client_log, size, between):
     frames = {}
     shots = []
     for i in range(SHOTS):
@@ -130,7 +130,7 @@ def look(name, screen, client_log, size, fg):
     if min(scores) < 0.9: return print('     %s: no position known, age and order not checked' % name)
     case(name + ' age', max(ages) <= AGE_MS, 'app frame %s, %s ms old (at most %d)' % (' '.join('%.2f' % f for f in seen), ' '.join('%.0f' % a for a in ages), AGE_MS))
     case(name + ' order', all(a < b for a, b in zip(seen, seen[1:])), 'every capture shows a later picture')
-    if fg: case(name + ' between', any(0.1 < f % 1 < 0.9 for f in seen), 'generated pictures among the captures')
+    if between: case(name + ' between', any(0.1 < f % 1 < 0.9 for f in seen), 'generated pictures among the captures')
 
 
 def run(name, filt, fg, fps, size, cache):
@@ -163,7 +163,7 @@ def run(name, filt, fg, fps, size, cache):
                 pictures, late, avg, sd, worst = float(m[2]), int(m[3]), *(float(m[i]) for i in (4, 5, 6))
                 case(name + ' interval', worst <= INTERVAL_MS, 'between new pictures avg %.2f ms, sd %.2f, worst %.0f (at most %d), %d not finished at the callback' % (avg, sd, worst, INTERVAL_MS, late))
                 case(name + ' pictures', pictures >= min(HZ, fps * fg) * 0.9, '%.1f a second' % pictures)
-        look(name, Screen(session), client_log, size, fg)
+        look(name, Screen(session), client_log, size, fg and fps < HZ)  # at the display's own rate there is one picture a refresh, at one phase: it may be the app's frames'
         case(name + ' shell', session.shell.poll() is None, 'lives')
     finally:
         if client and client.poll() is None: client.terminate(); client.wait(5)
