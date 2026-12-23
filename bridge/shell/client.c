@@ -138,9 +138,10 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
         c->dialog_app[0] = 0;
         if (sep && !strcmp(c->pkg, "apklayer.installer")) {
             size_t n = (p + len) - (sep + 1);
-            if (n >= sizeof c->dialog_app) return;
-            memcpy(c->dialog_app, sep + 1, n);
-            c->dialog_app[n] = 0;
+            if (n < sizeof c->dialog_app) {
+                memcpy(c->dialog_app, sep + 1, n);
+                c->dialog_app[n] = 0;
+            }
         }
         display_refresh_changed();
         gamepad_client_hello(c);
