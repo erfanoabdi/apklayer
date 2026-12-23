@@ -13,7 +13,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageStat
 
 ROOT = Path(__file__).resolve().parents[2]
 exe = os.environ.get('SHARPEN_TEST') or next(iter(sorted(glob.glob(str(ROOT / '*/bridge/shell/sharpen-test')) + glob.glob(str(ROOT / 'bridge/shell/sharpen-test')))), None)
@@ -70,6 +70,25 @@ print('PASS sharpen: x%.2f edge strength, %+.2f dB' % (e_ours / e_bil, p_ours - 
 old = render(APKLAYER_SHARPEN_FAST='0', APKLAYER_SHARPEN_AA='smaa', APKLAYER_SHARPEN_FUSE='0', APKLAYER_SHARPEN_FP16='easu')
 assert old.tobytes() == ours.tobytes(), 'a removed knob or APKLAYER_SHARPEN_AA changed the upscale (%.1f dB from the default)' % psnr(old, ours)
 print("PASS the removed FSR 1 knobs and APKLAYER_SHARPEN_AA leave SGSR 1's picture as it is")
+
+# Frame generation over the filter's pictures (a render scale above 100, neural without its network, APKLAYER_FRAMEGEN_AT_GAME_SIZE=0): the picture between two frames is as bright as
+# they are. Our motion pass read the filtered pictures as black (textures without a filter set): half as bright in the hybrid, black without ZeroFG
+for pct in (50, 150):
+    big = ref.resize((W * pct // 100, H * pct // 100), Image.BOX)
+    pair = big.convert('RGBA').tobytes() + ImageChops.offset(big, 6, 0).convert('RGBA').tobytes()
+    for engine in ('', 'flow'):
+        with tempfile.TemporaryDirectory(prefix='apklayer-sharpen-') as tmp:
+            raw_in, raw_out = os.path.join(tmp, 'in.raw'), os.path.join(tmp, 'out.raw')
+            Path(raw_in).write_bytes(pair)
+            env = dict(os.environ, SHARPEN_SEQ='2', SHARPEN_FRAMEGEN='0.5', **({'APKLAYER_FRAMEGEN_ENGINE': engine} if engine else {}))
+            run = subprocess.run([exe, raw_in, str(big.width), str(big.height), raw_out, str(W), str(H), '0.8706'] + ([os.environ['SHARPEN_MODIFIER']] if os.environ.get('SHARPEN_MODIFIER') else []),
+                                 capture_output=True, text=True, timeout=60, env=env)
+            assert run.returncode == 0, 'framegen over filtered pictures failed (rc %d): %s' % (run.returncode, run.stderr)
+            raw = Path(raw_out).read_bytes()
+        n = W * H * 4
+        a, b, g = (ImageStat.Stat(Image.frombytes('RGBA', (W, H), raw[i * n:(i + 1) * n]).convert('L')).mean[0] for i in range(3))
+        assert abs(g - (a + b) / 2) < 1, 'render scale %d, engine %s: brightness %.1f and %.1f, the picture between them %.1f' % (pct, engine or 'default', a, b, g)
+print('PASS frame generation over filtered pictures keeps their brightness (render scale 50 and 150)')
 
 # Render scale 200 (a 2x source per axis, shown downscaled): the frame budget (7680x4320 px, display.c / AppHost.hostResize) lets sources up to 33 Mpx
 # through, so the pass must take them: 1080p x2, a maximized 3440x1384 window x2 (6880x2768) and 8K (7680x4320 -> 3840x2160), every anti-aliasing level
