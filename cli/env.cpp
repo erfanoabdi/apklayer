@@ -261,6 +261,9 @@ static std::string vulkanDriverLines(const std::string& lib) {
         std::string name = "vulkan." + deviceProperty(key) + ".so", path = "/vendor/" + lib + "/hw/" + name;
         if (name.size() > 10 && exists(path)) lines += name + " " + path + "\n";
     }
+    // a gralloc 5 vendor's stable-C mapper (mapper.<name>.so), which libui loads by its bare name the same way
+    for (const std::string& f : listDir("/proc/self/root/vendor/" + lib + "/hw"))
+        if (f.rfind("mapper.", 0) == 0 && f.size() > 10 && f.compare(f.size() - 3, 3, ".so") == 0) lines += f + " /vendor/" + lib + "/hw/" + f + "\n";
     return lines;
 }
 

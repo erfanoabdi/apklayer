@@ -76,7 +76,8 @@ void stageDeviceCodecXml(const Instance& inst) {
 
 // graphics = device (a Halium device, docs/HALIUM.md): the instance's VINTF declares neither apklayer's AIDL allocator nor its mapper
 // (libui then takes the device's gralloc 4: allocator@4.0 through the host context, the passthrough mapper); own copies of the
-// shared manifests without those HALs, which the path layer serves before the shared ones.
+// shared manifests without those HALs, which the path layer serves before the shared ones. A gralloc 5 vendor (a native "mapper"
+// HAL: MediaTek's on Android 15) has its own fragments for the AIDL allocator and the stable-C mapper: those are declared instead.
 void undeclareOwnGraphics(const Instance& inst, const Layout& l) {
     const std::string own = join(inst.runtimeDir, "android-root/vendor/etc/vintf"), shared = join(l.native, "android-root/vendor/etc/vintf");
     for (const std::string& f : {std::string("manifest.xml"), std::string("manifest/apklayer.xml")}) {
@@ -97,6 +98,20 @@ void undeclareOwnGraphics(const Instance& inst, const Layout& l) {
         out += text->substr(at);
         makeDirs(dirName(join(own, f)));
         writeFile(join(own, f), out);
+    }
+    // shortcut: from the device's manifest fragments only; a vendor that declares them in its main manifest.xml needs those <hal> blocks cut out
+    const std::string device = "/proc/self/root/vendor/etc/vintf/manifest";  // the host's /vendor (as in stageDeviceCodecXml)
+    std::string allocator, mapper;
+    for (const std::string& f : listDir(device)) {
+        auto text = readFile(join(device, f));
+        if (!text) continue;
+        if (text->find("<name>android.hardware.graphics.allocator</name>") != std::string::npos && text->find("format=\"aidl\"") != std::string::npos) allocator = *text;
+        if (text->find("<name>mapper</name>") != std::string::npos && text->find("format=\"native\"") != std::string::npos) mapper = *text;
+    }
+    if (!mapper.empty() && !allocator.empty()) {
+        makeDirs(join(own, "manifest"));
+        writeFile(join(own, "manifest/device-allocator.xml"), allocator);
+        writeFile(join(own, "manifest/device-mapper.xml"), mapper);
     }
 }
 
@@ -338,12 +353,12 @@ static std::string derivedProperties(const Layout& l, const NativeEnv& ne, const
 // mapper in apklayer's processes refuses a buffer the device's allocator made otherwise. Android's vendor namespaces (ro.vendor., vendor.)
 // come along; other debug.* do not (debug.hwui.*, debug.sf.* would change apklayer's own renderer and compositor). A Halium device sets
 // them at boot, outside its prop files (and /vendor/build.prop is root's): libhybris's getprop lists its live property area.
-static std::string deviceGraphicsProperties(const Instance& inst) {
+static std::string deviceGraphicsProperties(const Instance& inst, std::string* rest) {
     Spawn get;
     get.argv = {"/usr/bin/getprop"};
     get.env = hostToolEnv();
     int status = 0;
-    std::string out = exists("/usr/bin/getprop") ? runCapture(get, &status) : "", props;
+    std::string out = exists("/usr/bin/getprop") ? runCapture(get, &status) : "", props, others;
     std::set<std::string> found;
     for (size_t at = 0, end; at < out.size(); at = end + 1) {
         end = out.find('\n', at);
@@ -355,7 +370,15 @@ static std::string deviceGraphicsProperties(const Instance& inst) {
         bool wanted = key == "ro.hardware.egl" || key == "ro.hardware.vulkan" || key == "ro.board.platform" || key == "ro.opengles.version";
         // ro.media.xml_variant.: which media_codecs*.xml the device reads (QTI: media_codecs_lahaina.xml); without it no device codecs are listed (graphics = device, the Halium default)
         for (const char* prefix : {"ro.vendor.", "vendor.", "debug.mediatek.", "ro.media.xml_variant."}) wanted = wanted || key.rfind(prefix, 0) == 0;
-        if (!wanted || value.empty()) continue;
+        if (value.empty()) continue;
+        if (!wanted) {
+            // the device's other ro.* for apps, under everything apklayer sets. Not its serial numbers and boot state, nor what would retune apklayer's own renderer and runtime
+            bool keep = key.rfind("ro.", 0) == 0 && key.find("serial") == std::string::npos;
+            for (const char* prefix : {"ro.boot", "ro.ril.", "ro.hwui.", "ro.surface_flinger.", "ro.sf.", "ro.dalvik.", "ro.zygote", "ro.apex.", "ro.config.", "ro.crypto.", "ro.lmk."})
+                keep = keep && key.rfind(prefix, 0) != 0;
+            if (keep) others += key + "=" + value + "\n";
+            continue;
+        }
         // MediaTek's EGL layer (libGLES_meow, a wrapper over Mali's) crashes SurfaceFlinger's dlopen under libdl_bio (docs/HALIUM.md): Mali's own does the work
         if (key == "ro.hardware.egl" && value == "meow" && exists("/vendor/lib64/egl/libGLES_mali.so")) value = "mali";
         props += key + "=" + value + "\n";
@@ -365,6 +388,8 @@ static std::string deviceGraphicsProperties(const Instance& inst) {
         if (!found.count(key)) fprintf(stderr, "apklayer: graphics = device, but the device's %s is unknown\n", key);
     std::string file = join(inst.runtimeDir, "device.prop");
     writeFile(file, props);
+    *rest = join(inst.runtimeDir, "device-rest.prop");
+    writeFile(*rest, others);
     return file;
 }
 
@@ -386,7 +411,8 @@ static void loadProperties(const Layout& l, const Instance& inst, const NativeEn
         writeFile(file, props);
         propFiles.insert(propFiles.begin() + (exists(inst.propOverrides()) ? 1 : 0), file);
     }
-    if (deviceGraphics(l, inst)) propFiles.insert(propFiles.begin() + (propFiles.size() > 3), deviceGraphicsProperties(inst));  // after the overrides' first copy
+    std::string deviceRest;
+    if (deviceGraphics(l, inst)) propFiles.insert(propFiles.begin() + (propFiles.size() > 3), deviceGraphicsProperties(inst, &deviceRest));  // after the overrides' first copy
     if (int density = displayDensity(l); density > 0 && density != 160) {  // ro.sf.lcd_density: this display's, before apklayer.prop's 160 (write-once)
         std::string file = join(inst.root, "display.prop");
         writeFile(file, "ro.sf.lcd_density=" + std::to_string(density) + "\n");
@@ -403,6 +429,7 @@ static void loadProperties(const Layout& l, const Instance& inst, const NativeEn
     std::string derived = join(inst.runtimeDir, "derived.prop");
     writeFile(derived, derivedProperties(l, ne, propFiles, exists(inst.propOverrides()) ? inst.propOverrides() : std::string()));
     propFiles.insert(propFiles.begin(), derived);
+    if (!deviceRest.empty()) propFiles.push_back(deviceRest);  // last, and not part of the derivation: ro.* is write-once, so it only fills what nothing else set
     Spawn prop;
     prop.argv = {join(n, "bin/aprop"), "load"};
     prop.argv.insert(prop.argv.end(), propFiles.begin(), propFiles.end());

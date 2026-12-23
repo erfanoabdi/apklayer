@@ -28,6 +28,12 @@
 - The manager shows the first-run screen again when the data home was marked (Skip writes the same marker as finishing) but has no apps and `apklayer setup --check` says the runtime is missing.
 - Checked on the UTM VM with fake Halium markers (9 checks) and a stand-in CLI for the manager. On haydn (UT), a copy of the `ut` data: `default` lists it and starts F-Droid (screenshot), userspace binder, kernel and `remove ut` refused. The live handover (running or always-on `ut`) not run on a phone.
 
+## 2026-12-23: Droidian on MediaTek mt6877 (Volla Quintus, Android 15 vendor)
+- SurfaceFlinger aborted in Mali's driver: the property store dropped names over 63 bytes, and Mali requires 74-byte `ro.vendor.arm.egl.configs.*` ones (names now 128 bytes).
+- Gralloc 5 vendors: the device's AIDL allocator (host binder) and stable-C `mapper.<name>.so` are declared and found.
+- An early-access JDK ("25-ea") started no app; the JDK image is now patched from the device's own JDK (Droidian's build lacked a class the shipped patch names).
+- graphics = device: apps also read the device's other `ro.*` under apklayer's own (no serial numbers, boot state or renderer tuning).
+
 ## 2026-12-23: hub dialog ownership
 - Permission and installer prompts now name the requesting package in HELLO. The shell leaves the dialog unparented if that app has no window. Local Java socket and isolated C selection checks passed. VM configuration unavailable.
 - Checked on the UTM VM before merging (#19): `permissions`, `credentials`, `installer` pass, `autofill` passes alone (13/13); fake clients against the built shell: a background app's dialog is parented to its own window. `x11` skipped (tools missing). Follow-up fix: an over-long dialog app name no longer skips the rest of HELLO.

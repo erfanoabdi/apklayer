@@ -32,7 +32,7 @@ const Domain kDomains[] = {
     // the stack's own graphics (allocator, mapper, EGL on the host's GPU) need no front here; "device" is a Halium device's gralloc
     // (allocator@4.0 through the host context, the passthrough mapper@4.0) and its GPU driver (docs/HALIUM.md), with the vendor HAL that
     // driver asks for: MediaTek's libgpu_aux (Mali sampling the video decoder's YUV buffers) needs vendor.mediatek.hardware.mms
-    {"graphics", nullptr, nullptr, "android.hardware.graphics.allocator android.hardware.graphics.mapper vendor.mediatek.hardware.mms",
+    {"graphics", nullptr, nullptr, "android.hardware.graphics.allocator android.hardware.graphics.allocator.IAllocator android.hardware.graphics.mapper vendor.mediatek.hardware.mms",
      "the stack's own allocator and EGL on the host's GPU"},
     // media codecs: the stack's own Codec2 store (libapklayer_codec2) over the host's decoders; "device" is a Halium device's Codec2 (HIDL
     // media.c2) and OMX stores through the host hwbinder context, the stack's own store is not started then
