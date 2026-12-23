@@ -31,12 +31,12 @@ const Domain kDomains[] = {
      "android.hardware.camera.provider.ICameraProvider android.hardware.camera.provider", nullptr},
     // the stack's own graphics (allocator, mapper, EGL on the host's GPU) need no front here; "device" is a Halium device's gralloc
     // (allocator@4.0 through the host context, the passthrough mapper@4.0) and its GPU driver (docs/HALIUM.md), with the vendor HAL that
-    // driver asks for: MediaTek's libgpu_aux (Mali sampling the video decoder's YUV buffers) needs vendor.mediatek.hardware.mms
-    {"graphics", nullptr, nullptr, "android.hardware.graphics.allocator android.hardware.graphics.allocator.IAllocator android.hardware.graphics.mapper vendor.mediatek.hardware.mms",
+    // driver asks for: MediaTek's libgpu_aux (Mali sampling the video decoder's YUV buffers) needs vendor.mediatek.hardware.mms (HIDL or AIDL)
+    {"graphics", nullptr, nullptr, "android.hardware.graphics.allocator android.hardware.graphics.allocator.IAllocator android.hardware.graphics.mapper vendor.mediatek.hardware.mms vendor.mediatek.hardware.mms.IMms",
      "the stack's own allocator and EGL on the host's GPU"},
     // media codecs: the stack's own Codec2 store (libapklayer_codec2) over the host's decoders; "device" is a Halium device's Codec2 (HIDL
     // media.c2) and OMX stores through the host hwbinder context, the stack's own store is not started then
-    {"media", nullptr, nullptr, "android.hardware.media.c2 android.hardware.media.omx", "the stack's own Codec2 store over the host's GStreamer"},
+    {"media", nullptr, nullptr, "android.hardware.media.c2 android.hardware.media.c2.IComponentStore android.hardware.media.omx", "the stack's own Codec2 store over the host's GStreamer"},
     // the audio HAL's host library (bridge/hals/audio: libapklayer-audio-<backend>.so), loaded into every Android process (cli/env.cpp)
     {"audio", nullptr, nullptr, nullptr, nullptr},
 };
@@ -319,6 +319,9 @@ bool writeHostHals(const Layout& l, const Instance& inst) {
         for (const std::string& name : split(d.device, ' ')) {
             // forwarded only where the device has the AIDL allocator: elsewhere SurfaceFlinger waited for the host's forever
             if (name == "android.hardware.graphics.allocator.IAllocator" && deviceAidlHals("android.hardware.graphics.allocator").empty()) continue;
+            if (name == "android.hardware.media.c2.IComponentStore" && deviceAidlHals("android.hardware.media.c2").empty()) continue;
+            // an Android 15 vendor's libgpu_aux asks for it in AIDL: without it SurfaceFlinger waits forever at the first decoder frame
+            if (name == "vendor.mediatek.hardware.mms.IMms" && deviceAidlHals("vendor.mediatek.hardware.mms").empty()) continue;
             text += name + "\n", names.push_back(name);
         }
     }

@@ -73,6 +73,14 @@ void stageDeviceCodecXml(const Instance& inst) {
     for (const std::string& f : listDir(host))
         if (f.rfind("media_codecs", 0) == 0 && f.size() > 4 && f.substr(f.size() - 4) == ".xml")
             if (auto text = readFile(join(host, f))) writeFile(join(own, f), *text);
+    // an AIDL Codec2 store (an Android 15 vendor): its <hal> blocks go into the instance's VINTF
+    const std::string file = join(own, "vintf/manifest/device-codec2.xml"), hals = deviceAidlHals("android.hardware.media.c2");
+    unlink(file.c_str());
+    if (hals.empty()) return;
+    makeDirs(join(own, "vintf/manifest"));
+    // and Android's own "software" store (AAC and the rest of c2.android.*), declared on the system side of the device
+    const std::string software = "<hal format=\"aidl\"><name>android.hardware.media.c2</name><version>1</version><fqname>IComponentStore/software</fqname></hal>\n";
+    writeFile(file, "<manifest version=\"1.0\" type=\"device\">\n" + hals + software + "</manifest>\n");
 }
 
 // camera = device with an AIDL provider (an Android 15 vendor): cameraserver asks the VINTF for it, so the device's <hal> blocks for it
@@ -435,7 +443,7 @@ static void loadProperties(const Layout& l, const Instance& inst, const NativeEn
         // sets to aidl: loaded last (a plain property keeps the last value). The pool mask is Android's default (ION | BUFFERQUEUE), not apklayer.prop's
         // gralloc BLOB: the device's HAL takes only an ION/dmabuf handle as a linear input block (a BLOB one it reads as graphic: "Invalid rect info")
         std::string file = join(inst.runtimeDir, "media-device.prop");
-        writeFile(file, "media.c2.hal.selection=hidl\ndebug.stagefright.c2-poolmask=327680\n");
+        writeFile(file, std::string(deviceAidlHals("android.hardware.media.c2").empty() ? "media.c2.hal.selection=hidl\n" : "") + "debug.stagefright.c2-poolmask=327680\n");
         propFiles.push_back(file);
     }
     std::string derived = join(inst.runtimeDir, "derived.prop");

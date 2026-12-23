@@ -1,3 +1,8 @@
+## 2026-12-23: hardware video with an AIDL Codec2 vendor (Droidian mt6877)
+- Black picture: MediaTek's libgpu_aux (in SurfaceFlinger, sampling the decoder's buffers) asks for `vendor.mediatek.hardware.mms.IMms/default`; only the HIDL name was forwarded, so it waited forever. The AIDL name is forwarded where the vendor declares it.
+- `media` = device no longer refused for an AIDL Codec2: the store is forwarded and declared (with the "software" store) in the instance's VINTF.
+- Phone: red H.264 on screen through c2.mtk.avc.decoder (3 runs, one after a stop mid-decode), DEVICE PASS (H.264 encode/decode, AAC), software decoding still red.
+
 ## 2026-12-23: aconfig flag storage
 - Exported flags (read through android.os.flagging.AconfigPackage) were all their defaults: Robolectric's ShadowAconfigPackage answers every package as empty, and there is no /metadata/aconfig. Both shadowed: the framework's reader runs, and PlatformAconfigPackage maps the build's own `etc/aconfig/{package.map,flag.map,flag.val}` under android-root. `tools/stage root` copies them (a whole-image build writes them; taken here from the server's out-haydn, read only); no `aconfig create-storage` run needed. The stage step itself has not been run.
 - Behaviour: 875 exported flags of system (1 of system_ext) are the device's (true) in apps' libraries (SettingsLib) and in 4 framework flag packages (android.app.appfunctions, android.app.privatecompute, android.net.platform, android.permission). Compiled-constant flags (com.android.settings, most of the framework) and native readers are unchanged. A package in no partition now throws ERROR_PACKAGE_NOT_FOUND as on a device (Settings logs it for android.xr).
