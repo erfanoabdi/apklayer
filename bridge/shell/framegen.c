@@ -395,8 +395,9 @@ static int commit_due(struct fgwin *fg, long long T)
     memmove(fg->q, fg->q + 1, sizeof(struct fgpic) * (size_t)(fg->nq - 1));
     fg->nq--;
     fg->late = 0;
-    long long gap = fg->shown && fg->pic_idx >= 0 ? (T - fg->pic_idx) / (fg->stride_k > 0 ? fg->stride_k : 1) : 1;  /* pictures due since the last new one (its own included) */
+    long long gap = fg->shown && !fg->idled && fg->pic_idx >= 0 ? (T - fg->pic_idx) / (fg->stride_k > 0 ? fg->stride_k : 1) : 1;  /* pictures due since the last new one (its own included) */
     if (gap >= 1 && gap <= 16) { fg->due += (int)gap; fg->due_late += (int)gap - 1; }  /* refreshes that went by without one: late too (fgc_backoff) */
+    fg->idled = 0;
     flush_rel(fg, 0);
     fg->shown = 1; fg->shown_a = p.a; fg->shown_b = p.b; fg->shown_t = p.t;
     fg->c_idx = fg->pic_idx = T;
@@ -430,6 +431,7 @@ static void step(struct fgwin *fg, long long now)
     if (!fg->shown) return;                                /* nothing could be drawn yet: fgwin_poll tries again */
     if (!fg->nq && fg->shown_a == fg->cur && fg->shown_b == fg->cur) {  /* cur is on screen: idle until the next app frame */
         fg->cycle_ms = 0;
+        fg->idled = 1;
         fg->cb_last = 0;                                   /* the idle gap is no refresh interval */
         return;
     }
