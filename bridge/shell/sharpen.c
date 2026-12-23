@@ -56,7 +56,7 @@ static const char *FS_ZCAS =
     "float from(vec2 d) { return max(hud(uv - t * d), hud(uv + (1.0 - t) * d)); }\n"
     "void main() {\n"
     "  w0 = w2;\n"
-    "  if (w2 > 0.0 && texture2D(ct, vec2(0.5)).r > 0.5) w0 = hist > 0.0 ? smoothstep(0.3, 0.7, both(uv)) : 0.0;\n"  /* our field carries little of one frame into the other: a cut, or a turn past its reach that ZeroFG's still follows: its picture alone (b whole on a cut), ours on a HUD */
+    "  if (w2 > 0.0 && texture2D(ct, vec2(0.5)).b > 0.5) w0 = hist > 0.0 ? smoothstep(0.3, 0.7, both(uv)) : 0.0;\n"  /* our field carries little of one frame into the other: a cut, or a turn past its reach that ZeroFG's still follows: its picture alone (b whole on a cut), ours on a HUD */
     "  else if (w2 > 0.0) { float e = dot(abs(texture2D(tex, uv).rgb - texture2D(tex2, uv).rgb), vec3(1.0 / 3.0)), k = smoothstep(0.1, 0.275, e);\n"  /* the two disagree: one of them, not a double image: ZeroFG's, on static content (a HUD) ours */
     "    if (k > 0.0) { float m0 = texture2D(sm, uv).r, m = m0;\n"
     "      for (int i = 0; i < 12; i++) { float a = float(i) * 2.4; m += texture2D(sm, uv + sqrt((float(i) + 0.5) / 12.0) * 10.0 * vec2(cos(a), sin(a)) * px2).r; }\n"  /* a lone marked pixel in the moving world is no HUD */
