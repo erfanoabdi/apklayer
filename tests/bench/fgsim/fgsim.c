@@ -50,7 +50,7 @@ static long nd, npairs, ncopies, nunshown, ncommit, nlate, nmissed; static doubl
 struct cbk { const struct wl_callback_listener *l; void *data; int live, committed; };
 static struct cbk cbs[4096]; static int ncb;
 static long wakes;
-static int commit_pending; static double pend_ct;
+static int commit_pending; static double pend_ct; static double iv_last, iv_sum, iv_sq; static long iv_n;  /* time between new pictures on screen */
 static int surf_dummy;
 uint32_t wl_proxy_get_version(struct wl_proxy *p) { (void)p; return 6; }
 int wl_proxy_add_listener(struct wl_proxy *p, void (**impl)(void), void *data)
@@ -194,6 +194,9 @@ int main(void)
                     if (nl < 200000) lats[nl++] = vt - shown_ct;
                 }
             }
+            if (vt > 3e6 && last_ct >= 0 && vt - last_hitch >= 600000) {
+                if (shown_ct != last_ct) { if (iv_last > 0) { double d = (vt - iv_last) / 1000; iv_sum += d; iv_sq += d * d; iv_n++; } iv_last = vt; }
+            } else iv_last = 0;
             if (trace) fprintf(trace, "%.0f %.0f\n", vt, shown_pos);
             last_ct = shown_ct;
         }
@@ -205,6 +208,7 @@ int main(void)
     qsort(lats, nl, sizeof(double), cmpd);
     printf("%s %.0f Hz: refreshes %ld, holds %.1f/10s, jumps %.1f/10s, judder %.3f, latency p50 %.1f ms p95 %.1f ms, wakeups %.1f/s, commits %.1f/s\n", mode, hz, refreshes,
            holds * 10.0 / secs, jumps * 10.0 / secs, jud / nstep, lats[nl / 2] / 1000, lats[nl * 95 / 100] / 1000, wakes / secs, ncommit / secs);
+    printf("  new pictures: every %.2f ms, sd %.2f\n", iv_sum / iv_n, sqrt(fmax(0, iv_sq / iv_n - iv_sum / iv_n * (iv_sum / iv_n))));
     printf("  per 10 s: drawn %.1f (%.1f pairs estimated, %.1f copies), never shown %.1f, GPU %.1f ms (%.1f never shown), late %.1f (%.1f missed the refresh), commits %.1f, stillness probes %.1f\n",
            nd * 10 / secs, npairs * 10 / secs, ncopies * 10 / secs, nunshown * 10 / secs, gpu_ms * 10 / secs, waste_ms * 10 / secs, nlate * 10 / secs, nmissed * 10 / secs, ncommit * 10 / secs, n_probe * 10 / secs);
     return 0;
