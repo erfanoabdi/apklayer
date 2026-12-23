@@ -450,6 +450,7 @@ int fgwin_frame(struct window *w, int buf);   /* 1 = framegen owns this frame, 0
 int fgwin_upscales(const struct window *w);   /* the render filter runs after frame generation, on each picture at the game's size (1), or before it (0) */
 int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh);  /* the render filter's picture in output slot `slot`: 1 = framegen keeps it (and shows it) */
 void fgwin_forget(struct window *w, int buf); /* an app buffer was dropped: clear retention, abort a cycle that used it */
+int fgwin_holds(const struct window *w, int buf); /* framegen still needs app buffer buf: a wl_buffer release is not passed on, framegen gives it back */
 void fgwin_poll(struct window *w);            /* main loop: commit the tween in flight when its fence signals */
 int fgwin_timeout(struct window *w);          /* ms the main loop may sleep: to the next picture's refresh, 1000 (the hung-GPU and wedge watchdogs), -1 idle */
 int fgwin_idle_ms(const struct window *w);    /* ms until an idle window's frame generation gives its GPU memory back (0: now), -1 nothing to wait for */
