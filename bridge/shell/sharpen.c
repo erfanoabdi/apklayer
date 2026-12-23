@@ -768,7 +768,7 @@ static int pick_slot(struct sharpen *s, int ow, int oh, int *fresh)
         if (s->nobuf_w == ow && s->nobuf_h == oh) return -1;  /* failed at this size before: not three 4-byte-per-pixel allocations again on every frame */
         if (slot_make(s, o, ow, oh) < 0) { slot_free(s, o); s->nobuf_w = ow; s->nobuf_h = oh; fprintf(stderr, "[sharpen] no output buffer %dx%d (%d modifiers offered, gl error 0x%x)\n", ow, oh, s->accept_n, glGetError()); return -1; }
         *fresh = 1;
-        __atomic_and_fetch(&s->trimmed, ~(1u << k), __ATOMIC_RELAXED);
+        __atomic_or_fetch(&s->trimmed, 1u << k, __ATOMIC_RELAXED);  /* a new buffer: the wl_buffer of the old one goes, also when this picture is never shown */
     }
     slots_trim(s, k, ow, oh);
     return k;

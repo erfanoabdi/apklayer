@@ -63,7 +63,10 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
     sharpen_args += ['-DHAVE_SHARPEN_ZFG']
   endif
   if sharpen_src.length() > 0  # the pass alone, for tests/vm/sharpen.py (not installed)
-    executable('sharpen-test', ['../../tests/hals/sharpen-test.c', sharpen_src], dependencies: sharpen_deps + [dependency('threads'), meson.get_compiler('c').find_library('m')], c_args: sharpen_args, override_options: ['cpp_std=c++20'])
+    sharpen_test = executable('sharpen-test', ['../../tests/hals/sharpen-test.c', sharpen_src], dependencies: sharpen_deps + [dependency('threads'), meson.get_compiler('c').find_library('m')], c_args: sharpen_args, override_options: ['cpp_std=c++20'])
+    test('sharpen-win', executable('sharpen-win-test', ['../../tests/native/sharpen-win.c', generated], objects: sharpen_test.extract_objects(sharpen_src), include_directories: include_directories('.'),
+        dependencies: sharpen_deps + [cairo_dep, wl_client_dep, xkb_dep, dependency('threads'), meson.get_compiler('c').find_library('m')], c_args: sharpen_args, link_language: 'cpp'),
+      suite: 'shell', timeout: 30)  # the filter's window side over a fake Wayland: a resize never shows a slot's old wl_buffer
   endif
   test('window-mode', executable('window-mode-test', ['../../tests/native/window-mode.c', generated], include_directories: include_directories('.'),
       dependencies: [cairo_dep, gio_shell_dep, wl_client_dep, wl_cursor_dep, xkb_dep, meson.get_compiler('c').find_library('m')], link_args: ['-Wl,--unresolved-symbols=ignore-all']),

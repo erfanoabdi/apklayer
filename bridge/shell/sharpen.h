@@ -84,7 +84,7 @@ int sharpen_neural_capture(struct sharpen *s, int buf, int out_w, int out_h, int
 int sharpen_render_snapshot(struct sharpen *s, int snap, int out_w, int out_h, float sharpness, int *slot, int *fresh);
 int sharpen_slot_info(struct sharpen *s, int slot, struct sharpen_out *out);
 void sharpen_slot_release(struct sharpen *s, int slot);   /* the compositor is done with it */
-uint32_t sharpen_trimmed(struct sharpen *s);              /* the output slots (bits) whose buffers were freed since the last call and not made again: drop their wl_buffers */
+uint32_t sharpen_trimmed(struct sharpen *s);              /* the output slots (bits) whose buffers were freed or made again since the last call: drop their wl_buffers */
 int sharpen_slots_free(struct sharpen *s);                 /* output slots not held (made or not yet): framegen leaves the filter some */
 /* test aid: the pixels of the last rendered slot (out_w * out_h * 4, XRGB little endian) */
 int sharpen_readback(struct sharpen *s, int slot, void *rgba);

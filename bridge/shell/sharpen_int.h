@@ -91,7 +91,7 @@ struct sharpen {
     int aa_off, aa_smaa;                          /* APKLAYER_SHARPEN_AA=off|smaa: test knobs (no anti-aliasing; SMAA ultra where CMAA2 would run), not settings */
     int fp32;                                     /* RCAS in highp: APKLAYER_SHARPEN_FP16=0 (A/B) */
     struct slot out[SLOTS];
-    uint32_t trimmed;                             /* slots whose buffer was freed (sharpen_trimmed): their wl_buffers go too */
+    uint32_t trimmed;                             /* slots whose buffer was freed or made again (sharpen_trimmed): their wl_buffers go too */
     int peak, peak0, picks;                       /* output slots held at once, at most, in this stretch of picks and the one before (slots_trim) */
     int nobuf_w, nobuf_h;                         /* the output size no buffer could be made for (pick_slot does not try it again) */
     int last;
