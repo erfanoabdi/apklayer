@@ -262,6 +262,16 @@ public class ShadowHostPackageManager extends ShadowApplicationPackageManager {
     @Implementation
     protected java.util.List<android.content.pm.ApplicationInfo> getInstalledApplicationsAsUser(int flags, int userId) { return getInstalledApplications(flags); }
 
+    /** Apps cannot be moved: no volume to offer (Settings' app storage page took the shadow's null). */
+    @Implementation
+    protected java.util.List<android.os.storage.VolumeInfo> getPackageCandidateVolumes(android.content.pm.ApplicationInfo app) { return new java.util.ArrayList<>(); }
+
+    /** One user (SmsApplication's lookup, on Settings' app battery page, iterated the shadow's null). */
+    @Implementation
+    protected java.util.List<android.content.pm.ResolveInfo> queryBroadcastReceiversAsUser(android.content.Intent intent, int flags, android.os.UserHandle user) {
+        return queryBroadcastReceivers(intent, flags);
+    }
+
     /** The installed packages with their signatures as getPackageInfo has them (Robolectric's list skips it; F-Droid's update check refused a package without signers). */
     @Implementation
     @Override public java.util.List<android.content.pm.PackageInfo> getInstalledPackages(int flags) {

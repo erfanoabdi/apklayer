@@ -30,6 +30,9 @@ public class ShadowHostServiceManager extends ShadowServiceManager {
         addBinderService(binderServices, "deviceidle", android.os.IDeviceIdleController.class);  // Settings' app page: battery optimisation
         addBinderService(binderServices, "app_hibernation", android.apphibernation.IAppHibernationService.class);
         addBinderService(binderServices, "task_continuity", android.companion.datatransfer.continuity.ITaskContinuityManager.class);
+        addBinderService(binderServices, "ecm_enhanced_confirmation", android.app.ecm.IEnhancedConfirmationManager.class);  // nothing restricted
+        addBinderService(binderServices, "uri_grants", android.app.IUriGrantsManager.class);  // Settings' app storage page: no persisted grants
+        addBinderService(binderServices, "webviewupdate", android.webkit.IWebViewUpdateService.class);  // Settings' app battery page asks for the default provider: none named
         addBinderService(binderServices, "device_state", android.hardware.devicestate.IDeviceStateManager.class);  // the tree's SystemUI: DeviceStateManager
     }
 
@@ -109,10 +112,15 @@ public class ShadowHostServiceManager extends ShadowServiceManager {
             if ("domain_verification".equals(name) && method.getName().equals("getDomainVerificationUserState")) return HostDomainVerification.userState((String) args[0], (Integer) args[1]);
             // no screen lock set: CREDENTIAL_TYPE_NONE; the fake's 0 is no type at all (Settings' Security page threw on it)
             if ("lock_settings".equals(name) && method.getName().equals("getCredentialType")) return -1;
+            // one empty usage report per query: BatteryStatsManager takes the first of the list (Settings' battery and app pages)
+            if ("batterystats".equals(name) && method.getName().equals("getBatteryUsageStats"))
+                return new java.util.ArrayList<>(java.util.List.of(new android.os.BatteryUsageStats.Builder(new String[0]).build()));
             // tethering answers through a listener, and TetheringManager waits for it (ConditionVariable.block(60 s) on the app's clock, which stands
             // while the main thread waits): Play services' main thread hung in isTetheringSupported, its providers with it, and the hub's binder threads
             // that asked them; nothing started any more. A device without tethering answers TETHER_ERROR_UNSUPPORTED (3).
             if (args != null) for (Object arg : args) if (arg instanceof android.net.IIntResultListener listener) listener.onResult(3);
+            // content capture answers through a receiver too: none answered, the main thread waited 5 s per question (Settings' Privacy page)
+            if ("content_capture".equals(name) && args != null) for (Object arg : args) if (arg instanceof com.android.internal.os.IResultReceiver result) result.send(0, null);
             try {
                 Object answer = method.invoke(fake, args);
                 if (answer != null) return answer;
@@ -125,6 +133,8 @@ public class ShadowHostServiceManager extends ShadowServiceManager {
                 // a list is empty, not the fake's null: Play services ended iterating domain_verification's pending packages, Settings' Notifications page
                 // (getConversations) and Sound page (getAudioProductStrategies) theirs
                 if (method.getReturnType() == java.util.List.class) return new java.util.ArrayList<>();
+                Class<?> element = method.getReturnType().getComponentType();  // and an empty array (deviceidle's power allowlist, Settings' app battery page)
+                if (element != null && element != byte.class) return java.lang.reflect.Array.newInstance(element, 0);
                 return method.getReturnType() == android.content.pm.ParceledListSlice.class ? android.content.pm.ParceledListSlice.emptyList() : null;
             } catch (InvocationTargetException e) {
                 throw e.getCause();

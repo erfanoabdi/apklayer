@@ -239,9 +239,10 @@ final class ActivityTask {
             System.out.println("[apklayer] finished in onCreate: " + c.get().getClass().getName());
             if (finishedInCreate == null) finishedInCreate = c.get();
             Intent next = ((ShadowApplication) Shadow.extract(RuntimeEnvironment.getApplication())).getNextStartedActivity();  // what it started before (the intro screen)
+            // resumed first: the next start pauses it again, and a second onPause threw (Settings' All apps page finishes into its Compose one)
+            if (previous != null) previous.resume();
             if (next != null) launchStarted(next);
-            else if (previous != null) previous.resume();
-            else graceUntilMs = System.nanoTime() / 1_000_000 + 20000;  // a trampoline that starts the real screen from a coroutine (AnkiDroid's IntentHandler)
+            else if (previous == null) graceUntilMs = System.nanoTime() / 1_000_000 + 20000;  // a trampoline that starts the real screen from a coroutine (AnkiDroid's IntentHandler)
             return;
         }
         if (bottom) StartTrace.firstFrame(c.get());

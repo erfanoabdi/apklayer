@@ -14,7 +14,7 @@ upstream sources (<native>/aosp/robolectric-src); the result is compiled into na
 diff --git a/shadows/framework/src/main/java/org/robolectric/shadows/ShadowActivityThread.java b/shadows/framework/src/main/java/org/robolectric/shadows/ShadowActivityThread.java
 --- a/shadows/framework/src/main/java/org/robolectric/shadows/ShadowActivityThread.java
 +++ b/shadows/framework/src/main/java/org/robolectric/shadows/ShadowActivityThread.java
-@@ -102,7 +102,25 @@
+@@ -102,7 +102,31 @@
                    .getServiceInfo(componentName, ((Number) args[1]).intValue());
              }
            }
@@ -30,18 +30,24 @@ diff --git a/shadows/framework/src/main/java/org/robolectric/shadows/ShadowActiv
 +            long flags = args[0] instanceof Number ? ((Number) args[0]).longValue() : 0;
 +            return method.getReturnType().getConstructor(java.util.List.class).newInstance(RuntimeEnvironment.getApplication().getPackageManager().getInstalledPackages((int) flags));  // PackageInfoList
 +          }
++          if (method.getName().equals("getAppOpPermissionPackages")) {  // Settings' app page ("install unknown apps"): who asks for the permission
++            return RuntimeEnvironment.getApplication().getPackageManager().getInstalledPackages(PackageManager.GET_PERMISSIONS).stream()
++                .filter(p -> p.requestedPermissions != null && java.util.Arrays.asList(p.requestedPermissions).contains(args[0]))
++                .map(p -> p.packageName).toArray(String[]::new);
++          }
 +          System.out.println("[apklayer] IPackageManager." + method.getName() + ": not provided, answering a default");
 +          Class<?> returned = method.getReturnType();
 +          if (returned == boolean.class) return false;
 +          if (returned == int.class) return 0;
 +          if (returned == long.class) return 0L;
++          if (returned.isArray()) return java.lang.reflect.Array.newInstance(returned.getComponentType(), 0);
 +          if (java.util.List.class.isAssignableFrom(returned)) return java.util.Collections.emptyList();
 +          try { return returned.getConstructor(java.util.List.class).newInstance(java.util.Collections.emptyList()); } // ParceledListSlice, PackageInfoList...
 +          catch (ReflectiveOperationException notAList) { return null; }
          });
    }
  
-@@ -111,7 +129,14 @@
+@@ -111,7 +135,14 @@
      return RuntimeEnvironment.getActivityThread();
    }
  
