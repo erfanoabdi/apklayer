@@ -15,15 +15,13 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Ship the camera/codec libs (haydn), arm32 0.5.19 runtime, the Settings APKs and android-root's etc/aconfig files (owner's OK).
 
 ## Droidian
-- Slow start: 11 s cold with the AOT cache.
-- Small root (Droidian, 8 GB): no AOT cache; use /userdata by itself.
 - Vendor codec service can deadlock and needs a reboot.
 - `APKLAYER_AOT=off` crashes in libjvm.
 - Stack start once failed: "cannot open the display".
 
 ## Bugs
 - UTM: the `webview` test group fails.
-- Settings: no permission controller (App info says "No permissions requested"; Default apps does nothing); no search bar (SettingsIntelligence not shipped); Screen saver's summary says "null"; App info's buttons untested.
+- Settings: no search bar (SettingsIntelligence not shipped); App info's buttons untested.
 - Drag and drop: no hover feedback, no app to desktop.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
 - Hub dialogs without a requesting package guess their owner.
