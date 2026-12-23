@@ -1,3 +1,7 @@
+## 2026-12-22: Ubuntu Touch: dead black switcher cards reproduced and verified fixed (no code change)
+- Unfixed build, haydn: swipe F-Droid's card away and tap the launcher icon at once. 3 of 8 tries left a black card (with no apklayer process, or beside the live window); one more reopen started nothing. The closed copy was still ending (once 10 s, killed at its exit deadline); a launch that ends without a window leaves Lomiri's splash card.
+- With `closedLaunchEnded()` (9971a039) and the other fixes, the same steps 8 times: one card with content each time.
+
 ## 2026-12-22: Ubuntu Touch: dead switcher cards, repeat checks on haydn (no code change)
 - 8 random rounds of launcher taps, close, quick reopen, screen off and unlock: one F-Droid card with content after each. Closing the card 0.8-4.5 s into a launch: no card, no process left.
 - The two black cards with no process seen before the fixes were not reproduced on purpose; a replay of the screen-off launches on the unfixed build made none.
