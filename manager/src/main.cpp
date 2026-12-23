@@ -37,9 +37,9 @@ using manager::summary;
 namespace {
 
 
-// a stored render-filter value as the buttons name it: "sgsr1" (also for its old name, fast), FSR 1 ("sharp", also for the removed filters nis, sgsr, lanczos, anime4k, auto) or "off" (also when unset: the default)
+// a stored render-filter value as the buttons name it: "neural", "sgsr1" (also for its old name, fast, and the removed filters sharp, nis, sgsr, lanczos, anime4k, auto) or "off" (also when unset: the default)
 std::string framegenName(const std::string& v) { return v.empty() ? "off" : v == "3" || v == "max" ? "4" : v; }  // 3 and max are gone (2026-12-23): where stored they run as 4
-std::string filterName(const std::string& v) { return v == "fast" ? "sgsr1" : v.empty() ? "off" : v == "off" || v == "neural" || v == "sgsr1" ? v : "sharp"; }
+std::string filterName(const std::string& v) { return v.empty() ? "off" : v == "off" || v == "neural" ? v : "sgsr1"; }
 
 std::string field(const std::vector<std::string>& row, size_t i) { return i < row.size() ? row[i] : ""; }
 

@@ -321,9 +321,9 @@ int apklayer_display_present(struct apklayer_display *d, int slot, const struct 
     if (slot < 0 || slot >= SLOTS) return -EINVAL;
     if (d->headless) return 0; /* no consumer takes ownership of an invisible primary's buffers */
     int32_t m[21] = { 0 };
-    /* apklayer patch: the render filter (`apklayer settings` render-filter sharp, cli/run.cpp): a flags word after the damage; a shell that does not know
+    /* apklayer patch: the render filter (`apklayer settings` render-filter, cli/run.cpp): a flags word after the damage; a shell that does not know
      * it (len 80) ignores it, one that does resamples a buffer that is not the window's pixels with the upscale pass (bridge/shell/sharpen.c) */
-    { static int filter = -1; if (filter < 0) { const char *e = getenv("APKLAYER_RENDER_FILTER"); filter = !e || !*e || !strcmp(e, "off") ? 0 : e && !strcmp(e, "neural") ? 1 | (1 << 18) : e && !strcmp(e, "fast") ? 1 | (1 << 19) : 1;  /* bit 19: render-filter fast, the one-pass SGSR 1 filter (sharpen_fast.h; a shell without it runs FSR 1) */  /* bit 18: the neural upscaler (sharpen_nn.c) instead of FSR 1;   /* bit 0: FSR 1 on (off when unset or empty, the default; the removed filters nis, sgsr, lanczos, anime4k, auto read as FSR 1);
+    { static int filter = -1; if (filter < 0) { const char *e = getenv("APKLAYER_RENDER_FILTER"); filter = !e || !*e || !strcmp(e, "off") ? 0 : !strcmp(e, "neural") ? 1 | (1 << 18) : 1 | (1 << 19);  /* bit 0: the filter on (off when unset or empty, the default), SGSR 1 (sharpen_fast.h) for every value but neural; bit 18: the neural upscaler (sharpen_nn.c); bit 19: SGSR 1 for an older shell, which ran FSR 1 without it (today's does not read it);
          * bits 1-10 and bit 17 are unused (once render-text, render-aa, render-calm: those settings are gone, anti-aliasing is always CMAA2 ultra) and bits 3-6 too (the mode and the phases) */
         const char *sh = getenv("APKLAYER_RENDER_SHARPNESS");  /* bits 11-13: 1 off, 2 low, 3 medium, 4 high (0: medium) */
         if (sh) filter |= (!strcmp(sh, "off") ? 1 : !strcmp(sh, "low") ? 2 : !strcmp(sh, "medium") ? 3 : !strcmp(sh, "high") ? 4 : 0) << 11;
