@@ -26,6 +26,10 @@ public class ShadowHostServiceManager extends ShadowServiceManager {
         addBinderService(binderServices, "network_management", android.os.INetworkManagementService.class);
         addBinderService(binderServices, "lock_settings", com.android.internal.widget.ILockSettings.class);
         addBinderService(binderServices, "print", android.print.IPrintManager.class);  // PrintManager exists; its jobs are ShadowHostPrintManager's
+        addBinderService(binderServices, "system_update", android.os.ISystemUpdateManager.class);  // Settings' System page
+        addBinderService(binderServices, "deviceidle", android.os.IDeviceIdleController.class);  // Settings' app page: battery optimisation
+        addBinderService(binderServices, "app_hibernation", android.apphibernation.IAppHibernationService.class);
+        addBinderService(binderServices, "task_continuity", android.companion.datatransfer.continuity.ITaskContinuityManager.class);
         addBinderService(binderServices, "device_state", android.hardware.devicestate.IDeviceStateManager.class);  // the tree's SystemUI: DeviceStateManager
     }
 
@@ -115,6 +119,7 @@ public class ShadowHostServiceManager extends ShadowServiceManager {
                 if (method.getReturnType() == android.media.RoutingSessionInfo.class)  // the device's own route, which Settings' Sound page reads
                     return new android.media.RoutingSessionInfo.Builder("SYSTEM_SESSION", args != null && args.length > 0 && args[0] instanceof String caller ? caller : "android")
                             .addSelectedRoute("DEVICE_ROUTE").setSystemSession(true).build();
+                if (method.getName().equals("retrieveSystemUpdateInfo")) return new android.os.Bundle();  // no update known
                 if (method.getName().equals("getZenModeConfig")) return new android.service.notification.ZenModeConfig();  // Settings reads its manual rule
                 if (method.getReturnType() == java.util.Map.class) return new java.util.HashMap<>();  // MediaRouter2 iterates the router's system routes
                 // a list is empty, not the fake's null: Play services ended iterating domain_verification's pending packages, Settings' Notifications page

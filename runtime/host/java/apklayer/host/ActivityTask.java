@@ -152,6 +152,8 @@ final class ActivityTask {
             if (HostInstallIntents.handle(intent, wantsResult ? top : null)) return;  // the package installer's activities are the hub's
             if (top != null && HostVpnIntents.handle(intent, top, wantsResult)) return;  // VpnService.prepare()'s consent dialog is the hub's
             if (top != null && HostProjection.handle(intent, top, wantsResult)) return;  // the screen-capture consent (audio playback capture)
+            // the desktop is the home: an app sending MAIN/HOME (to step aside) must not open an installed app's HOME activity (Settings' FallbackHome)
+            if (Intent.ACTION_MAIN.equals(intent.getAction()) && intent.hasCategory(Intent.CATEGORY_HOME) && intent.getComponent() == null) return;
             if (HostPortals.open(intent)) return;
             if (top != null && HostPortals.requestPermissions(intent, request == null ? -1 : request.requestCode, top)) return;
             if (top != null && HostPortals.requestRole(intent, top, wantsResult)) return;

@@ -155,7 +155,7 @@ final class HostPortals {
      */
     static boolean hostAnswers(Intent intent) {
         String action = intent.getAction();
-        return action == null || Intent.ACTION_VIEW.equals(action) || Intent.ACTION_CHOOSER.equals(action) || isPicker(intent)
+        return action == null || (Intent.ACTION_MAIN.equals(action) && intent.hasCategory(Intent.CATEGORY_HOME)) || Intent.ACTION_VIEW.equals(action) || Intent.ACTION_CHOOSER.equals(action) || isPicker(intent)
                 || Set.of(PackageManager.ACTION_REQUEST_PERMISSIONS, RoleManager.ACTION_REQUEST_ROLE, Intent.ACTION_INSTALL_PACKAGE, Intent.ACTION_DELETE, Intent.ACTION_UNINSTALL_PACKAGE,
                         android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS, android.app.KeyguardManager.ACTION_CONFIRM_DEVICE_CREDENTIAL,
                         android.app.KeyguardManager.ACTION_CONFIRM_DEVICE_CREDENTIAL_WITH_USER).contains(action);

@@ -102,7 +102,7 @@ Apps expect Android's own content providers (settings, media, contacts, calendar
 
 ```sh
 for a in SettingsProvider MediaProvider ContactsProvider CalendarProvider DownloadProvider UserDictionaryProvider ExternalStorageProvider TelephonyProvider DocumentsUI LineageSettingsProvider LineageParts Settings; do
-    bin/apklayer install "$AL/prebuilts/arm64/system-apps/$a.apk"
+    bin/apklayer install --system "$AL/prebuilts/arm64/system-apps/$a.apk"
 done
 ```
 
