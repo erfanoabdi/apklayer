@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include "../../bridge/shell/sharpen.h"
 
-static struct { int fd; uint32_t stride, off; uint64_t mod; } src[2];  /* the first two producer buffers (fg_start) */
+static struct { int fd; uint32_t stride, off; uint64_t mod; } src[8];  /* the first producer buffers (fg_start uses two; with src[2] and fr < 2 below gcc 14 -O2 gets fr % 8 wrong from frame 8 on) */
 static void wait_fd(int fd) { if (fd >= 0) { struct pollfd pf = { fd, POLLIN, 0 }; poll(&pf, 1, 1000); close(fd); } }
 static double ms_since(const struct timespec *t0) { struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1); return (t1.tv_sec - t0->tv_sec) * 1e3 + (t1.tv_nsec - t0->tv_nsec) / 1e6; }
 
@@ -299,7 +299,7 @@ int main(int argc, char **argv)
         if (sharpen_readback(s, slot, out + (size_t)fr * ow * oh * 4) < 0) { fprintf(stderr, "readback failed\n"); return 6; }
         if (fr < 64) slots[fr] = slot;
         if (fr + 1 < nseq && !fge) sharpen_slot_release(s, slot);  /* frame generation keeps both filtered pictures as its sources */
-        if (fr < 2) { src[fr].fd = dup(dfd); src[fr].stride = stride; src[fr].off = off; src[fr].mod = gbm_bo_get_modifier(bo); }
+        if (fr < 8) { src[fr].fd = dup(dfd); src[fr].stride = stride; src[fr].off = off; src[fr].mod = gbm_bo_get_modifier(bo); }
         close(dfd);
     }
     if (getenv("SHARPEN_FG_START") && nseq == 2) { int rc = fg_start(s, w, h, atoi(getenv("SHARPEN_FG_START"))); sharpen_close(s); return rc; }
