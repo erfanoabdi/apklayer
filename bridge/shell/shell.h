@@ -441,11 +441,13 @@ int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh);  /* an im
 float sharpen_win_sharpness(const struct window *w);                 /* the render filter's sharpness for the window's render-sharpness (sharpen_render's) */
 void sharpen_win_slot_unbind(struct window *w, int slot);            /* a fresh output slot kept unshown: its next attach makes a new wl_buffer */
 void sharpen_win_trim(struct window *w);                             /* drops the wl_buffers of output slots whose memory was given back */
+int sharpen_win_busy(const struct window *w);  /* the render filter draws a frame of the app that is not shown yet */
 void sharpen_win_ep_add(int fd);  /* add/remove a fence fd to sharpen_win's shared epoll (sharpen_win_fd) so the main loop wakes on it */
 void sharpen_win_ep_del(int fd);
 /* the frame-generation scheduler (framegen.c) */
 int fgwin_want(const struct window *w);       /* frame generation is asked for on this window (the setting or APKLAYER_FRAMEGEN) */
 int fgwin_set(const struct window *w);        /* the window's framegen setting is on (whatever its state: paused, latched off) */
+void fgwin_rate(struct window *w, int buf);   /* an app frame, before anything else sees it: framegen steps aside while the game runs at a whole multiple (2 or more) of the display's rate */
 int fgwin_frame(struct window *w, int buf);   /* 1 = framegen owns this frame, 0 = fall back to the plain present */
 int fgwin_upscales(const struct window *w);   /* the render filter runs after frame generation, on each picture at the game's size (1), or before it (0) */
 int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh);  /* the render filter's picture in output slot `slot`: 1 = framegen keeps it (and shows it) */

@@ -129,6 +129,7 @@ int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int 
     shown_slot = slot; slot_new[slot] = 0; ncommit++; commit_pending = 1; commit_t = vt; pend_ct = slot_ct[slot]; pend_pos = slot_pos[slot]; plain_next = -1;
     return 0;
 }
+int sharpen_win_busy(const struct window *w) { (void)w; return 0; }
 void sharpen_win_ep_add(int fd) { watched[fd - 1000] = 1; }
 void sharpen_win_ep_del(int fd) { watched[fd - 1000] = 0; }
 void sharpen_win_trim(struct window *w) { (void)w; }
@@ -149,6 +150,7 @@ static struct phase phs[16]; static int nphs;
 static double env(const char *n, double d) { const char *e = getenv(n); return e ? atof(e) : d; }
 
 int fgwin_timeout(struct window *w) __attribute__((weak));
+void fgwin_rate(struct window *w, int buf) __attribute__((weak));
 int main(void)
 {
     srand((unsigned)env("SIM_SEED", 1));
@@ -175,13 +177,16 @@ int main(void)
     struct phase *ph = phs;
     if (nphs) { mode = "steps"; step_t = 1e6 + step_s; hz = ph->hz; per = 1e6 / hz; hz_mhz = (int)(env("SIM_SAYS", hz) * 1000); }
     #define STEP_END() do { ph->n++; ph->settle += step_chg / 1000; ph->settle_max = fmax(ph->settle_max, step_chg / 1000); } while (0)
+    double walk = env("SIM_WALK", 0), wfps = env("SIM_FPS", 30);  /* the rate wanders between SIM_FPS and SIM_FPS2 by so much (of itself) a second; SIM_HITCH: frames 50 ms longer a second */
+    double alt = env("SIM_ALT", 0) * 1e6;  /* SIM_FPS2 for so long after SIM_FPS for as long, in turn */
     double b_c = -1, b_arr = 0, b_max = 0; long nburst = 0, nslow = 0;  /* the last burst's last frame until it is on screen */
     #define BURST_END() do { double d = (vt - b_arr) / 1000; nburst++; nslow += d > 100; b_max = fmax(b_max, d); b_c = -1; } while (0)
-    int nback = 0, was_back = 0;
+    int nback = 0, was_back = 0, nfast = 0, was_fast = 0;
     vt = 1e6;
     #define NEWFRAME() do { double dt; \
         if (burst) { if (bi == bn) bi = 0; dt = bi++ ? 1000 * env("SIM_BD", 8) : 1e6 * env("SIM_GAP", 3) * (0.8 + 0.4 * rnd()); } \
-        else if (nphs || !strcmp(mode, "steady")) dt = 1e6 / (nphs ? ph->fps : env("SIM_FPS", 30)) * (1 + env("SIM_DJ", 0.02) * gauss()); \
+        else if (walk > 0) { wfps = fmin(env("SIM_FPS2", 30), fmax(env("SIM_FPS", 30), wfps * exp(walk * gauss() / sqrt(wfps)))); dt = 1e6 / wfps * (1 + env("SIM_DJ", 0.02) * gauss()); if (rnd() < env("SIM_HITCH", 0) / wfps) dt += 50000; } \
+        else if (nphs || !strcmp(mode, "steady")) dt = 1e6 / (nphs ? ph->fps : alt > 0 && fmod(c - 1e6, 2 * alt) >= alt ? env("SIM_FPS2", 30) : env("SIM_FPS", 30)) * (1 + env("SIM_DJ", 0.02) * gauss()); \
         else { fps += 0.3 * gauss(); fps = fmin(30, fmax(18, fps)); dt = 1e6 / fps * exp(env("SIM_SIG", 0.18) * gauss()); \
                double u = rnd(); if (u < 0.03) dt += 30000 + 50000 * rnd(); else if (u < 0.033) dt += 300000; } \
         next_c = c + dt; next_arr = next_c + 1000 * (env("SIM_RENDER", 15) + env("SIM_RJ", burst ? 0 : 2) * fabs(gauss())); } while (0)
@@ -216,6 +221,8 @@ int main(void)
             c = next_c;
             if (b < 0) { fprintf(stderr, "no free app buffer\n"); b = buf; }
             buf = (b + 1) % bufs; app_free[b] = 0; buf_ct[b] = c; buf_pos[b] = pos_of(c);
+            if (fgwin_rate) fgwin_rate(&win, b);
+            if (win.fg) { nfast += win.fg->fast != was_fast; was_fast = win.fg->fast; }
             if (!fgwin_frame(&win, b)) { app_free[b] = 1; commit_pending = 1; commit_t = vt; pend_ct = c; pend_pos = buf_pos[b]; }
             if (b_c >= 0) BURST_END();  /* not shown before the next burst */
             if (burst && bi == bn) { b_c = c; b_arr = vt; }
@@ -285,6 +292,6 @@ int main(void)
         for (int k = 0; k < 2; k++) printf(" %s: %.1f pictures/s, longest %.1f ms, motion off by %.2f ms, latency %.1f ms, backwards %.2f/s (%.1f ms)%s", k ? "then" : "first second", ph->p[k].pics / ph->p[k].secs,
             ph->p[k].longest, ph->p[k].jud / ph->p[k].pics, ph->p[k].lat / ph->p[k].refr, ph->p[k].back / ph->p[k].secs, ph->p[k].back_ms, k ? "\n" : ";");
     }
-    printf("  back-offs %d, at the end a picture every %d refreshes\n", nback, win.fg ? win.fg->stride_k : 0);
+    printf("  back-offs %d, at the end a picture every %d refreshes, %d switches to or from the game's own frames\n", nback, win.fg ? win.fg->stride_k : 0, nfast);
     return 0;
 }

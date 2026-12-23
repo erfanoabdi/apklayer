@@ -20,6 +20,12 @@
 #define FG_EASE 0.5           /* a new frame time moves the timeline by at most this part of the time that passes (fgc_ease) */
 #define FG_SLACK_US 5000      /* a picture drawn after the callback is committed this long before the next one (fgc_slack_us) */
 #define FG_COARSE_MS 1000     /* a coarser stride is taken after so long of being asked for */
+#define FG_FAST_IN 0.05       /* a game's own frames are shown where they are at most this uneven (fgc_fast; in refreshes) for FG_FAST_MS, */
+#define FG_FAST_JIT 0.07      /* ... its frames come at most this unevenly (jit_us, in refreshes), and none is longer than a refresh */
+#define FG_FAST_OUT 0.12      /* ... until they are more uneven than this for FG_FAST_OUT_MS */
+#define FG_FAST_MS 5000
+#define FG_FAST_OUT_MS 250
+#define FG_FAST_AVG_MS 500    /* the frame time for it is a mean over so long */
 #define FG_AHEAD_MAX 9        /* pictures drawn ahead: a pair's refreshes (4 at 30 fps on 120 Hz, 6 at 20 on 120 or 30 on 180, 9 at 20 on 180) */
 #define FG_Q (FG_AHEAD_MAX + 1)
 #define FG_STILL_EVERY 8      /* while things move, every 8th pair is probed for stillness; while they do not, every pair */
@@ -54,6 +60,9 @@ struct fgwin {
     double ease_us, ease_t;   /* what the timeline still has to follow of the frame time's last changes, from ease_t on (fgc_ease) */
     double per_was;           /* the refresh period the queue and the stride were made for (fgc_rate_changed) */
     double arr_us;            /* smoothed arrival of cur */
+    int fast;                 /* the game runs at a whole multiple of the display's rate: its frames go the plain way (fgwin_rate); 2: over, but the filter still draws one of them */
+    double fast_r;            /* the frame time in refreshes, a mean (fgc_fast) */
+    long long fast_ms;        /* since when the frame time asks for the other state (0: it does not) */
     double jit_us;            /* mean |arrival - prediction| (the margin) */
     double margin_s;          /* the margin in use (margin_us) */
     int gpu_none, gpu_fence_only;  /* fences without a timer result; 1: the driver gives none, the fence time is measured */
@@ -113,6 +122,7 @@ void fgc_lock_grid(struct fgwin *fg, long long now, int next);  /* after it: the
 void fgc_track(struct fgwin *fg, long long now);             /* an app frame came at now */
 double fgc_ease(const struct fgwin *fg, double disp);        /* added to the timeline at display time disp */
 int fgc_rate_changed(struct fgwin *fg);                      /* a callback: 1 = the display runs at another rate now, the queue fits no more */
+int fgc_fast(struct fgwin *fg);                              /* after fgc_track: 1 while the game's own frames are as even as generated ones */
 double fgc_margin_us(struct fgwin *fg, double per);          /* once a refresh */
 double fgc_slack_us(double per);                             /* a commit is made at least so long before its refresh */
 double fgc_draw_us(const struct fgwin *fg);                  /* what a pair's first picture takes at most, nearly always */
