@@ -15,7 +15,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Ship the camera/codec libs (haydn), arm32 0.5.19 runtime, the Settings APKs and android-root's etc/aconfig files (owner's OK).
 
 ## Droidian
-- Slow start: about 15 s cold, 13 s with the instance running.
+- Slow start: 11 s cold with the AOT cache.
+- Small root (Droidian, 8 GB): no AOT cache; use /userdata by itself.
 - Vendor codec service can deadlock and needs a reboot.
 - `APKLAYER_AOT=off` crashes in libjvm.
 - Stack start once failed: "cannot open the display".

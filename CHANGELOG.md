@@ -23,6 +23,9 @@
 ## 2026-12-23: Screen saver off
 - Settings' Display page read "On / null": there is no screen saver to name. `screensaver_enabled` is 0. Droidian: six main pages opened, no crash.
 
+## 2026-12-23: Droidian cold start with the AOT cache
+- `~/.cache/apklayer` linked to `/userdata/apklayer/cache` by hand on the test phone (218 GB free; the 7.9 GB root had no room to train): cache trained in 70 s, hello.system cold 10.6-11.2 s (13.4-16.6 s without).
+
 ## 2026-12-23: AOT recording no longer fills a small disk
 - Droidian mt6877 (7.9 GB root): seven recording spares left 780 MB of configurations and the disk at 100%. Spares record only with 1.5 GB free.
 
