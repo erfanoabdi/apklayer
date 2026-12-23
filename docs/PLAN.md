@@ -39,7 +39,13 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Godot 4 game crashes compiling shaders (x86_64).
 - VP9 async decoder.
 - Scoped storage: old links in the app's own data.
-- Frame generation: heavy first frame at 1080p, +20 ms at 30 fps.
+- Frame generation: about 10 ms of latency at 60 Hz on top of the one frame it holds.
+- Frame generation: unfiltered for 3 to 5 s at a first start, then a short hitch.
+- Frame generation: HUD parts that move double; small dialogues tear for a frame; thin fast objects vanish.
+- Frame generation on integrated GPUs: a fixed HUD smears.
+- Frame generation: opening or closing its window holds the other windows for up to 0.3 s.
+- Shell: a GPU reset is not noticed; it crashes when the compositor ends while a filter is being prepared.
+- Shell: a size change can give a buffer back to the app twice.
 - arm32 on x86_64: gamepads, large video.
 - Desktop: Android keyboard shows no window.
 - Clipboard: no paste in manager on Lomiri/GNOME; UT copies HTML/images as text.
@@ -50,7 +56,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - AV1 through VA; Intel Arc/Xe buffers and VP8.
 - Game A/B for berberis 0304 and 0306.
 - CPU-drawn tiled windows (NVIDIA PC); ANGLE on arm64 desktop.
-- 3DMark through its UI; frame generation in a real game, 120 Hz.
+- 3DMark through its UI; frame generation in a real game, over 60 Hz, on GNOME and wlroots, on AMD and Intel.
 - Scaled single layer; fp16 filter speed on a phone.
 - videoview: assert which GPU ran.
 - NewPipe fullscreen player.
