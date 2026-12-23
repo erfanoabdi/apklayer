@@ -34,7 +34,7 @@ struct fgpic {
 struct fgwin {
     struct window *w;
     struct sharpen *s;        /* the window's sharpen instance (sharpen_win_ready) */
-    int n;                    /* the multiplier floor (2 or 4) */
+    int n;                    /* the multiplier floor (2, 4 or 6) */
     int slots;                /* 0: the pictures are app buffers (no filter on them), 1: output slots the render filter drew (fgwin_picture) */
     int pp, prev, cur;        /* pictures retained for the blend, oldest first (-1 none) */
     long long seq, seqof[16]; /* arrival numbers (seqof[id]: the arrival of the picture in buffer/slot id): a pair's motion is estimated once (sharpen_flow.c) */

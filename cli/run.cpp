@@ -295,7 +295,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
                 else if (line.compare(0, eq, "window-mode." + package) == 0) specific = line.substr(eq + 1);
             }
             if (!specific.empty() || !general.empty()) ne.env["APKLAYER_WINDOW_MODE"] = nj.env["APKLAYER_WINDOW_MODE"] = specific.empty() ? general : specific;
-            std::string scale, scaleOwn, filter, filterOwn, shS, shOwn, fgS, fgOwn;  // render-filter (sharp|off, the app's own render-filter.<package> first): the shell's upscale pass  // the render scale (render-scale, the app's own render-scale.<package> first): a fullscreen game's share of the window's pixels  // framegen (off|2|4, the app's own framegen.<package> first): the shell's frame generation
+            std::string scale, scaleOwn, filter, filterOwn, shS, shOwn, fgS, fgOwn;  // render-filter (sharp|off, the app's own render-filter.<package> first): the shell's upscale pass  // the render scale (render-scale, the app's own render-scale.<package> first): a fullscreen game's share of the window's pixels  // framegen (off|2|4|6, the app's own framegen.<package> first): the shell's frame generation
             for (const std::string& line : split(readFile(join(inst.root, "settings")).value_or(""), '\n')) {  // the navigation bar on desktop windows (navbar auto|on|off)
                 if (line.compare(0, 7, "navbar=") == 0) ne.env["APKLAYER_NAVBAR"] = nj.env["APKLAYER_NAVBAR"] = line.substr(7);
                 if (line.compare(0, 13, "render-scale=") == 0) scale = line.substr(13);

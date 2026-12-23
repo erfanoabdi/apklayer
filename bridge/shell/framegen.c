@@ -1,5 +1,5 @@
 /* Frame generation (apklayer patch): the present scheduler of the GLES pass (sharpen.c's framegen_render; the picture moves the content along the
- * pair's motion, sharpen_flow.c / ZeroFG). With a multiplier N (2 or 4; the per-app setting or APKLAYER_FRAMEGEN) every refresh of the
+ * pair's motion, sharpen_flow.c / ZeroFG). With a multiplier N (2, 4 or 6; the per-app setting or APKLAYER_FRAMEGEN) every refresh of the
  * window shows the picture at t between prev and cur, t being where that refresh's display time, one app frame and the margin back, falls between
  * prev's and cur's arrivals (each pair spans its own frames' arrivals: a long frame's motion is shown over its own length). The motion is spaced by time, not by a step count: a 30 fps app on 180 Hz gets six evenly spaced pictures, 50 fps on 180 Hz
  * (3.6 refreshes a frame) as well, and nothing is held for a leftover refresh or cut off when the next frame comes early (the stutter of the first,
@@ -50,8 +50,8 @@
 
 static int fg_global_off;     /* a draw failure anywhere stops framegen for every window (main thread only) */
 
-/* a multiplier as it is used: 0 (off), 2 or 4. 3 and max are gone (2026-12-23): where one is still stored or asked for it is 4, never fewer pictures */
-static int whole_n(int n) { return n < 2 ? 0 : n == 2 ? 2 : 4; }
+/* a multiplier as it is used: 0 (off), 2, 4 or 6. 3 and max are gone (2026-12-23): where one is still stored or asked for it is 4, never fewer pictures */
+static int whole_n(int n) { return n < 2 ? 0 : n == 2 || n == 6 ? n : 4; }
 
 /* the env multiplier, read once: 0 = not set (unset, "1", non-numeric, < 2) */
 static int framegen_n(void)

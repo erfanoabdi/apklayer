@@ -242,10 +242,10 @@ Overlay {
                     if root.card(root.tight ? 2 : 1) : SettingCard {
                         tight: root.tight;
                         title: "Frame generation (beta)";
-                        help: "Adds in-between frames (at least 2 or 4 pictures a frame; fewer where the GPU cannot keep up). About one frame more latency. On the next start.";
+                        help: "Adds in-between frames (at least 2, 4 or 6 pictures a frame; fewer where the screen or the GPU cannot keep up). About one frame more latency. On the next start.";
                         ChoiceRow {
-                            labels: ["Off", "2x", "4x"];
-                            values: ["off", "2", "4"];
+                            labels: ["Off", "2x", "4x", "6x"];
+                            values: ["off", "2", "4", "6"];
                             current: Backend.app-framegen-setting;
                             enabled: !Backend.busy;
                             reserve: root.reserve;
