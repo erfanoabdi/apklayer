@@ -137,7 +137,7 @@ switches above the same way.
 Paths and ids the launcher computes and the native and Java sides read: `APKLAYER_INSTANCE`, `_INSTANCE_ROOT`, `_NATIVE`, `_ANDROID_LIBS`, `_ANDROID_ROOT`,
 `_BT`, `_DEPS`, `_ROOT`, `_BUILD`, `_JAVA`, `_CLI`, `_LOGS`, `_STORAGE`, `_DATA`, `_OWN_DATA`, `_PROPERTIES`, `_APK_PATHS`, `_HOST_LIBS`,
 `_HOST_BINDER`, `_HOST_HWBINDER`, `_BINDER`, `_BINDER_DIR`, `_RENDER_NODE`, `_COMPOSITOR_NODE`, `_GLES_VERSION`, `_ANGLE_ACTIVE`, `_VULKAN_HOST`, `_VULKAN_VERSION`,
-`_NO_SYSTEM_SERVER`, `_WINDOW_MODE`, `_SHELL`, `_APP_SHELL`, `_APP_ID_PREFIX`; per launch: `_INTENT_FILE`, `_INTENT_TEXT`, `_RESULT_FILE`,
+`_NO_SYSTEM_SERVER`, `_WINDOW_MODE`, `_WINDOW_OPEN`, `_SHELL`, `_APP_SHELL`, `_APP_ID_PREFIX`; per launch: `_INTENT_FILE`, `_INTENT_TEXT`, `_RESULT_FILE`,
 `_COMPONENT_HOST`, `_ISOLATED`, `_PROCESS`; pipes between our processes: `_DAEMON_READY_FD`, `_HUB_READY_FD`, `_SHELL_READY_FD`, `_STARTED_FD`,
 `_SPARE_FD`, `_GUEST_ENV_FD`, `_STACK_PREPARED`; services started on first use: `_LAZY_NAMES`, `_LAZY_FIFO`, `_LAZY_SERVICE`; the sandbox and
 apklayerd: `_SANDBOX` (opt-in, docs/INSTALL.md), `_SANDBOX_PRELOAD`, `_SANDBOX_STORAGE`, `_PEER_PID`, `_BROKER`, `_BROKER_HOME`, `_BROKER_LOG`,

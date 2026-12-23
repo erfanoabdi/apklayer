@@ -1,10 +1,11 @@
-// Instances: each an Android of its own (binder devices, /data, /storage, property store). Selecting one points every other page at it.
+// Instances: each an Android of its own (binder devices, /data, /storage, property store). Selecting one points every other page at it and opens its page.
 import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, IconButton, Switch } from "@material";
 import { Backend, AppIcons } from "backend.slint";
 import { Row, Tag, ChoiceRow, PagerBar, Metrics, PageBody, Overlay } from "widgets.slint";
 
 export component InstancesPage {
     callback confirm(kind: string, target: string);
+    callback open();   // the selected instance's page (instance.slint)
 
     property <string> view: "Instances";
     property <bool> gpu-tab: root.view == "GPU" && Backend.gpus.length > 1;
@@ -51,7 +52,7 @@ Overlay {
                                 // a 320 dp phone: the name needs the icon's room
                                 icon: holder.width < 360px ? @image-url("") : inst.binder ? AppIcons.layers : AppIcons.admin;
                                 selected: inst.id == Backend.instance;
-                                clicked => { Backend.select-instance(inst.id); }
+                                clicked => { Backend.select-instance(inst.id); root.open(); }
                                 // a narrow cell has the highlight only: the chip cut the state text
                                 if inst.id == Backend.instance && holder.width / Metrics.list-cols >= 480px : Tag { text: "Selected"; strong: true; }
                                 if !inst.binder : IconButton { icon: AppIcons.admin; tooltip: "Set up binder devices"; clicked => { Backend.setup-binder(inst.id); } }

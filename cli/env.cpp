@@ -261,6 +261,9 @@ static std::string vulkanDriverLines(const std::string& lib) {
         std::string name = "vulkan." + deviceProperty(key) + ".so", path = "/vendor/" + lib + "/hw/" + name;
         if (name.size() > 10 && exists(path)) lines += name + " " + path + "\n";
     }
+    // a gralloc 5 vendor's stable-C mapper (mapper.<name>.so), which libui loads by its bare name the same way
+    for (const std::string& f : listDir("/proc/self/root/vendor/" + lib + "/hw"))
+        if (f.rfind("mapper.", 0) == 0 && f.size() > 10 && f.compare(f.size() - 3, 3, ".so") == 0) lines += f + " /vendor/" + lib + "/hw/" + f + "\n";
     return lines;
 }
 
@@ -486,7 +489,8 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
         fprintf(stderr, "apklayer: ANGLE GLES enabled (%s backend, %s)\n", angleVulkan ? "Vulkan" : "OpenGL ES",
                 gpu ? gpu->node.c_str() : "automatic GPU");
     }
-    std::string gles = angleVulkan ? "3.2" : hostGles(layout, env);
+    // graphics = device: the version is the device's ro.opengles.version, and eglinfo here would probe libhybris (Droidian's segfaults, on every launch)
+    std::string gles = angleVulkan ? "3.2" : deviceGraphics(layout, instance) ? "" : hostGles(layout, env);
     if (size_t sp = gles.find(' '); sp != std::string::npos) gles.resize(sp), env["APKLAYER_GLES_AEP"] = "1";
     if (useAngle && !angleVulkan) {
         // ANGLE's GL renderer caps GLES at 3.1 even on a host GLES 3.2 driver.

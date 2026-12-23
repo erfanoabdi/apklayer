@@ -18,6 +18,8 @@ public final class Main {
     /** The arm64 native runtime jar (bin/apklayer, PLAN archive P7) whose library Robolectric's loader extracts. The app's classes and APK are not the sandbox's:
      *  they get a loader of their own ({@link AppClassLoader}), its resources come from the manifest's APK path. Every process kind shares one sandbox. */
     private static AndroidSandbox sandbox() {
+        // Robolectric reads java.version's parts as numbers: an early-access JDK's "25-ea" (Droidian's openjdk-25) failed there
+        System.setProperty("java.version", System.getProperty("java.version").replaceFirst("-.*", ""));
         String nativeJar = System.getProperty("apklayer.nativejar");
         return SandboxBuilder.newBuilder().addClasspathEntries(nativeJar == null ? List.of() : List.of(Path.of(nativeJar)))
                 .setSdkVersion(36).build();

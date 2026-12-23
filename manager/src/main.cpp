@@ -165,6 +165,14 @@ public:
         std::string windowMode;
         for (const auto& r : s.settings) if (field(r, 0) == "window-mode") windowMode = field(r, 1);
         b.set_window_mode_setting(slint::SharedString(windowMode));
+        std::string windowOpen;
+        appOpen_.clear();  // window-open.<package>
+        for (const auto& r : s.settings) {
+            if (field(r, 0) == "window-open" && field(r, 1) != "normal") windowOpen = field(r, 1);
+            if (field(r, 0).rfind("window-open.", 0) == 0) appOpen_[field(r, 0).substr(12)] = field(r, 1);
+        }
+        b.set_window_open_setting(slint::SharedString(windowOpen));
+        b.set_app_window_open_setting(slint::SharedString(appOpen_[current_]));
         std::string navbar;
         for (const auto& r : s.settings) if (field(r, 0) == "navbar") navbar = field(r, 1);
         b.set_navbar_setting(slint::SharedString(navbar));
@@ -254,6 +262,7 @@ public:
     }
 
     std::map<std::string, std::string> appModes_;
+    std::map<std::string, std::string> appOpen_;
     std::map<std::string, std::string> appScales_;  // render-scale.<package>
     std::map<std::string, std::string> appFilters_;  // render-filter.<package>
     std::map<std::string, std::string> appSharp_;    // render-sharpness.<package>
@@ -617,6 +626,7 @@ private:
                 if (auto e = b.get_apps()->row_data(i); e && e->package == pkg) b.set_current_app(*e);
             b.set_has_current_app(true);
             b.set_app_window_mode_setting(slint::SharedString(appModes_[current_]));
+            b.set_app_window_open_setting(slint::SharedString(appOpen_[current_]));
             b.set_app_render_scale_setting(slint::SharedString(appScales_[current_]));
             b.set_app_render_filter_setting(slint::SharedString(ownName(filterName, appFilters_[current_])));
             b.set_app_render_sharpness_setting(slint::SharedString(appSharp_[current_]));
@@ -649,6 +659,16 @@ private:
         b.on_remove_instance([this](slint::SharedString id) {
             if (std::string(id) == cli_.instance) { cli_.instance = defaultInstance(cli_); ui_->global<Backend>().set_instance(slint::SharedString(cli_.instance)); }
             action("Removing instance", {"instance", "remove", std::string(id)});
+        });
+        b.on_wipe_instance([this](slint::SharedString id) {
+            auto instances = ui_->global<Backend>().get_instances();
+            bool alwaysOn = false;
+            for (size_t i = 0; i < instances->row_count(); i++)
+                if (auto e = instances->row_data(i); e && e->id == id) alwaysOn = e->autostart;
+            // the wipe stops it: an always-on one comes back up, as after an update
+            std::function<void()> after;
+            if (alwaysOn) after = [cli = cli_, one = std::string(id)] { cli.run({"instance", "autostart", one, "on"}); };
+            action("Wiping instance data", {"instance", "wipe", std::string(id)}, "", after);
         });
         b.on_setup_binder([this](slint::SharedString id) {
             if (root_.empty()) { message("The setup script is not found beside the CLI"); return; }
@@ -695,6 +715,7 @@ private:
         b.on_unset_prop([this](slint::SharedString k) { action("Saving", {"prop", "unset", std::string(k)}); });
         b.on_preview_render_scale([this](int pct) { showResolution(pct); });
         b.on_set_setting([this](slint::SharedString k, slint::SharedString v) {
+            if (std::string(k).rfind("window-open.", 0) == 0) ui_->global<Backend>().set_app_window_open_setting(v);
             if (std::string(k).rfind("window-mode.", 0) == 0) ui_->global<Backend>().set_app_window_mode_setting(v);
             if (std::string(k).rfind("render-filter.", 0) == 0) { appFilters_[std::string(k).substr(14)] = std::string(v); ui_->global<Backend>().set_app_render_filter_setting(v); }
             if (std::string(k).rfind("render-sharpness.", 0) == 0) { appSharp_[std::string(k).substr(17)] = std::string(v); ui_->global<Backend>().set_app_render_sharpness_setting(v); }
@@ -732,8 +753,9 @@ bool writePng(const std::string& path, const slint::SharedPixelBuffer<slint::Rgb
 static void lomiriScale() {
     const char* grid = getenv("GRID_UNIT_PX");
     double scale = grid ? atof(grid) / 8 : 0;
-    // the GL renderer (libhybris EGL on Halium) draws no frame after a turn of the phone and the window stays at its old size; SLINT_BACKEND wins
-    if (grid) setenv("SLINT_BACKEND", "winit-software", 0);
+    // the GL renderer (libhybris EGL on Halium: any Halium phone, /android) draws no frame after a turn of the phone and the window stays at its old
+    // size, and crashes inside a MediaTek phone's vendor layer (libGLES_meow); SLINT_BACKEND wins
+    if (grid || access("/android/system", F_OK) == 0) setenv("SLINT_BACKEND", "winit-software", 0);
     if (getenv("SLINT_SCALE_FACTOR") || scale <= 1) return;
     char text[32];
     snprintf(text, sizeof text, "%.3f", scale);

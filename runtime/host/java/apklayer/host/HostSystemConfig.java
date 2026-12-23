@@ -203,16 +203,21 @@ final class HostSystemConfig {
         }
         String pkg = app.getPackageName();
         String[] asked;
-        try { asked = app.getPackageManager().getPackageInfo(pkg, PackageManager.GET_PERMISSIONS).requestedPermissions; }
+        boolean systemUid;  // a system app sharing the system uid (1000 on a device) holds every permission, as HubPackages.holds has it (Settings: BLUETOOTH_CONNECT)
+        try {
+            android.content.pm.PackageInfo own = app.getPackageManager().getPackageInfo(pkg, PackageManager.GET_PERMISSIONS);
+            asked = own.requestedPermissions;
+            systemUid = "android.uid.system".equals(own.sharedUserId) && (app.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0;
+        }
         catch (PackageManager.NameNotFoundException e) { System.out.println("[apklayer] system config: " + e); return; }
         if (asked == null) return;
-        boolean system = privileged.containsKey(pkg);  // a package in the privileged allowlist is a platform-signed system app
+        boolean system = systemUid || privileged.containsKey(pkg);  // a package in the privileged allowlist is a platform-signed system app
         Set<String> allowed = privileged.getOrDefault(pkg, Set.of());
         Set<String> blocked = denied.getOrDefault(pkg, Set.of());
         Set<String> grant = new HashSet<>();
         for (String permission : asked) {
             String level = levels.getOrDefault(permission, "");
-            boolean ok = "normal".equals(level) || "appop".equals(level)  // normal and "appop" (draw over other apps, write settings...) are granted at install
+            boolean ok = systemUid || "normal".equals(level) || "appop".equals(level)  // normal and "appop" (draw over other apps, write settings...) are granted at install
                     || ("dangerous".equals(level) && HostRuntimePermissions.granted(pkg, permission, app.getApplicationInfo().targetSdkVersion))  // runtime ones: as the person answered (HubPermissionPrompt)
                     || (system && ("signature".equals(level) || allowed.contains(permission)))  // platform-signed system apps hold signature permissions
                     || defaultGrants.getOrDefault(pkg, Set.of()).contains(permission);
@@ -221,6 +226,11 @@ final class HostSystemConfig {
                 org.robolectric.Shadows.shadowOf(app.getPackageManager()).setShouldShowRequestPermissionRationale(permission, true);
         }
         if (system) System.out.println("[apklayer] privileged system app " + pkg);
+        if (systemUid) {  // Settings' Modes and Sound pages
+            org.robolectric.shadows.ShadowNotificationManager notifications = Shadows.shadowOf(app.getSystemService(android.app.NotificationManager.class));
+            notifications.setNotificationPolicyAccessGranted(true);
+            notifications.setConsolidatedNotificationPolicy(new android.app.NotificationManager.Policy(0, 0, 0));
+        }
         if (!grant.isEmpty()) ((org.robolectric.shadows.ShadowApplication) org.robolectric.shadow.api.Shadow.extract(app)).grantPermissions(grant.toArray(new String[0]));
     }
 }

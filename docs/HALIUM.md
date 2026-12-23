@@ -540,3 +540,9 @@ weston's VNC backend stops repainting (no frame callbacks, no buffer releases) w
   source as a bottom inset whatever its frame ("TODO: non-floating IME always intersects at bottom"). A frame along the content's side made the app see the
   keyboard over the whole content (bottom inset = the content's height; tried on a simulated phone, turned 270). A side inset needs a framework patch
   (a new android-all); the shell keeps `ime = turn ? 0`.
+
+## Droidian on MediaTek mt6877 (Volla Quintus, vendor API 35, 2026-12-23)
+- Gralloc 5: the device's AIDL allocator and stable-C `mapper.mediatek.so`; their vintf fragments are staged into the instance (`cli/stack.cpp` `undeclareOwnGraphics`), `IAllocator` is in the graphics HAL list.
+- Mali needs property names over 63 characters (`PROP_NAME_MAX` 128); apps also read the device's other `ro.*`, under apklayer's own.
+- AIDL Codec2: not supported, `media` is apklayer's (docs/PLAN.md).
+- Testing over SSH: phosh freezes apps and the on-screen keyboard while the screen is off (mobile-power-saver), and runs at 500 MHz; wake it before timing anything.

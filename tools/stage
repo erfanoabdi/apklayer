@@ -97,6 +97,9 @@ def stage_root(product=None, dest=None, tree=TREE):
             'system/etc/permissions', 'system/etc/compatconfig', 'system/etc/sysconfig', 'system/etc/default-permissions', 'system/etc/vintf/manifest.xml',
             'system/fonts', 'system/etc/fonts.xml', 'system/etc/font_fallback.xml', 'system/etc/security/cacerts', 'system/framework/org.lineageos.platform-res.apk',
             'apex/com.android.i18n/etc', 'apex/com.android.tzdata/etc', 'system/bin/sh', 'system/bin/toybox', 'system/bin/toolbox', 'system/bin/getprop')
+    # aconfig's flag storage (ShadowHostAconfig), built with a whole image only: skipped where the tree has none
+    orb_tar(sink('.'), '--ignore-failed-read', r'--transform=s,^system/\(system_ext\|product\)/,\1/,', '-C', out,
+            *(p + '/etc/aconfig' for p in ('system', 'system_ext', 'product', 'system/system_ext', 'system/product')))
     # the optional shared libraries apps declare (<uses-library>, HostSharedLibraries) as JVM classes at the path their etc/permissions/<name>.xml names:
     # the javac output of each library module (architecture independent; the device's jar there is DEX)
     jar = lambda base, name: '%s/out/soong/.intermediates/%s/android_common/repackaged-jarjar/javac/%s.jar' % (tree, base, name)

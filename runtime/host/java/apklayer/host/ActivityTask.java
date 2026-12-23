@@ -152,6 +152,8 @@ final class ActivityTask {
             if (HostInstallIntents.handle(intent, wantsResult ? top : null)) return;  // the package installer's activities are the hub's
             if (top != null && HostVpnIntents.handle(intent, top, wantsResult)) return;  // VpnService.prepare()'s consent dialog is the hub's
             if (top != null && HostProjection.handle(intent, top, wantsResult)) return;  // the screen-capture consent (audio playback capture)
+            // the desktop is the home: an app sending MAIN/HOME (to step aside) must not open an installed app's HOME activity (Settings' FallbackHome)
+            if (Intent.ACTION_MAIN.equals(intent.getAction()) && intent.hasCategory(Intent.CATEGORY_HOME) && intent.getComponent() == null) return;
             if (HostPortals.open(intent)) return;
             if (top != null && HostPortals.requestPermissions(intent, request == null ? -1 : request.requestCode, top)) return;
             if (top != null && HostPortals.requestRole(intent, top, wantsResult)) return;
@@ -237,9 +239,10 @@ final class ActivityTask {
             System.out.println("[apklayer] finished in onCreate: " + c.get().getClass().getName());
             if (finishedInCreate == null) finishedInCreate = c.get();
             Intent next = ((ShadowApplication) Shadow.extract(RuntimeEnvironment.getApplication())).getNextStartedActivity();  // what it started before (the intro screen)
+            // resumed first: the next start pauses it again, and a second onPause threw (Settings' All apps page finishes into its Compose one)
+            if (previous != null) previous.resume();
             if (next != null) launchStarted(next);
-            else if (previous != null) previous.resume();
-            else graceUntilMs = System.nanoTime() / 1_000_000 + 20000;  // a trampoline that starts the real screen from a coroutine (AnkiDroid's IntentHandler)
+            else if (previous == null) graceUntilMs = System.nanoTime() / 1_000_000 + 20000;  // a trampoline that starts the real screen from a coroutine (AnkiDroid's IntentHandler)
             return;
         }
         if (bottom) StartTrace.firstFrame(c.get());

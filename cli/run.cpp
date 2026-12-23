@@ -289,14 +289,17 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
         if (!exists(join(l.androidLibs, "libapklayer_vdisplay.so"))) die("the runtime needs libapklayer_vdisplay.so (the primary display is headless)");
         std::string title = windowTitle(inst, std::to_string(self), package);
         {   // the window style (`apklayer settings`: window-mode, the app's own window-mode.<package> first), so the window is created in it; changes reach it live (the hub)
-            std::string general, specific;
+            std::string general, specific, open, openOwn;  // open: how the window opens (window-open, the app's own window-open.<package> first), read at the app's start only
             for (const std::string& line : split(readFile(join(inst.root, "settings")).value_or(""), '\n')) {
                 size_t eq = line.find('=');
                 if (eq == std::string::npos) continue;
                 if (line.compare(0, eq, "window-mode") == 0) general = line.substr(eq + 1);
                 else if (line.compare(0, eq, "window-mode." + package) == 0) specific = line.substr(eq + 1);
+                else if (line.compare(0, eq, "window-open") == 0) open = line.substr(eq + 1);
+                else if (line.compare(0, eq, "window-open." + package) == 0) openOwn = line.substr(eq + 1);
             }
             if (!specific.empty() || !general.empty()) ne.env["APKLAYER_WINDOW_MODE"] = nj.env["APKLAYER_WINDOW_MODE"] = specific.empty() ? general : specific;
+            ne.env["APKLAYER_WINDOW_OPEN"] = nj.env["APKLAYER_WINDOW_OPEN"] = !openOwn.empty() ? openOwn : !open.empty() ? open : "normal";  // always: not the one of the app that started this one
             std::string scale, scaleOwn, filter, filterOwn, shS, shOwn, fgS, fgOwn;  // render-filter (sgsr1|neural|off, the app's own render-filter.<package> first): the shell's upscale pass  // the render scale (render-scale, the app's own render-scale.<package> first): a fullscreen game's share of the window's pixels  // framegen (off|2|4|6, the app's own framegen.<package> first): the shell's frame generation
             bool perApp = false;  // render-per-app (off by default: owner, 2026-12-23): the apps' own values below are used
             for (const std::string& line : split(readFile(join(inst.root, "settings")).value_or(""), '\n')) {  // the navigation bar on desktop windows (navbar auto|on|off)

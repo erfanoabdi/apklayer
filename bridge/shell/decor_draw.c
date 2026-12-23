@@ -11,7 +11,14 @@
 int decor_dark(void)
 {
     char buf[64] = "";
-    FILE *f = popen("gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null", "r");
+    /* the portal first, as Android's night mode (bridge/portal/settings.py): phosh says dark there while GNOME's key says 'default' */
+    FILE *f = popen("gdbus call --session --timeout 2 -d org.freedesktop.portal.Desktop -o /org/freedesktop/portal/desktop "
+                    "-m org.freedesktop.portal.Settings.Read org.freedesktop.appearance color-scheme 2>/dev/null", "r");
+    if (f) { if (!fgets(buf, sizeof buf, f)) buf[0] = 0; pclose(f); }
+    if (strstr(buf, "uint32 1")) return 1;
+    if (strstr(buf, "uint32 2")) return 0;
+    buf[0] = 0;  /* no portal, or no preference there */
+    f = popen("gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null", "r");
     if (f) { if (!fgets(buf, sizeof buf, f)) buf[0] = 0; pclose(f); }
     return strstr(buf, "dark") != NULL;
 }

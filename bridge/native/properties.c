@@ -26,9 +26,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#define PROP_NAME_MAX 64   /* stored; bionic's own limit is longer for ro.* only in the property_contexts sense */
+/* bionic's ro.* names have no 32-byte limit: MediaTek's Mali reads 74-byte ones (ro.vendor.arm.egl.configs.*) and aborts without them */
+#define PROP_NAME_MAX 128
+#define READ_NAME_MAX 64   /* what __system_property_read writes: its callers' buffers */
 #define PROP_VALUE_MAX 92
-#define AREA_SIZE (256 * 1024)
+#define AREA_SIZE (768 * 1024) /* a Halium device adds its own ro.* (cli/stack.cpp) */
 #define MAGIC 0x504b4c41u /* "ALKP" */
 
 struct prop_info { /* the pointer handed to callers */
@@ -104,7 +106,7 @@ static long futex(_Atomic uint32_t *addr, int op, uint32_t val, const struct tim
 /* The process's index of the area's names: open addressing, slot = record index + 1 (0: empty). Records are only appended and a name never changes,
  * so an entry stays right for the mapping's lifetime; lookups read it without a lock, records the index has not seen yet are added under index_lock.
  * A new file (a new stack's store, __system_property_set_filename) is a new mapping: the index starts over. */
-#define INDEX_SLOTS 4096 /* a power of two, over twice MAX_RECORDS */
+#define INDEX_SLOTS 8192 /* a power of two, over twice MAX_RECORDS */
 _Static_assert(INDEX_SLOTS >= 2 * MAX_RECORDS, "property index too small");
 static _Atomic uint16_t index_slot[INDEX_SLOTS];
 static _Atomic uint32_t index_count;            /* records [0, index_count) are in the index */
@@ -226,7 +228,7 @@ static void read_cb(void *cookie, const char *name, const char *value, uint32_t 
 {
     (void)serial;
     struct read_args *a = cookie;
-    if (a->name) snprintf(a->name, PROP_NAME_MAX, "%s", name);
+    if (a->name) snprintf(a->name, READ_NAME_MAX, "%s", name);
     snprintf(a->value, PROP_VALUE_MAX, "%s", value);
 }
 

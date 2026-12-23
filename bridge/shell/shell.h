@@ -61,8 +61,9 @@
  *                                    (160 * scale on a desktop, the handheld's physical density bucket: mobile.c); navigation bar: the
  *                                    bottom inset the shell's navigation bar covers in mobile style (navbar.c), 0 without one; keyboard:
  *                                    the app pixels the host's on-screen keyboard covers at the bottom (maliit.c), the app's IME inset
- *   app -> shell  15 WINDOW_MODE    {i32 id, i32 mode[, i32 navbar]}: 0 auto, 1 desktop (floating, title bar), 2 mobile (maximized, navigation bar);
+ *   app -> shell  15 WINDOW_MODE    {i32 id, i32 mode[, i32 navbar[, i32 open]]}: 0 auto, 1 desktop (floating, title bar), 2 mobile (maximized, navigation bar);
  *                                   navbar: 0 auto, 1 on, 2 off: the navigation bar on a desktop window (auto: where the compositor draws the title bar);
+ *                                   open: 0 normal, 1 maximized, 2 fullscreen: how windows created after it open;
  *                                   sent before WINDOW_CREATE it sets the new window's style, later it switches it (mobile.c)
  *                 16 NAVBAR         {i32 id, i32 visible}: the app shows or hides the navigation bar (immersive mode)
  *                 18 FULLSCREEN     {i32 id, i32 on}: the app hides (1) or shows (0) the status bar, Android's fullscreen: the shell asks the
@@ -111,7 +112,7 @@ enum { MSG_HELLO = 1, MSG_WINDOW_CREATE, MSG_FRAME, MSG_WINDOW_DESTROY,
 #define MSG_TEST_INPUT 11    /* test -> shell (testinput.c) */
 #define MSG_TEST_DONE 115    /* shell -> test: {i32 result} */
 #define MSG_DECOR_DARK 13    /* app -> shell: {own window id, 1 light | 2 dark}: the instance's colour scheme (its host settings), for the title bar */
-#define MSG_WINDOW_MODE 15   /* app -> shell: {own window id, WM_*[, NB_*]} (mobile.c) */
+#define MSG_WINDOW_MODE 15   /* app -> shell: {own window id, WM_*[, NB_*[, WO_*]]} (mobile.c) */
 #define MSG_NAVBAR 16        /* app -> shell: {own window id, visible}: the app's navigation bar visibility (immersive mode) */
 #define MSG_FULLSCREEN 18    /* app -> shell: {own window id, on}: the app went fullscreen or left it (mobile.c) */
 #define MSG_NAVBAR_LAYER 17  /* app -> shell: {own window id}: the window's owner composes the navigation bar (mobile.c) */
@@ -126,6 +127,7 @@ enum { MSG_HELLO = 1, MSG_WINDOW_CREATE, MSG_FRAME, MSG_WINDOW_DESTROY,
 enum { MOUSE_MOTION = 0, MOUSE_BUTTON = 1, MOUSE_CAPTURE_LOST = 2 /* no capture on this compositor */ };
 #define MSG_PAD_RUMBLE 19     /* app -> shell: {i32 dev, strong 0..65535, weak 0..65535, ms (0: stop)} */
 enum { WM_AUTO = 0, WM_DESKTOP = 1, WM_MOBILE = 2 };
+enum { WO_NORMAL = 0, WO_MAXIMIZED = 1, WO_FULLSCREEN = 2 };  /* how a window opens (setting window-open) */
 enum { NB_AUTO = 0, NB_ON = 1, NB_OFF = 2 };  /* the navbar setting: a desktop window gets the navigation bar when the compositor draws its title bar (auto), always, never */
 #define KEYMETA_NAVBAR 0x40000000  /* MSG_KEY meta bit: the Back key is a navigation bar press (the host gives a haptic tick) */
 #define MSG_GAMEMODE 22      /* `apklayer run|gamemode` -> shell: {i32 on}: windows are (not) fullscreen from now on, the running ones too (window.c) */
@@ -165,6 +167,7 @@ struct client {
     int dark;                  /* MSG_DECOR_DARK: 0 not said (the bar keeps the desktop's), 1 light, 2 dark */
     int window_mode;           /* MSG_WINDOW_MODE before its window exists: WM_* + 1 of the windows it creates or takes over, 0 = not said */
     int navbar_pref;           /* MSG_WINDOW_MODE: the instance's navbar setting for a desktop window (NB_*) */
+    int window_open;           /* MSG_WINDOW_MODE: how the windows it creates open (WO_*) */
 };
 struct window {
     struct client *client;
@@ -178,6 +181,7 @@ struct window {
     int told_scale;             /* scale last announced to the app */
     int cfg_w, cfg_h;           /* logical content size (window geometry less the title bar) the app was told, 0 = not yet */
     int pre_w, pre_h;           /* content size before an orientation request turned the window: the way back restores it exactly (fit_size rounds) */
+    int open_w, open_h;         /* the size its WINDOW_CREATE asked for: the floating size of a window opened maximized or fullscreen */
     int float_w, float_h;       /* content size before a maximize/fullscreen/tile: restored when the compositor leaves the size to us */
     int lock;                   /* the top activity's fixed orientation (MSG_WINDOW_SIZE): 1 landscape, 2 portrait, 0 none */
     int turn;                   /* mobile style: the app turned against the window, degrees (90, 270; 0 none): the display owner composes it so (geometry.c) */
@@ -186,6 +190,7 @@ struct window {
     int maximized, activated;   /* xdg toplevel states (maximized: also fullscreen) */
     int fullscreen;             /* the compositor's fullscreen state: no title bar */
     int want_fullscreen;        /* the app asked for fullscreen (MSG_FULLSCREEN) */
+    int keep_fullscreen;        /* opened fullscreen by the setting: the app does not leave it, only F11 or the desktop does */
     int test_focus;             /* test input set its activation (testinput.c): the desktop's activation changes are ignored from then on */
     int constrained;            /* maximized, fullscreen or tiled: the compositor decides the size */
     int resized, state_changed; /* what the toplevel configure changed, applied at the xdg_surface configure (geometry.c) */
@@ -492,6 +497,7 @@ void window_nav_layer(struct window *w);  /* MSG_NAVBAR_LAYER */
 void window_gamemode(int on);  /* MSG_GAMEMODE */
 int gamemode_wanted(void);  /* game mode on: GAMESCOPE_WAYLAND_DISPLAY, APKLAYER_GAMEMODE or `apklayer gamemode` */
 void window_set_fullscreen(struct window *w, int on);  /* MSG_FULLSCREEN */
+void window_open_state(struct window *w, int open);  /* WO_*: before the window's first commit */
 void window_nav_action(struct window *w, int button);    /* a navigation bar button (NAV_*) was pressed */
 void window_send_back(struct window *w, int from_navbar); /* pointer.c: KEYCODE_BACK down and up (from_navbar: KEYMETA_NAVBAR) */
 int window_nav(const struct window *w);  /* geometry.c: the navigation bar inset in effect (logical) */

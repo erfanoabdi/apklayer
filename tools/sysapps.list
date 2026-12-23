@@ -8,6 +8,10 @@ com.android.providers.userdictionary	system/priv-app/UserDictionaryProvider/User
 com.android.externalstorage	system/priv-app/ExternalStorageProvider/ExternalStorageProvider.apk
 com.android.providers.telephony	system/priv-app/TelephonyProvider/TelephonyProvider.apk
 com.android.documentsui	system/priv-app/DocumentsUI/DocumentsUI.apk
+# Settings (LineageParts, LineageSettingsProvider: its Display page) is not built by gsi's default target: m Settings LineageParts LineageSettingsProvider
+com.android.settings	system/system_ext/priv-app/Settings/Settings.apk
+org.lineageos.lineageparts	system/system_ext/priv-app/LineageParts/LineageParts.apk
+org.lineageos.lineagesettings	system/system_ext/priv-app/LineageSettingsProvider/LineageSettingsProvider.apk
 com.android.providers.media.module	apex/com.android.mediaprovider/priv-app/MediaProvider*/MediaProvider.apk
 com.android.webview	-
 org.apklayer.tts	-

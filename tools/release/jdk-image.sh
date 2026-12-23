@@ -15,6 +15,13 @@ fi
 stamp="$(stat -c %Y "$home/lib/modules")"
 [ "$(cat "$img/apklayer-stamp" 2>/dev/null)" != "$stamp" ] || [ -n "$(find -L "$patch" -newer "$img/apklayer-stamp" | head -1)" ] || exit 0
 tmp="$(mktemp -d "$native/.jdk-image.XXXXXX")" && trap 'rm -rf "$tmp"' EXIT
+# the patch cut from this JDK's own classes: the shipped one is from the build machine's, and another build of the same major may lack a class it names
+# (Droidian's openjdk 25-ea: NoClassDefFoundError sun/security/util/CryptoAlgorithmConstraints)
+if "$java" -cp "$native/aosp/host-classes.jar:$native/aosp/Robolectric_all.jar:$native/libs/*" apklayer.host.JdkPatch "$tmp/patch" >/dev/null; then
+    patch="$tmp/patch"
+else
+    echo "apklayer: cannot patch this JDK's classes, using the build's" >&2
+fi
 if [ ! -f "$home/jmods/java.base.jmod" ]; then
     # JDK 24+ (Temurin 25) has no jmods: the modules come out of lib/modules as modular jars without module hashes, java.base with the patch (jlink takes a
     # patched java.base only with every other module from the module path too); its output lacks bin/ and lib/, copied from the JDK, then the default archive
