@@ -1,5 +1,6 @@
 ## 2026-12-23: hub dialog ownership
 - Permission and installer prompts now name the requesting package in HELLO. The shell leaves the dialog unparented if that app has no window. Local Java socket and isolated C selection checks passed. VM configuration unavailable.
+- Checked on the UTM VM before merging (#19): `permissions`, `credentials`, `installer` pass, `autofill` passes alone (13/13); fake clients against the built shell: a background app's dialog is parented to its own window. `x11` skipped (tools missing). Follow-up fix: an over-long dialog app name no longer skips the rest of HELLO.
 
 ## 2026-12-22: the Files app opens about 5 s sooner on a cold phone (documents providers start together)
 - DocumentsUI draws nothing until it has the roots of every documents provider, asks one after another, and each needed a process (a JVM) started first; it gave up after its timeout on top. When a window app holding `MANAGE_DOCUMENTS` registers, the hub now starts all documents providers at once (`HubProviders.createDocumentProviders`, as on a data home's first boot).
