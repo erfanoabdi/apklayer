@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: okhsunrog <me@okhsunrog.dev>
+Date: Thu, 24 Dec 2026 00:00:00 +0000
+Subject: [PATCH 96/96] apklayer: fortified-fwrite-stream
+
+__fwrite_chk got bionic's FILE* (stderr is &__sF[2]) and passed it to glibc, which crashed: patch 0022 mapped the other fortified stdio functions and left this one. Abseil's logging writes its first line, a warning that logging is not initialised yet, to stderr through it, so an app with a recent Abseil in a native library died at its first log message.
+
+apklayer patch: see docs/PATCHES.md.
+---
+ libc/libc-chk.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/libc/libc-chk.c b/libc/libc-chk.c
+--- a/libc/libc-chk.c
++++ b/libc/libc-chk.c
+@@ -149,7 +149,7 @@
+ 	size_t total;
+ 	if (__builtin_expect(__builtin_mul_overflow(size, count, &total), 0)) {
+ 		// overflow: trigger the error path in fwrite
+-		return fwrite(buf, size, count, stream);
++		return fwrite(buf, size, count, bionic_file_to_glibc_file(stream)); /* apklayer patch: see docs/PATCHES.md */
+ 	}
+ 
+ 	if (__builtin_expect(total > buf_size, 0)) {
+@@ -157,7 +157,7 @@
+ 		abort();
+ 	}
+ 
+-	return fwrite(buf, size, count, stream);
++	return fwrite(buf, size, count, bionic_file_to_glibc_file(stream)); /* apklayer patch: see docs/PATCHES.md */
+ }
+ 
+ size_t bionic___strlen_chk(const char *s, size_t s_len)

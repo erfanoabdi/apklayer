@@ -1,3 +1,6 @@
+## 2026-12-24: bionic_translation 0096: the stream of __fwrite_chk
+- __fwrite_chk passed bionic's FILE* (stderr is &__sF[2]) to glibc, which crashed; 0022 maps the other fortified stdio functions. Abseil's logging writes its first line to stderr through it: a map app with a recent Abseil in its native library died at its start, and runs now (NixOS phone, arm64).
+
 ## 2026-12-23: release 0.5.26 prepared
 - Droidian phone, built 0.5.26 deb + bundle: Settings search (tap on a result raises the window), video, both cameras pass; apklayer data moved to /userdata.
 - Settings closed at its first launch in a new instance ("Device is not provisioned"): it writes the flag itself now.
