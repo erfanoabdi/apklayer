@@ -68,6 +68,7 @@ static void show_initial(struct window *w)
 static void show(struct window *w, int buf, const int32_t *d)
 {
     w->framed = 1;
+    vsync_buffer_commit(w);
     wl_surface_attach(w->surface, w->buffers[buf], 0, 0);
     surface_damage(w->surface, d[0], d[1], d[2], d[3]);
     wl_surface_commit(w->surface);

@@ -1,3 +1,7 @@
+## 2026-12-22: Ubuntu Touch: apps get one vsync a refresh again (scrolling and animations judder less)
+- Lomiri (Mir) answers a frame request that rides a commit without a buffer at once (0.06 ms; the shell's way to ask), so apps, their Choreographers and SurfaceFlinger's vsync timeline got a few hundred vsyncs a second and frame times that jumped. The shell now notices such a compositor and takes its frame callbacks from the commits that attach the app's buffers, with the clock in phase for the rest (`bridge/shell/vsync.c`).
+- haydn (panel in 60 Hz: Lomiri offers no other mode), vsync interval the app is told in a UiBench animation: 11-12 ms, sd 6.6 -> 16.7-16.9 ms, sd 2.4-2.7; F-Droid at rest after the first request: 2.1 ms -> 16.9 ms. CPU of the stack over 20 s of scrolling: UiBench RecyclerView 13.0 -> 11.7 s, F-Droid 14.5 -> 12.8-14.5 s. Frames at the shell stay 60 a second; a few more of them are late than with the old queue of frames (>20 ms: 1.1 -> 1.4 % scrolling, 1.8 -> 3.2 % animating).
+
 ## 2026-12-22: release 0.5.25 (runtime 0.5.23, prebuilts c145027e)
 - Ubuntu Touch: apps start faster; no more stuck splash when the screen goes off during a start, black cards after closing and reopening, or popups as a separate "Unknown app". A failed system app install says why.
 
