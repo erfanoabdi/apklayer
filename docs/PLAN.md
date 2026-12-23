@@ -16,7 +16,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - X11: 150 % untried on a real 150 % desktop; hub dialogs without a requesting package still guess their owner. dialog parenting in mobile style is unchecked.
 - Shell HELLO is not verified: a client can name any package (also as the hub's dialog for another app).
 - `autofill` save checks and `credentials` (passkey, timeouts) fail at times beside 3 other groups, pass alone.
-- The `ut` to `default` handover is untried on a phone.
+- The handover of a running or always-on `ut` to `default` is untried on a phone.
 - X11: PRIMARY not bridged.
 - Ubuntu Touch haydn: release the camera/codec libs (av 0001-0009); X23 recheck (also its codec list with the CLI's `ro.media.xml_variant.` copy).
 - videoview passes on the MacBook with APKLAYER_GPU=renderD129 (AMD LINEAR path, 2026-12-16); the test does not assert which GPU ran.
