@@ -184,7 +184,7 @@ final class HubCredentials extends ICredentialManager.Stub {
         if (intents.isEmpty()) return null;
         String app = HubInstaller.labelOf(caller.name(), caller.name()), name = HubInstaller.labelOf(provider.getPackageName(), provider.getPackageName());
         int[] picked = {0};
-        int button = autofill.dialog(() -> HubInstallDialog.choose(verb + " " + app + " with " + name + "?", "Asked by " + caller.name() + " (" + caller.appUid() + "). The app does not see this list.",
+        int button = autofill.dialog(caller.name(), () -> HubInstallDialog.choose(verb + " " + app + " with " + name + "?", "Asked by " + caller.name() + " (" + caller.appUid() + "). The app does not see this list.",
                 labels.toArray(new String[0]), picked, new String[] {"Continue", "Cancel"}, new String[] {"yes", "no"}));
         System.out.println("[apklayer-hub] credential for " + caller.name() + ": " + labels.size() + " rows, " + (button == 0 ? "picked " + labels.get(picked[0]) : "none picked"));
         return button == 0 ? intents.get(picked[0]) : null;

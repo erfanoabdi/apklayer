@@ -134,7 +134,9 @@ final class HubAutofill {
     }
 
     /** A question in the hub's dialog, one at a time. */
-    <T> T dialog(java.util.concurrent.Callable<T> question) throws Exception { return dialogs.submit(question).get(); }
+    <T> T dialog(String pkg, java.util.function.Supplier<T> question) throws Exception {
+        return dialogs.submit(() -> HubInstallDialog.forApp(pkg, question)).get();
+    }
 
     private List<Pick> choose(HubDirectory.Peer caller, ComponentName service, FillResponse response, AssistStructure structure, AutofillId focused) throws Exception {
         String app = HubInstaller.labelOf(caller.name(), caller.name()), provider = HubInstaller.labelOf(service.getPackageName(), service.getPackageName());
@@ -151,7 +153,7 @@ final class HubAutofill {
             if (labels.isEmpty()) { save.remember(caller.name(), service, response, structure, focused, List.of(), null); return List.of(); }
             int[] picked = {0};
             shown.set(true);
-            int button = dialog(() -> HubInstallDialog.choose("Fill " + app + " with " + provider + "?", "Asked by " + caller.name() + " (" + caller.appUid() + "). The app does not see this list.",
+            int button = dialog(caller.name(), () -> HubInstallDialog.choose("Fill " + app + " with " + provider + "?", "Asked by " + caller.name() + " (" + caller.appUid() + "). The app does not see this list.",
                     labels.toArray(new String[0]), picked, new String[] {"Fill", "Don't fill"}, new String[] {"yes", "no"}));
             System.out.println("[apklayer-hub] autofill for " + caller.name() + ": " + labels.size() + (unlock ? " rows (unlock), " : " datasets, ") + (button == 0 ? "picked " + labels.get(picked[0]) : "none picked"));
             if (button != 0) { save.remember(caller.name(), service, response, structure, focused, List.of(), null); return List.of(); }
