@@ -1,3 +1,6 @@
+## 2026-12-23: release 0.5.26 prepared
+- runtime=0.5.26 (prebuilts 74cb3b56: Settings, SettingsIntelligence, flag storage, current Android libraries); meson version 0.5.26.
+
 ## 2026-12-23: Settings search (SettingsIntelligence as a hidden system app)
 - APK from the server's existing out-haydn build (no new build). Its privapp-permissions XML is in `bridge/native/android-root` (READ_SEARCH_INDEXABLES).
 - Fixed: the search index stayed empty, TetheringManager waited for ever for an "onCallbackStarted" (in Settings' provider, on a binder thread).
