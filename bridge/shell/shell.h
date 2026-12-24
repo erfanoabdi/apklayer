@@ -127,7 +127,7 @@ enum { MSG_HELLO = 1, MSG_WINDOW_CREATE, MSG_FRAME, MSG_WINDOW_DESTROY,
 enum { MOUSE_MOTION = 0, MOUSE_BUTTON = 1, MOUSE_CAPTURE_LOST = 2 /* no capture on this compositor */ };
 #define MSG_PAD_RUMBLE 19     /* app -> shell: {i32 dev, strong 0..65535, weak 0..65535, ms (0: stop)} */
 enum { WM_AUTO = 0, WM_DESKTOP = 1, WM_MOBILE = 2 };
-enum { WO_NORMAL = 0, WO_MAXIMIZED = 1, WO_FULLSCREEN = 2 };  /* how a window opens (setting window-open) */
+enum { WO_NORMAL = 0, WO_MAXIMIZED = 1, WO_FULLSCREEN = 2, WO_AUTO = 3 };  /* how a window opens (setting window-open); auto: window_open_state */
 enum { NB_AUTO = 0, NB_ON = 1, NB_OFF = 2 };  /* the navbar setting: a desktop window gets the navigation bar when the compositor draws its title bar (auto), always, never */
 #define KEYMETA_NAVBAR 0x40000000  /* MSG_KEY meta bit: the Back key is a navigation bar press (the host gives a haptic tick) */
 #define MSG_GAMEMODE 22      /* `apklayer run|gamemode` -> shell: {i32 on}: windows are (not) fullscreen from now on, the running ones too (window.c) */
@@ -497,7 +497,8 @@ void window_nav_layer(struct window *w);  /* MSG_NAVBAR_LAYER */
 void window_gamemode(int on);  /* MSG_GAMEMODE */
 int gamemode_wanted(void);  /* game mode on: GAMESCOPE_WAYLAND_DISPLAY, APKLAYER_GAMEMODE or `apklayer gamemode` */
 void window_set_fullscreen(struct window *w, int on);  /* MSG_FULLSCREEN */
-void window_open_state(struct window *w, int open);  /* WO_*: before the window's first commit */
+extern int seat_touch;  /* registry.c: the seat has a touchscreen */
+void window_open_state(struct window *w, int open, int dialog);  /* WO_*: before the window's first commit */
 void window_nav_action(struct window *w, int button);    /* a navigation bar button (NAV_*) was pressed */
 void window_send_back(struct window *w, int from_navbar); /* pointer.c: KEYCODE_BACK down and up (from_navbar: KEYMETA_NAVBAR) */
 int window_nav(const struct window *w);  /* geometry.c: the navigation bar inset in effect (logical) */

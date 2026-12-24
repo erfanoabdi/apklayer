@@ -306,7 +306,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
                 else if (line.compare(0, eq, "window-open." + package) == 0) openOwn = line.substr(eq + 1);
             }
             if (!specific.empty() || !general.empty()) ne.env["APKLAYER_WINDOW_MODE"] = nj.env["APKLAYER_WINDOW_MODE"] = specific.empty() ? general : specific;
-            ne.env["APKLAYER_WINDOW_OPEN"] = nj.env["APKLAYER_WINDOW_OPEN"] = !openOwn.empty() ? openOwn : !open.empty() ? open : "normal";  // always: not the one of the app that started this one
+            ne.env["APKLAYER_WINDOW_OPEN"] = nj.env["APKLAYER_WINDOW_OPEN"] = !openOwn.empty() ? openOwn : !open.empty() ? open : "auto";  // always: not the one of the app that started this one
             std::string scale, scaleOwn, filter, filterOwn, shS, shOwn, fgS, fgOwn;  // render-filter (sharp|off, the app's own render-filter.<package> first): the shell's upscale pass  // the render scale (render-scale, the app's own render-scale.<package> first): a fullscreen game's share of the window's pixels  // framegen (off|2|4|6, the app's own framegen.<package> first): the shell's frame generation
             bool own = false;  // render-own.<package> (off by default: owner, 2026-12-23): the app's own values below are used
             for (const std::string& line : split(readFile(join(inst.root, "settings")).value_or(""), '\n')) {  // the navigation bar on desktop windows (navbar auto|on|off)

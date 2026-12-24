@@ -1,3 +1,7 @@
+## 2026-12-24: Apps open maximized on PCs and tablets (owner)
+- `window-open` has a new value and default, `auto`: maximized on an x86 PC and on a device with a touchscreen, the app's own size on other ARM computers. A phone's windows are in the mobile style, maximized as before; dialogs keep their size. A value set by the user stays. In the manager: Properties > Window, "Automatic".
+- The shell decides (it knows the seat); an older one that is still running opens windows at the app's own size until it is started again.
+
 ## 2026-12-24: tests for pull requests 20, 21 and 22
 - New group `nsc` (the default trust manager in a provider, in onCreate and in a component host has the app's CA, another private CA stays refused), native test `fortify-write`, and the `installer` group confirms by session id, for a result, and looks at EXTRA_PRE_APPROVAL. x86_64 PC: all pass; the first two fail without the changes.
 - `fault-chain` (native) aborts on this PC, with the library before 0096 too.
