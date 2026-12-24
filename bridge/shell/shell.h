@@ -384,6 +384,7 @@ void window_frame(struct window *w, int buf, const int32_t *damage);  /* window.
 void client_vsync_request(struct client *c, int id); /* vsync.c */
 void client_vsync_forget(struct client *c);
 void vsync_source_changed(void);
+int refresh_cap_mhz(void);  /* 60000 when the screen shows less than its mode says (vsync.c), else 0 */
 void vsync_buffer_commit(struct window *w);
 int vsync_timeout(void);  /* vsync.c: the main loop's wait for requests the compositor leaves unanswered */
 void vsync_due(void);
