@@ -1,3 +1,9 @@
+## 2026-12-24: The display's density before the app's first code
+- Until the window's first configure an app process had density 1.0, also in Application.attachBaseContext and onCreate. The CLI passes the density the stack found (display.prop) as -Dapklayer.density, and the process's first configuration has it, component hosts included.
+- An app that copies the configuration in attachBaseContext to set its locale kept 1.0: its interface was tiny on a 480 dpi phone. A map library reads the density once in onCreate: its labels were a third of their size.
+- NixOS phone (480 dpi): both have the size they have on Android, and panning the same place on the map went from 75-81 to 108-111 fps, with far fewer labels to draw.
+- The stack removes display.prop on a 160 dpi display (an earlier display's density stayed in it), and a launch reads it after the stack has written it: an instance's first launch had none. New test group `density`.
+
 ## 2026-12-24: hardware video decoding: VA-API, NVDEC and V4L2 (Qualcomm Iris) found where they were missed
 - Cause of "software although the GPU can": GStreamer's registry remembers a plugin scanned before its driver worked as one without decoders, for good (this PC: no nvcodec decoder listed, HEVC and AV1 not offered at all). `codec.c` loads such a plugin (va, nvcodec, video4linux2) itself.
 - AV1 in hardware was never offered: va's and nvcodec's decoders take frames, the check asked for temporal units. The time av1parse drops after hidden frames is put back.

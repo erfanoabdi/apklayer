@@ -118,6 +118,12 @@ std::string windowLaunch(const Layout& l, const Instance& inst, const std::strin
     return found;
 }
 
+// The display's density, which an app may read or copy before its window is configured (HostConfiguration.initialQualifiers). After ensureStack: the
+// stack writes it as it loads its properties (cli/stack.cpp), so an instance's first launch, or the first on another display, has it too.
+void addDensity(const Instance& inst, std::vector<std::string>& jvm) {
+    if (std::string density = property(join(inst.root, "display.prop"), "ro.sf.lcd_density"); !density.empty()) jvm.push_back("-Dapklayer.density=" + density);
+}
+
 // The JVM options that make a host JVM this package's process (its data, uid, library dir), then its APK and classes jar: an app launch and a component
 // host start with them; the instance's spare takes them with its launch (cli/spare.cpp).
 std::vector<std::string> packageJvmArgs(const Layout& l, const Instance& inst, const std::string& package) {
@@ -225,6 +231,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
     if (!ensureStack(l, inst, early)) return 1;
     early = early && !stackReady(l, ne);
     trace(early ? "stack loaded" : "stack ready");
+    addDensity(inst, own);
     if (getenv("APKLAYER_GAMEMODE")) ne.env["APKLAYER_GAMEMODE"] = "1";  // read by the shell at its start (bridge/shell/window.c)
     if (!ensureShell(l, inst, ne)) return 1;
     if (mode == RunMode::App && !getenv("GAMESCOPE_WAYLAND_DISPLAY")) shellGameMode(l.shellSocket(), getenv("APKLAYER_GAMEMODE") != nullptr);  // also a shell that started before this launch
@@ -454,6 +461,7 @@ int runHub(const Layout& l, const Instance& inst) {
     if (early) jvm.push_back(stackGate(gate));
     // uid 1000: the hub is the instance's system_server, also as the uid its oneway calls carry (HubProviders.check)
     jvm.insert(jvm.end(), {"-Dapklayer.uid=1000", "-Dapklayer.apps=" + l.appsDir, "-Dapklayer.cli=" + l.cliBinary()});
+    addDensity(inst, jvm);
     for (const std::string& o : split(getenvOr("APKLAYER_JOPTS", ""), ' ')) if (o.rfind("-Dapklayer.perf", 0) == 0) jvm.push_back(o);  // the hub's own start-up marks (startup-timeline.py)
     // SettingsProvider is system_server's own (android:process="system"): it runs in the hub's JVM, as on a device, not in a JVM of its own (docs/history/PLAN-2026-11-10.md
     // "app start speed on phones" 8). Its data and package as for its own process, the hub's uid. Under the sandbox it keeps its own host (its app uid's files).

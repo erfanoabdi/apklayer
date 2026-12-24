@@ -21,10 +21,20 @@ final class HostConfiguration {
     /** The configuration bits the host settings change (what decides whether an activity handles the change itself or is recreated). */
     static final int SETTINGS_CHANGES = android.content.pm.ActivityInfo.CONFIG_UI_MODE | android.content.pm.ActivityInfo.CONFIG_LOCALE
             | android.content.pm.ActivityInfo.CONFIG_LAYOUT_DIRECTION | android.content.pm.ActivityInfo.CONFIG_FONT_SCALE;
-    private static String size = "w480dp-h800dp";
+    private static String size;  // null until the window gives one: initialQualifiers
     private static Bundle settings = new Bundle();
     private static android.graphics.Rect screen;
     private static int refreshMhz;
+
+    /**
+     * The configuration of a process before its window's first configure, or without a window. The density is the display's (-Dapklayer.density, cli/run.cpp),
+     * as every process on a device has it before any app code: some copy the configuration in Application.attachBaseContext (to set a locale) and keep it,
+     * some read the density once in onCreate.
+     */
+    static String initialQualifiers() {
+        int dpi = Integer.getInteger("apklayer.density", 0);
+        return "w480dp-h800dp" + (dpi > 0 && dpi != 160 ? "-" + dpi + "dpi" : "");
+    }
 
     /** The instance's colour scheme; null when the host has none (no portal). */
     static Boolean night() { return settings.containsKey("night") ? settings.getBoolean("night") : null; }
@@ -166,7 +176,8 @@ final class HostConfiguration {
         Boolean night = night();
         if (car()) extra.append(extra.length() > 0 ? "-" : "").append("car");  // uiMode type before night, as aapt orders the qualifiers
         if (night != null) extra.append(extra.length() > 0 ? "-" : "").append(night ? "night" : "notnight");
-        RuntimeEnvironment.setQualifiers(extra.length() > 0 ? size + " +" + extra : size);
+        String base = size != null ? size : initialQualifiers();
+        RuntimeEnvironment.setQualifiers(extra.length() > 0 ? base + " +" + extra : base);
         // Qualifiers rebuild the display mode from the window size. Restore the host output's mode first.
         if (screen != null || refreshMhz != 0) updateDisplayMode();
         if (screen != null) {

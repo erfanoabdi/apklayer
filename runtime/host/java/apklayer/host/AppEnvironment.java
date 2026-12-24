@@ -129,7 +129,7 @@ final class AppEnvironment {
     private static FixedConfiguration configuration(boolean describing) {
         Config.Builder builder = new Config.Builder()
                 .setSdk(36)
-                .setQualifiers("w480dp-h800dp");
+                .setQualifiers(HostConfiguration.initialQualifiers());
         // Install-time labels/icons need package resources, not the app's startup code.
         if (describing) builder.setApplication(Application.class);
         Config config = builder.build();
