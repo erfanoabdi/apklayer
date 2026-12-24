@@ -18,10 +18,15 @@
 #define FG_STRAY 8            /* callbacks in a row off the refresh grid before it starts anew */
 #define FG_LATE_WIN_MS 1000   /* the back-off looks at the pictures of so long at a time (fgc_backoff) */
 #define FG_RATE_MS 2000       /* the frame time the stride is picked from is smoothed over so long */
-#define FG_RATE_DIP 0.14      /* ... but follows at once a frame time shorter by more than this, and one longer by as much */
-#define FG_RATE_SLOW_MS 500   /* ... after so long: a game that slowed down kept the finer stride for up to 8 s */
+#define FG_RATE_DIP 0.14      /* ... but follows at once a frame time shorter by more than this, and ... */
+#define FG_RATE_SLOW 0.2      /* ... one longer by more than this */
+#define FG_RATE_SLOW_MS 1000  /* ... after so long: a game that slowed down kept the finer stride for up to 8 s. At 0.14 and 500 ms uneven games changed stride more often (x2) */
 #define FG_EASE 0.5           /* a new frame time moves the timeline by at most this part of the time that passes (fgc_ease) */
 #define FG_SLACK_US 5000      /* a picture drawn after the callback is committed this long before the next one (fgc_slack_us) */
+#define FG_MISS_UP 0.34       /* a picture drawn too late for its refresh adds this to fgwin.missed, a second takes FG_MISS_DOWN off: ... */
+#define FG_MISS_DOWN 0.08
+#define FG_MISS_LO 0.3        /* ... up to here the margin keeps the short slack (one miss now and then), ... */
+#define FG_MISS_HI 0.8        /* ... from here on a whole refresh (three misses within a few seconds, or lasting ones every 4 s) */
 #define FG_COARSE_MS 1000     /* a coarser stride is taken after so long of being asked for */
 #define FG_FAST_IN 0.05       /* a game's own frames are shown where they are at most this uneven (fgc_fast; in refreshes) for FG_FAST_MS, */
 #define FG_FAST_JIT 0.07      /* ... its frames come at most this unevenly (jit_us, in refreshes), and none is longer than a refresh */
@@ -96,6 +101,7 @@ struct fgwin {
     struct fgpic zq[FG_Q];    /* dropped while still drawing */
     int nz;
     int late;                 /* a refresh came before its picture was drawn: commit it when its fence signals (fgwin_poll) */
+    double missed;            /* 0 to 1: how often a draw ended after its refresh lately (FG_MISS_UP): the margin grows with it (fgc_margin_us) */
     int idled;                /* no new picture was due: cur was on screen and nothing newer here, or a still pair held (fgc_backoff) */
     int asleep, slept;        /* no commit until the next picture's refresh: the main loop's timeout wakes us (fgc_wake_us); how often (fgc_may_sleep) */
     long long wait_us;        /* the refresh needs a frame that is due before it: no commit until it is here, or until then (0: not waiting) */

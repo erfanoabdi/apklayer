@@ -223,8 +223,12 @@ double fgc_margin_us(struct fgwin *fg, double per)
     if (latm && fg->lat_us > 0) {
         /* the draw (submit to done) plus two deviations, and the slack its commit needs before the refresh: a frame may come, and its picture be done, after the
          * callback of the refresh before (step waits for it, its fence commits it). Until 2026-12-23 a whole refresh stood here for the slack: 30 fps on 60 Hz
-         * 8 ms more latency (fgsim). The cap yields to it up to three refreshes */
-        double lt = fgc_draw_us(fg) + fgc_slack_us(per);
+         * 8 ms more latency (fgsim). It is a whole one again while draws end after their refresh (a GPU overloaded for long, an uneven game: fgsim, combat on 60 Hz
+         * at 6 x the GPU time, holds 26.9 -> 20.9 a 10 s), as far as the margin stays within an app frame: past that the picture needs a frame older than the three held (40 fps on 90 Hz
+         * at 4 x: holds 23 -> 30). The cap yields to it up to three refreshes */
+        double lt = fgc_draw_us(fg) + fgc_slack_us(per), more = fmin(per - fgc_slack_us(per), fg->app_us - lt);
+        fg->missed = fmax(0, fg->missed - FG_MISS_DOWN * per / 1e6);
+        if (more > 0) lt += more * fmin(1, fmax(0, (fg->missed - FG_MISS_LO) / (FG_MISS_HI - FG_MISS_LO)));
         tgt = fmax(tgt, lt);
         cap = fmax(cap, fmin(3.0 * per, lt));
     }
@@ -286,7 +290,7 @@ int fgc_pick_stride(struct fgwin *fg, double r)
 {
     double raw = r;
     fg->stride_far = r < fg->stride_r * (1 - FG_RATE_DIP) ? fg->stride_far + 1 : 0;
-    fg->stride_slow = r > fg->stride_r * (1 + FG_RATE_DIP) ? fg->stride_slow + 1 : 0;
+    fg->stride_slow = r > fg->stride_r * (1 + FG_RATE_SLOW) ? fg->stride_slow + 1 : 0;
     if (fg->stride_r <= 0 || fg->stride_far > 2 * r || fg->stride_slow * fgc_period_us(fg) > FG_RATE_SLOW_MS * 1000.0) { fg->stride_r = r; fg->stride_far = fg->stride_slow = 0; }  /* the first, or a game really faster for two frames, slower for longer */
     else fg->stride_r += (r - fg->stride_r) * fmin(1, fgc_period_us(fg) / (FG_RATE_MS * 1000.0));
     if (fg->n == 2) r = fg->stride_r;  /* x2 only (x4 and x6 hardly change stride, and lose pictures in 18-30 fps combat): the median of 9 of an uneven game (10 %) wanders over the limits below: 20 changes in 100 s at 30 fps, x2, 240 Hz (fgsim) */

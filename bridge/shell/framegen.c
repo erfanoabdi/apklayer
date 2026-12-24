@@ -21,7 +21,7 @@
  * done (a still, then a skip, at every app frame: fgsim 200 / 110 per 10 s at 30 fps on 120 Hz -> 0; Crossy Road on 60 Hz 60-76 -> 33-48).
  *
  * A frame that comes a little late must not hold the picture for a refresh (and then jump): the timeline runs a margin L behind the arrivals (4 x the
- * measured arrival jitter + 1 ms, or a picture's draw and half a refresh, at most three refreshes, followed smoothly: fgc_margin_us), and while the newest frame is not due yet the pair before it (pp,
+ * measured arrival jitter + 1 ms, or a picture's draw and half a refresh (up to a whole one while pictures miss theirs), at most three refreshes, followed smoothly: fgc_margin_us), and while the newest frame is not due yet the pair before it (pp,
  * prev) goes on. So three app buffers are held at most, and an app buffer goes back only when no queued draw reads it any more.
  *
  * Clocks (framegen_clock.c; us, CLOCK_MONOTONIC): the refresh grid is locked to the compositor's frame callbacks (a skipped refresh is recognised; an error
@@ -736,6 +736,7 @@ void fgwin_poll(struct window *w)
         long long now = fgc_mono_us(), T;
         double disp = fgc_next_display(fg, now, &T), per = fgc_period_us(fg);
         if (fg->shown && disp - (double)(T - fg->q[0].idx) * per - (double)now < fgc_slack_us(per)) { fg->due_late++; if (fgc_debug()) fg->st_miss++; }  /* done too late: in the slack, or past its refresh */
+        if (fg->shown && T > fg->q[0].idx) fg->missed = fmin(1, fg->missed + FG_MISS_UP);  /* past its refresh (fgc_margin_us) */
         if (T < fg->q[0].idx) T = fg->q[0].idx;            /* late: shown at the next refresh, whatever its number */
         if (commit_due(fg, T)) plan(fg, now);
     } else if (fg->asleep && fgc_mono_us() >= fgc_wake_us(fg)) step(fg, fgc_mono_us());
