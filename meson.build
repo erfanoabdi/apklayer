@@ -190,12 +190,19 @@ if not arm32_only and host_machine.cpu_family() == 'x86_64'
       install_dir: pkg_lib / 'angle/vendor' / abi / 'egl')
   endforeach
 endif
-# aarch64 hosts: Linux and Android-target ANGLE built from the same revision (runtime/angle/README.md); absent files leave the package without ANGLE.
-if not arm32_only and host_machine.cpu_family() == 'aarch64' and fs.exists('runtime/angle/aarch64/host/libEGL_angle.so')
-  install_data(files('runtime/angle/aarch64/host/libEGL_angle.so',
-                     'runtime/angle/aarch64/host/libGLESv2_angle.so'),
-    install_dir: pkg_lib / 'angle/host')
-  install_symlink('libapklayer_hostGLESv2.so', pointing_to: 'libGLESv2_angle.so', install_dir: pkg_lib / 'angle/host')
+# aarch64 hosts: the Linux ANGLE (the compositor and buffer transfers under ANGLE on Vulkan), from runtime/angle/aarch64/host if built here, else from the
+# prebuilts branch (arm64/angle/host); without it `gles-angle` auto stays on native GLES
+if not arm32_only and host_machine.cpu_family() == 'aarch64'
+  angle_host = ''
+  foreach d : ['runtime/angle/aarch64/host', prebuilts != '' ? prebuilts / 'arm64/angle/host' : '']
+    if angle_host == '' and d != '' and fs.exists(d / 'libEGL_angle.so')
+      angle_host = d
+    endif
+  endforeach
+  if angle_host != ''
+    install_data(files(angle_host / 'libEGL_angle.so', angle_host / 'libGLESv2_angle.so'), install_dir: pkg_lib / 'angle/host')
+    install_symlink('libapklayer_hostGLESv2.so', pointing_to: 'libGLESv2_angle.so', install_dir: pkg_lib / 'angle/host')
+  endif
 endif
 # the arm64 Android-target set (phones, Halium, Linux arm64): from runtime/angle/aarch64/vendor if built here, else from the prebuilts branch (arm64/angle/vendor/lib64/egl)
 if not arm32_only and host_machine.cpu_family() == 'aarch64'

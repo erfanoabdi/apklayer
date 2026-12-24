@@ -44,7 +44,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Frame generation: heavy first frame at 1080p, +20 ms at 30 fps.
 - arm32 on x86_64: gamepads, large video.
 - Desktop: Android keyboard shows no window.
-- arm64 packages lack the Linux ANGLE library: `gles-angle=on` stops on a desktop.
 - Clipboard: no paste in manager on Lomiri/GNOME; UT copies HTML/images as text.
 - Android Auto: wired rerun, usb-moded handover, fastboot resets, wireless.
 - Build server: stale `.find-ignore`; codec2 crop patch only on the server.

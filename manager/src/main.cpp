@@ -234,11 +234,13 @@ public:
         }
         b.set_gpus(gpus);
         b.set_gpu_index(chosen);
-        bool nvidiaSelected = false;
+        bool angleGpu = false;  // auto prefers ANGLE on it: NVIDIA, Adreno (cli/gpus.h isAdreno)
         for (const auto& r : s.gpus)
-            if (field(r, 0) != "id" && field(r, 5) == "yes" && field(r, 3).rfind("10de:", 0) == 0) nvidiaSelected = true;
+            if (field(r, 0) != "id" && field(r, 5) == "yes" &&
+                (field(r, 3).rfind("10de:", 0) == 0 || field(r, 2) == "adreno" || (field(r, 2).rfind("msm", 0) == 0 && field(r, 1).find("renderD") != std::string::npos)))
+                angleGpu = true;
         b.set_gles_angle_mode(slint::SharedString(angleMode));
-        b.set_gles_angle_enabled(angleMode == "on" || (angleMode == "auto" && nvidiaSelected));
+        b.set_gles_angle_enabled(angleMode == "on" || (angleMode == "auto" && angleGpu));
         bool kernel = false;
         std::string setup;
         for (const auto& r : s.binder) {  // binder <kind> <from>; kernel ready | kernel missing <command>

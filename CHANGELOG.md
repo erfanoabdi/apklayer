@@ -1,3 +1,10 @@
+## 2026-12-24: ANGLE by default on Adreno; the arm64 packages carry the Linux ANGLE
+- `gles-angle` auto takes ANGLE on an Adreno with Mesa (kernel driver `adreno` or `msm*`), only on its Vulkan backend and never with graphics = device. The manager's switch and texts follow.
+- auto no longer stops where the package has no Linux ANGLE library: native GLES, with a line on stderr (`on` still stops).
+- Meson installs `angle/host` on aarch64 from the prebuilts branch (`arm64/angle/host`, 22 MB), so `gles-angle=on` works on an arm64 desktop; prebuilts also has the Android `libGLESv2_angle.so` with patch 0008. nix/prebuilts.nix pins that commit.
+- Checked on a POCO Pad X1 (Adreno 732) with the CLI cross-compiled: auto with the library (UiBench, GLES 1 on ANGLE), auto without it (native), on without it (stops). Not built: an arm64 package.
+- Frame generation is the shell's and does not go through the app's ANGLE: glbench at 30 fps, x2, one 24 s run each: 58.6-59.3 pictures/s with ANGLE, 58.7-58.8 with Mesa.
+
 ## 2026-12-24: The display's density before the app's first code
 - Until the window's first configure an app process had density 1.0, also in Application.attachBaseContext and onCreate. The CLI passes the density the stack found (display.prop) as -Dapklayer.density, and the process's first configuration has it, component hosts included.
 - An app that copies the configuration in attachBaseContext to set its locale kept 1.0: its interface was tiny on a 480 dpi phone. A map library reads the density once in onCreate: its labels were a third of their size.
@@ -6,7 +13,7 @@
 
 ## 2026-12-24: ANGLE for arm64 rebuilt with the ReBAR patch (0008)
 - Linux aarch64 host and arm64 Android libraries, cross-compiled on the x86_64 PC (revision f0d596b6, all eight patches; runtime/angle/README.md): 1911 s and 954 s side by side on 12 cores. Only `libGLESv2_angle.so` changed in each set; EGL and GLESv1 are the same bytes as before.
-- They lie in `runtime/angle/aarch64/` on that PC (not in git). The prebuilts branch, and so the releases, still carry the older Android set.
+- They lie in `runtime/angle/aarch64/` on that PC (not in git). The prebuilts branch has them since the same day (entry above).
 - Checked: architecture, dependencies, exported names against the x86_64 set; and run on a POCO Pad X1 (Adreno 732, Turnip): UiBench, GLES 1, hardware bitmaps and glbench, the same pictures and speed as with the set before (runtime/angle/README.md). Not run: a game, a phone with graphics = device.
 - Found there: an arm64 package has no `angle/host`, so `gles-angle=on` stops on an arm64 desktop with Vulkan ("ANGLE GLES buffer transfers need the Linux ANGLE library").
 

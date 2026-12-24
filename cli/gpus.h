@@ -19,6 +19,8 @@ struct Gpu {
 };
 
 std::vector<Gpu> listGpus(const Layout& layout);
+// A Qualcomm GPU on the kernel's msm driver: the render node hangs off the GPU ("adreno") or, on kernels with one DRM device for both, off the display controller ("msm_dpu", "msm-mdss").
+inline bool isAdreno(const Gpu& g) { return !g.cardOnly && (g.driver == "adreno" || g.driver.rfind("msm", 0) == 0); }
 // The compositor's 8888 format/modifier pairs ("fourcc:modifier" hex words, the shell's `--compositor-gpu` with APKLAYER_SHELL_QUERY=modifiers, bridge/shell/feedback.c),
 // cached per compositor socket in $XDG_RUNTIME_DIR/apklayer-compositor-modifiers; "" when unknown (not cached). The graphics HAL gives a
 // GPU-render buffer that may reach the compositor a tiled modifier from these (bridge/hals/graphics/modifiers.c).
