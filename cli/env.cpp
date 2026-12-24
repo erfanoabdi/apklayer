@@ -409,6 +409,11 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
     // ANGLE uses its GLES backend when usable Vulkan presentation isn't detected.
     bool venus = false;
     std::string vulkan = hostVulkanStaged && !vulkanDisabled ? hostVulkan(layout, env, &venus) : "";
+    const std::string hostAngleEgl = getenvOr("APKLAYER_ANGLE_HOST_EGL", join(layout.angle, "angle/host/libEGL_angle.so"));
+    if (useAngle && angleMode == "auto" && !vulkan.empty() && !venus && !exists(hostAngleEgl)) {  // a package without the Linux ANGLE
+        fprintf(stderr, "apklayer: no Linux ANGLE library at %s; using native GLES\n", hostAngleEgl.c_str());
+        useAngle = false;
+    }
     if (useAngle && !angleDevice && vulkan.empty() && !exists(join(l, "libapklayer_egl.so"))) {
         if (angleMode == "on") die("ANGLE's GLES backend needs libapklayer_egl.so");
         fprintf(stderr, "apklayer: ANGLE's GLES backend needs libapklayer_egl.so; using native GLES\n");
@@ -439,7 +444,6 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
         env["ANGLE_FEATURE_OVERRIDES_ENABLED"] = "exposeES32ForTesting";
     } else if (angleVulkan) {
         env["APKLAYER_ANGLE_ACTIVE"] = "1";
-        std::string hostAngleEgl = getenvOr("APKLAYER_ANGLE_HOST_EGL", join(layout.angle, "angle/host/libEGL_angle.so"));
         if (!exists(hostAngleEgl)) die("ANGLE GLES buffer transfers need the Linux ANGLE library at " + hostAngleEgl);
         env["APKLAYER_ANGLE_HOST_EGL"] = hostAngleEgl;
         env["ANGLE_FEATURE_OVERRIDES_ENABLED"] = "exposeES32ForTesting";

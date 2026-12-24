@@ -56,7 +56,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 ## Checks still to run
 - AV1 through VA; Intel Arc/Xe buffers and VP8.
 - Game A/B for berberis 0304 and 0306.
-- CPU-drawn tiled windows (NVIDIA PC); ANGLE on arm64 desktop.
+- CPU-drawn tiled windows (NVIDIA PC).
 - 3DMark through its UI; frame generation in a real game, over 60 Hz, on GNOME and wlroots, on AMD and Intel.
 - Scaled single layer; fp16 filter speed on a phone.
 - videoview: assert which GPU ran.

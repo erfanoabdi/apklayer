@@ -10,6 +10,12 @@ PC: RTX 5060 Ti. Numbers marked * were measured again on the merged code, the ot
 - All windows share one Vulkan device: opening a second window with frame generation holds the first 14 to 69 ms (51 to 323 before), closing one 4 to 39 ms (27 to 174). No crash when the compositor ends during the preparation. The price: 313 MB resident in the shell with frame generation (513 MB after building all programs), one stall of 17 to 97 ms at a shell's first launch with it.
 - Integrated GPUs (ZeroFG alone): a fixed HUD no longer leaves copies of itself in the moving world, and its own pixels are no longer blurred. ZeroFG's HUD hold also answers for the two moving samples, the cleanup leaves held pixels alone, the hold begins after 3 pairs, not 6. HUD pixels off by more than 24: crosshairs 16.5 -> 1.2 %, bars 3.1 -> 1.2 %, text 8.7 -> 5.0 %. Up to 5 % more GPU time a picture on this PC. The hybrid is byte-identical. Not measured on a real integrated GPU; translucent HUDs still smear. New test `tests/vm/fg-hud.py` *.
 
+## 2026-12-24: the arm64 packages carry the Linux ANGLE
+- Meson installs `angle/host` on aarch64 from the prebuilts branch (`arm64/angle/host`, 22 MB), so `gles-angle=on` works on an arm64 desktop; prebuilts also has the Android `libGLESv2_angle.so` with patch 0008. nix/prebuilts.nix pins that commit.
+- `gles-angle` auto (ANGLE on NVIDIA only, as before) no longer stops where the package has no Linux ANGLE library: native GLES, with a line on stderr (`on` still stops).
+- ANGLE as the default on Adreno was tried and left out (owner): no faster than Mesa there (glbench fill 16.4 against 16.9 fps), and frame generation is the shell's, the same with either (58.6-59.3 against 58.7-58.8 pictures/s at 30 fps x2, one run each).
+- Not built: an arm64 package.
+
 ## 2026-12-24: tests for pull requests 20, 21 and 22
 - New group `nsc` (the default trust manager in a provider, in onCreate and in a component host has the app's CA, another private CA stays refused), native test `fortify-write`, and the `installer` group confirms by session id, for a result, and looks at EXTRA_PRE_APPROVAL. x86_64 PC: all pass; the first two fail without the changes.
 - `fault-chain` (native) aborts on this PC, with the library before 0096 too.
@@ -35,8 +41,9 @@ PC: RTX 5060 Ti. Numbers marked * were measured again on the merged code, the ot
 
 ## 2026-12-24: ANGLE for arm64 rebuilt with the ReBAR patch (0008)
 - Linux aarch64 host and arm64 Android libraries, cross-compiled on the x86_64 PC (revision f0d596b6, all eight patches; runtime/angle/README.md): 1911 s and 954 s side by side on 12 cores. Only `libGLESv2_angle.so` changed in each set; EGL and GLESv1 are the same bytes as before.
-- They lie in `runtime/angle/aarch64/` on that PC (not in git). The prebuilts branch, and so the releases, still carry the older Android set.
-- Checked: architecture, dependencies, exported names against the x86_64 set. Not run on any arm64 device.
+- They lie in `runtime/angle/aarch64/` on that PC (not in git). The prebuilts branch has them since the same day (entry above).
+- Checked: architecture, dependencies, exported names against the x86_64 set; and run on a POCO Pad X1 (Adreno 732, Turnip): UiBench, GLES 1, hardware bitmaps and glbench, the same pictures and speed as with the set before (runtime/angle/README.md). Not run: a game, a phone with graphics = device.
+- Found there: an arm64 package has no `angle/host`, so `gles-angle=on` stops on an arm64 desktop with Vulkan ("ANGLE GLES buffer transfers need the Linux ANGLE library").
 
 ## 2026-12-24: hardware video decoding: VA-API, NVDEC and V4L2 (Qualcomm Iris) found where they were missed
 - Cause of "software although the GPU can": GStreamer's registry remembers a plugin scanned before its driver worked as one without decoders, for good (this PC: no nvcodec decoder listed, HEVC and AV1 not offered at all). `codec.c` loads such a plugin (va, nvcodec, video4linux2) itself.
