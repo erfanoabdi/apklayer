@@ -6,6 +6,7 @@ the low priority an app's GL context has (aosp/hals/graphics/GpuPriority.h). At 
   BUILD=<meson build dir> framegen-load.py [--runs N] [--seconds S] [--fg N] [--fps N] [--filter F] [--size WxH] [--normal] [--no-trace] [--raw DIR] [case ...]
     --no-trace: only the shell's own statistics (12 s or more), to see what the trace itself costs
     --normal: the load process at the normal priority     --raw DIR: keep the traces and logs there     APKLAYER_* of the environment reach the shell
+  --hz 144: the virtual display's rate (tests/native/kwin-nvidia.c)
 Needs kwin_wayland, qdbus6, dbus-daemon and a GPU of the host; nothing else on that GPU. One line a run, then each case's mean and spread:
   interval   between new pictures on screen (the frame callback after each commit): avg, sd, p95, worst; "held": the share over 1.5 x the refreshes a picture is meant for
   age        from the place on the game's clock a picture shows to that callback (a frame and the margin by design)
@@ -116,7 +117,7 @@ def run(name, a, rate, keep):
     trace = keep / 'trace'
     trace.unlink(missing_ok=True)
     env = {k: v for k, v in os.environ.items() if k.startswith('APKLAYER_')}
-    session = headless.Session(BUILD, W, H, 'fgload', dict(env, APKLAYER_FRAMEGEN=str(a.fg), APKLAYER_FRAMEGEN_TRACE='' if a.no_trace else str(trace), __GL_SHADER_DISK_CACHE_PATH=str(keep), MESA_SHADER_CACHE_DIR=str(keep)))
+    session = headless.Session(BUILD, W, H, 'fgload', dict(env, APKLAYER_TEST_HZ=str(HZ), APKLAYER_FRAMEGEN=str(a.fg), APKLAYER_FRAMEGEN_TRACE='' if a.no_trace else str(trace), __GL_SHADER_DISK_CACHE_PATH=str(keep), MESA_SHADER_CACHE_DIR=str(keep)))
     client = burner = None
     busy = ''
     try:
@@ -154,8 +155,9 @@ def run(name, a, rate, keep):
 ap = argparse.ArgumentParser()
 ap.add_argument('--runs', type=int, default=1); ap.add_argument('--seconds', type=float, default=8); ap.add_argument('--fg', type=int, default=2)
 ap.add_argument('--fps', type=float, default=30); ap.add_argument('--filter', default='sgsr1'); ap.add_argument('--size', default='1280x720')
-ap.add_argument('--normal', action='store_true'); ap.add_argument('--no-trace', action='store_true'); ap.add_argument('--raw'); ap.add_argument('case', nargs='*')
+ap.add_argument('--hz', type=int, default=60); ap.add_argument('--normal', action='store_true'); ap.add_argument('--no-trace', action='store_true'); ap.add_argument('--raw'); ap.add_argument('case', nargs='*')
 a = ap.parse_args()
+HZ = a.hz
 wanted = a.case or list(CASES)
 if set(wanted) - set(CASES): sys.exit('no case %s; there are %s' % (', '.join(sorted(set(wanted) - set(CASES))), ', '.join(CASES)))
 loaded = sum(any(CASES[c]) for c in wanted) * a.runs * (a.seconds + WARM + 1 + START)
