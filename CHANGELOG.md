@@ -4,6 +4,22 @@
 - Meson installs `angle/host` on aarch64 from the prebuilts branch (`arm64/angle/host`, 22 MB), so `gles-angle=on` works on an arm64 desktop; prebuilts also has the Android `libGLESv2_angle.so` with patch 0008. nix/prebuilts.nix pins that commit.
 - Checked on a POCO Pad X1 (Adreno 732) with the CLI cross-compiled: auto with the library (UiBench, GLES 1 on ANGLE), auto without it (native), on without it (stops). Not built: an arm64 package.
 - Frame generation is the shell's and does not go through the app's ANGLE: glbench at 30 fps, x2, one 24 s run each: 58.6-59.3 pictures/s with ANGLE, 58.7-58.8 with Mesa.
+## 2026-12-24: tests for pull requests 20, 21 and 22
+- New group `nsc` (the default trust manager in a provider, in onCreate and in a component host has the app's CA, another private CA stays refused), native test `fortify-write`, and the `installer` group confirms by session id, for a result, and looks at EXTRA_PRE_APPROVAL. x86_64 PC: all pass; the first two fail without the changes.
+- `fault-chain` (native) aborts on this PC, with the library before 0096 too.
+
+## 2026-12-24: The app's network security config before its first code
+- AndroidNSSP was installed after Application.onCreate. An HTTP client made in onCreate or in a content provider got Conscrypt's trust manager with the system's roots alone, and kept it: an app whose servers use a private CA from its own network_security_config failed every request ("Trust anchor for certification path not found"). It is installed before the providers and onCreate now, as Android's bindApplication does, also in component hosts.
+- NixOS phone (arm64, Mali): such an app loads its content.
+
+## 2026-12-24: Install confirmations by session id
+- An installer's answers to requestUserPreapproval carry EXTRA_PRE_APPROVAL, as on Android: some tell them from the install's own by it.
+- ACTION_CONFIRM_INSTALL and ACTION_CONFIRM_PRE_APPROVAL with EXTRA_SESSION_ID alone reach the installer: an app store may start the confirmation with an intent of its own (the action of the one it was given). Only for a session of the caller that waits for it.
+- The activity that started a confirmation for a result gets one (RESULT_OK or RESULT_CANCELED).
+- NixOS phone: a store that does all of this downloads and installs an app; its downloads stayed queued before.
+
+## 2026-12-24: bionic_translation 0096: the stream of __fwrite_chk
+- __fwrite_chk passed bionic's FILE* (stderr is &__sF[2]) to glibc, which crashed; 0022 maps the other fortified stdio functions. Abseil's logging writes its first line to stderr through it: a map app with a recent Abseil in its native library died at its start, and runs now (NixOS phone, arm64).
 
 ## 2026-12-24: The display's density before the app's first code
 - Until the window's first configure an app process had density 1.0, also in Application.attachBaseContext and onCreate. The CLI passes the density the stack found (display.prop) as -Dapklayer.density, and the process's first configuration has it, component hosts included.

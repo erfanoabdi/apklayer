@@ -42,10 +42,13 @@ final class HostProviders {
         StartTrace.mark("security providers (Conscrypt)");
     }
 
+    private static boolean appConfig;
+
     /** The app's network_security_config (AndroidNSSP, first, as handleBindApplication installs it), after the providers (installEarly). */
-    static void install(Context app) {
+    static synchronized void install(Context app) {
         installEarly();
-        if (!early) return;
+        if (!early || appConfig) return;
+        appConfig = true;
         try {
             android.security.net.config.NetworkSecurityConfigProvider.install(app);  // the app's network_security_config; inserts AndroidNSSP first
         } catch (Throwable noConfig) {
