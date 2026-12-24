@@ -29,10 +29,12 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
 - Hub dialogs without a requesting package guess their owner.
 - Shell HELLO not verified: a client can name any package.
+- Native test `fault-chain` aborts on Debian 13 (x86_64).
 - Flaky tests: autofill, credentials, spare-race, native-surface.
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
 - UT: `apklayer stop` leaves always-on dead until next login.
+- Video encoding is software only.
 - Old AOT configuration files stay in the cache; two builds delete each other's cache.
 - AIDA64 aborts at render scale 200 (NVIDIA PC).
 - Minecraft: crashes in PairIP check.
@@ -41,12 +43,10 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - VP9 async decoder.
 - Scoped storage: old links in the app's own data.
 - Frame generation: about 10 ms of latency at 60 Hz on top of the one frame it holds.
-- Frame generation: unfiltered for 3 to 5 s at a first start, then a short hitch.
+- Frame generation: with an empty shader cache, a window that opens within about 3 s of its app's launch is unfiltered at first.
 - Frame generation: HUD parts that move double; small dialogues tear for a frame; thin fast objects vanish.
-- Frame generation on integrated GPUs: a fixed HUD smears.
-- Frame generation: opening or closing its window holds the other windows for up to 0.3 s.
-- Shell: a GPU reset is not noticed; it crashes when the compositor ends while a filter is being prepared.
-- Shell: a size change can give a buffer back to the app twice.
+- Frame generation on integrated GPUs: a translucent HUD smears; the cost of the HUD fix is not measured on one.
+- Shell: a GPU reset is not noticed.
 - arm32 on x86_64: gamepads, large video.
 - Desktop: Android keyboard shows no window.
 - Clipboard: no paste in manager on Lomiri/GNOME; UT copies HTML/images as text.

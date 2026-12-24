@@ -198,10 +198,22 @@ void window_set_fullscreen(struct window *w, int on)
     }
 }
 
-/* How a new window opens (setting window-open), asked before its first commit: the first configure brings the size. */
-void window_open_state(struct window *w, int open)
+/* The default (owner, 2026-12-24): maximized on a PC (x86) and on a tablet, a device with a touchscreen (a phone's windows are in the mobile style, maximized anyway); at the
+ * app's own size on other ARM computers */
+static int opens_maximized(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    return 1;
+#else
+    return seat_touch;
+#endif
+}
+
+/* How a new window opens (setting window-open), asked before its first commit: the first configure brings the size. dialog: a question over an app's window */
+void window_open_state(struct window *w, int open, int dialog)
 {
     if (!w->toplevel) return;
+    if (open == WO_AUTO) open = opens_maximized() && !dialog ? WO_MAXIMIZED : WO_NORMAL;
     if (open == WO_MAXIMIZED && !w->mobile) xdg_toplevel_set_maximized(w->toplevel);  /* mobile style is maximized already */
     else if (open == WO_FULLSCREEN) { w->keep_fullscreen = 1; window_set_fullscreen(w, 1); }
 }

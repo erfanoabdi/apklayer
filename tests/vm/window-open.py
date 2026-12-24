@@ -69,13 +69,18 @@ try:
     hal.apklayer_display_open.restype = ctypes.c_void_p
     libc = ctypes.CDLL(None)
     libc.setenv(b'XDG_RUNTIME_DIR', str(run).encode(), 1); libc.unsetenv(b'APKLAYER_SHELL'); libc.unsetenv(b'APKLAYER_WINDOW_MODE'); libc.setenv(b'APKLAYER_NAVBAR', b'off', 1)
-    for value, wanted in ((None, floating), ('maximized', maxed), ('fullscreen', full)):
+    for value, wanted in ((None, floating), ('auto', maxed if os.uname().machine == 'x86_64' else floating), ('normal', floating), ('maximized', maxed), ('fullscreen', full)):  # auto: this KWin has no touchscreen
         if value: libc.setenv(b'APKLAYER_WINDOW_OPEN', value.encode(), 1)
         pkg = 'open.' + (value or 'unset')
         display = hal.apklayer_display_open(pkg.encode(), 480, 640, None)
         i = state(pkg, wanted)
         case('%s: opens so' % (value or 'normal'), bool(i) and wanted(i) and content(pkg) == i['client'][2:], 'KWin %s, shell %s' % (i, content(pkg)))
         hal.apklayer_display_close(ctypes.c_void_p(display))
+
+    q = Raw('apklayer.installer', 3)  # auto, a question over an app's window (window.c dialog_owner): not maximized
+    i = state('apklayer.installer', floating)
+    case('auto, a dialog: its own size', floating(i), str(i['client']))
+    q.s.close()
 
     m = Raw('raw.max', 1)
     state('raw.max', maxed)

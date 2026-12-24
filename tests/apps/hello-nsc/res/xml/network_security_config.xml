@@ -1,0 +1,3 @@
+<network-security-config>
+  <base-config><trust-anchors><certificates src="@raw/ca"/></trust-anchors></base-config>
+</network-security-config>
