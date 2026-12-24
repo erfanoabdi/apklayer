@@ -190,6 +190,7 @@ static void prepare(void *arg)
 {
     struct swin *sw = arg;
     struct kept *k = &sw->sample;
+    if (__atomic_load_n(&sw->thread_done, __ATOMIC_ACQUIRE) == 2) { kept_close(k); swin_free(sw); return; }  /* closed while it waited for its turn */
     if (sw->p_fg) adopt(sw);
     sw->thread_rc = sharpen_prepare(sw->s, k->fourcc, k->w, k->h, k->n, k->fd, k->stride, k->offset, k->modifier);
     if (sw->thread_rc == 0 && sw->p_fg && __atomic_load_n(&sw->thread_done, __ATOMIC_ACQUIRE) == 0) {

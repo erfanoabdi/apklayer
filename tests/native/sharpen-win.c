@@ -146,5 +146,7 @@ int main(void)
     setenv("APKLAYER_NN_WEIGHTS", "/nonexistent", 1);  /* the render thread runs SGSR 1 then: the same hand-over, no weights needed */
     int a = run(0);
     if (a < 0) { puts("SKIP: no GPU here takes the buffers"); return 77; }
-    return a | (run(1) != 0);
+    a |= run(1) != 0;
+    for (int i = 0; sharpen_jobs() && i < 3000; i++) usleep(10000);  /* the teardown on the worker thread: exit() must not run beside it */
+    return a;
 }
