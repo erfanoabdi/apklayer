@@ -59,6 +59,9 @@ void framegen_set_pair(struct sharpen *s, long long a, long long b);
 /* The motion pass's samples for the next framegen draws: sharp (on, the default; more GPU time a picture) or bilinear (off: framegen.c's GPU budget
  * turns them off before it draws fewer pictures). */
 void framegen_set_sharp(struct sharpen *s, int on);
+/* 1: where the hybrid runs, the next pictures are our motion pass's half alone: one GL submission, no wait of one API for the other (a full GPU lets the game in
+ * between any two that wait for each other). 1: it makes a difference here */
+int framegen_set_light(struct sharpen *s, int on);
 /* The GPU execution time of a recent framegen picture in us (timer queries: without the wait behind the app's work), then forgotten; -1 none. */
 void framegen_set_timed(struct sharpen *s, int on);  /* 0: the next pictures go without GL timer queries (framegen_gpu_us then has nothing new of them) */
 double framegen_gpu_us(struct sharpen *s);
