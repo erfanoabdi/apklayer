@@ -1,3 +1,8 @@
+## 2026-12-24: Frame generation behind a game that fills the GPU
+- Build log (server `aer_erfan_ubuntu`, gsi_x86_64 v3: libapklayer_egl, vulkan.apklayer): a setting for frames prepared ahead of the GPU (`FramesAhead.h`), tried and dropped (owner); the sources there are back as they were, the unused `FramesAhead.h` stays. The two built libraries in `out/` still have it, off unless `APKLAYER_FRAMES_AHEAD` is set; the next build replaces them.
+- Frame generation behind a game that fills the GPU (24 fps): only the game's newest frame is shown, as nothing else gets through in time (`APKLAYER_FRAMEGEN_NEWEST=0`: the old way). Picture age, old -> new: 144 and 180 Hz 110-117 -> 41 or 81 ms; 60 Hz 101 -> 81 (45 once); with a second load beside it 60 Hz 100-136 -> 23-73, 144 Hz 155-173 -> 73-89, 180 Hz 139 -> 73-96, the first 2 to 3 s still up to 218. The game: 24.2 -> 24.7 fps. After the heavy scene generated pictures are back in 1 to 2 s.
+- A full GPU no longer makes a 144 or 180 Hz display count as a slower one; behind another load it is still 60 pictures/s there (KWin gets a turn about every 16 ms). With GPU to spare nothing changes.
+
 ## 2026-12-24: Frame generation on a full GPU, small moving things (branch sgsr-only)
 PC: RTX 5060 Ti, hidden KWin, 1280x720 game (`tests/vm/framegen-load.py`, new; `--hz 144|180`), 5 s a run. Old: 2 to 5 runs; new: one run each on the merged code (the combined overload branch had 5 a case).
 - Behind another load of 8 ms passes: 30 fps x2 on 60 Hz 49-54 -> 60 pictures/s, interval sd 5.3-7.4 -> 0.5 ms, picture age 87-92 -> 65 ms; 36 fps x4 on 144 Hz 36-48 -> 60, sd 10-14 -> 0.5, age 81-96 -> 66; 30 fps x6 on 180 Hz 44-50 -> 60, sd 10-12 -> 0.6, age 88-109 -> 65.
