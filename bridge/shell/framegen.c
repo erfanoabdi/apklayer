@@ -106,16 +106,19 @@ static void drop_app(struct fgwin *fg, int buf)
 static void pic_done(struct fgwin *fg, struct fgpic *p)
 {
     long long done = fgc_mono_us();
+    p->seen = done;
     if (p->fence >= 0) {
-        long long st = p->first || fg->gpu_fence_only ? fgc_fence_us(p->fence) : done;
+        long long st = p->first || fg->gpu_fence_only || fgc_tracing() ? fgc_fence_us(p->fence) : done;
         if (st > 0 && st <= done) done = st > p->us ? st : p->us + 1; else fg->no_stamp = 1;
         if (p->watched) sharpen_win_ep_del(p->fence);
         close(p->fence); p->fence = -1;
     }
     p->ready = 1;
+    p->done = done;
     if (p->first) fgc_lat_measure(fg, (double)(done - p->us));
     double cost = fg->s && p->timed ? framegen_gpu_us(fg->s) : -1;  /* the pictures' own GPU time; the fence time includes the wait behind the app (Endfield on mp100:
                                                           * 0.5 ms of work read as 4-26 ms) */
+    p->cost = cost;
     if (cost >= 0) { fgc_gpu_measure(fg, cost); fg->gpu_none = 0; }
     else if (!fg->s || fg->gpu_fence_only) fgc_gpu_measure(fg, (double)(done - p->us));
     else if (p->timed && ++fg->gpu_none > 30) fg->gpu_fence_only = 1;  /* no timer results at all: the fence time it is */
@@ -162,6 +165,7 @@ static void harvest(struct fgwin *fg)
 /* a queued picture leaves the queue unshown: a drawn one gives its slot back now, a running one when its draw is done (a zombie) */
 static void drop_pic(struct fgwin *fg, struct fgpic *p)
 {
+    if (fgc_tracing()) fgc_trace("D %lld %lld %d\n", p->idx, p->us, p->ready);
     if (p->ready) { if (fg->s) sharpen_slot_release(fg->s, p->slot); }
     else if (fg->nz < FG_Q) fg->zq[fg->nz++] = *p;
     else { struct pollfd pf = { p->fence, POLLIN, 0 }; (void)poll(&pf, 1, FG_DRAIN_MS); pic_done(fg, p); if (fg->s) sharpen_slot_release(fg->s, p->slot); }
@@ -319,11 +323,12 @@ static int draw_one(struct fgwin *fg, const struct pick *p, long long idx)
     int slot = -1, fresh = 0, fence = -1;
     if (p->a != p->b && p->a >= 0 && p->a < 16 && p->b >= 0 && p->b < 16) framegen_set_pair(s, fg->seqof[p->a], fg->seqof[p->b]); else framegen_set_pair(s, -1, -1);
     float t = p->a == p->b ? 1.0f : (float)p->t;
-    int timed = fgc_debug() && !fg->gpu_fence_only && (fg->gpu_us <= 0 || fg->tick % FG_TIMED == 0);  /* all until the first result */
+    int timed = fgc_debug() && !fg->gpu_fence_only && (fg->gpu_us <= 0 || fg->tick % FG_TIMED == 0 || fgc_tracing());  /* all until the first result */
     framegen_set_timed(s, timed);
     int rc = fg->slots ? framegen_slots_render_async(s, p->a, p->b, t, fg->ow, fg->oh, &slot, &fresh, &fence)
            : fg->up ? framegen_up_render_async(s, p->a, p->b, t, fg->uw, fg->uh, fg->up_sharp, &slot, &fresh, &fence)
                     : framegen_render_async(s, p->a, p->b, t, fg->ow, fg->oh, &slot, &fresh, &fence);
+    if (fgc_tracing()) for (long long at, end; framegen_trace_ends(s, &at, &end); ) fgc_trace("G %lld %lld\n", at, end);
     if (rc == -3) return 1;                                /* the neural pass holds the GPU context: drawn at a later refresh */
     if (rc == -2 && (fg->nq || fg->nz)) return 1;          /* the ring is with our own queue: enough drawn ahead for now */
     if (rc != 0) {
@@ -336,7 +341,7 @@ static int draw_one(struct fgwin *fg, const struct pick *p, long long idx)
     fg->slot_misses = 0;
     if (fresh) sharpen_win_slot_unbind(fg->w, slot);       /* now, not when it is shown: a picture dropped unshown would take the flag with it, and the slot's next one show the old buffer */
     struct fgpic *q = &fg->q[fg->nq++];
-    *q = (struct fgpic){ slot, fresh, fence, p->a, p->b, fence < 0, p->t, idx, now_ms(), fgc_mono_us(), timed, 0, p->a != p->b && !(p->a == fg->dpa && p->b == fg->dpb), p->pos };
+    *q = (struct fgpic){ slot, fresh, fence, p->a, p->b, fence < 0, p->t, idx, now_ms(), fgc_mono_us(), timed, 0, p->a != p->b && !(p->a == fg->dpa && p->b == fg->dpb), p->pos, 0, 0, -1 };
     fg->dpa = p->a; fg->dpb = p->b;
     fg->tick++;
     if (fence >= 0) { struct pollfd pf = { fence, POLLIN, 0 }; (void)poll(&pf, 1, 0); }  /* a driver that signals lazily (i915) does so on time once polled */
@@ -401,6 +406,10 @@ static int commit_due(struct fgwin *fg, long long T)
         wl_callback_destroy(fg->cb); fg->cb = NULL;
         latch_off(fg, "its picture has no buffer");
         return 1;
+    }
+    if (fgc_tracing()) {
+        long long now = fgc_mono_us(), due = fg->vs_us > 0 ? (long long)(fg->vs_us + (double)(T - fg->vs_n) * fgc_period_us(fg)) : 0;
+        fgc_trace("P %lld %lld %lld %lld %lld %lld %.0f %.0f %d %lld\n", p.idx, T, p.us, p.done, p.seen, now, p.cost, p.pos, p.first, due);
     }
     memmove(fg->q, fg->q + 1, sizeof(struct fgpic) * (size_t)(fg->nq - 1));
     fg->nq--;
@@ -483,6 +492,7 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
     wl_callback_destroy(cb);
     if (fg->dead) return;
     long long now = fgc_mono_us();
+    if (fgc_tracing()) fgc_trace("C %lld\n", now);
     int next = fg->cb_last != 0;                           /* no idle or slept refresh between */
     fgc_measure_refresh(fg, now);
     fgc_lock_grid(fg, now, next);
@@ -586,6 +596,7 @@ static void arrive(struct fgwin *fg, int id, int pair_ok)
     fg->freed = 0;
     harvest(fg);
     fgc_track(fg, now);
+    if (fgc_tracing()) fgc_trace("A %lld\n", now);
     if (fgc_debug()) fg->st_app++;
     if (fg->pp >= 0 && fg->pp != id) drop_app(fg, fg->pp);
     fg->pp = -1;
