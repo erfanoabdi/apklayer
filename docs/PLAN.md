@@ -46,7 +46,10 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Scoped storage: old links in the app's own data.
 - Frame generation: about 10 ms of latency at 60 Hz on top of the one frame it holds.
 - Frame generation: with an empty shader cache, a window that opens within about 3 s of its app's launch is unfiltered at first.
-- Frame generation: HUD parts that move double; small dialogues tear for a frame; thin fast objects vanish.
+- Frame generation: swords, name plates, thin wires and fast projectiles still double or vanish; closing dialogues tear.
+- Frame generation: pictures are late (100 ms and more) behind a game that fills the GPU.
+- Frame generation: on a full GPU a 144 or 180 Hz display is taken for a slower one.
+- Frame generation: the cheaper pictures can stay on when the game then fills the GPU, or on a slow dedicated GPU.
 - Frame generation on integrated GPUs: a translucent HUD smears; the cost of the HUD fix is not measured on one.
 - Shell: a GPU reset is not noticed.
 - arm32 on x86_64: gamepads, large video.
