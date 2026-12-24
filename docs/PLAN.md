@@ -18,6 +18,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Vendor codec service can deadlock and needs a reboot.
 - `APKLAYER_AOT=off` crashes in libjvm.
 - Stack start once failed: "cannot open the display".
+- Scrolling is still less smooth than UBports and Waydroid: a third of frames are late on 120 Hz, first response about 75 ms.
 
 ## Bugs
 - UTM: the `webview` test group fails.

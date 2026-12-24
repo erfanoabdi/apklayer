@@ -1,3 +1,7 @@
+## 2026-12-24: choppy scrolling on Droidian (phoc, 120 Hz)
+- Draw signals on phoc came mostly from the shell's fallback clock (60%, 16 ms sd): the frame callback asked with a commit without a buffer answered too late. The shell now takes the callback from the app's buffer commits on every compositor, as Mir already did (vsync.c; the detection is gone).
+- Droidian, F-Droid, scripted drags, 3 runs each: frame gap median 14 -> 10.5 ms, gaps over 12.5 ms about 60% -> 35%, about 25% more frames, first frame about 83 -> 75 ms. UBports unchanged (16.7 ms, none late, first frame 31 ms). UTM groups view, vdisplay, resize-frame, videoview pass.
+
 ## 2026-12-24: Tor Browser drawn tiny on phones (issue #18; Droidian, Volla Quintus)
 - Tor Browser's first screen was laid out at density 1.0 (text 14 px on a 1080 px panel) although the window was configured at 400 dpi. Its Application's Resources keep an old size and density (likely a locale context made from a copy of the whole configuration); `HostConfiguration.apply` read the global configuration back from the application's Resources (max bounds, `setFontScale`) and so pushed that size and density over the whole process (night mode was lost with them).
 - The host now takes the global configuration from `Resources.getSystem()` everywhere (apply, resize, turn, dispatch, relaunch, recreate). The density passed at start (same day, below) alone hid the tiny text but left 480x800 dp and no night mode in a 432x904 dp window.
