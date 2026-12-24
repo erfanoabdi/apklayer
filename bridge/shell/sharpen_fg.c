@@ -415,6 +415,14 @@ int framegen_release(struct sharpen *s, int off)
 }
 
 void framegen_set_pair(struct sharpen *s, long long a, long long b) { if (s) { s->fg_ida = a; s->fg_idb = b; } }
+int framegen_trace_ends(struct sharpen *s, long long *submitted, long long *ended)
+{
+    s->ends.on = 1;
+    if (!s->ends.n_out) return 0;
+    *submitted = s->ends.out_sub[--s->ends.n_out];
+    *ended = s->ends.out_end[s->ends.n_out];
+    return 1;
+}
 void framegen_set_timed(struct sharpen *s, int on) { if (s) s->fg_untimed = !on; }
 void framegen_set_sharp(struct sharpen *s, int on) { if (s) s->fg_sharp = on; }
 

@@ -48,6 +48,7 @@ struct fgpic {
     int timed, watched;       /* its GPU time is asked for (one in FG_TIMED); its fence is in the main loop's epoll (watch) */
     int first;                /* the first picture of its pair: it carries the pair's motion estimate (its time from submit to done sets the margin) */
     double pos;               /* its place on the app's clock (between its pair's arrivals) */
+    long long done, seen; double cost;  /* fgc_trace: its fence signalled, the main loop saw it, its GPU time (us; 0, -1: not known) */
 };
 
 struct fgwin {
@@ -124,6 +125,8 @@ struct fgwin {
 };
 
 /* framegen_clock.c */
+int fgc_tracing(void);
+void fgc_trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));  /* a line a picture, frame and callback (APKLAYER_FRAMEGEN_TRACE) */
 int fgc_debug(void);                                         /* the pacing line: on unless APKLAYER_FRAMEGEN_DEBUG=0 */
 long long fgc_mono_us(void);
 double fgc_period_us(struct fgwin *fg);                      /* the refresh period in use (the output's, or the measured one) */
