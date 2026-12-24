@@ -12,11 +12,12 @@
 #include <string.h>
 #include <time.h>
 
-static char source[1024] = "pattern";
-static int facings[2] = {APKLAYER_CAM_BACK, APKLAYER_CAM_FRONT}, n_facings = 2;
-static int max_fps = 30;
-static uint32_t sizes[APKLAYER_CAMERA_MAX_SIZES][2] = {{320, 240}, {640, 480}, {1280, 720}, {1920, 1080}};
-static int n_sizes = 4;
+static struct options {
+    char source[1024];
+    int facings[2], n_facings, max_fps;
+    uint32_t sizes[APKLAYER_CAMERA_MAX_SIZES][2];
+    int n_sizes;
+} opt = {"pattern", {APKLAYER_CAM_BACK, APKLAYER_CAM_FRONT}, 2, 30, {{320, 240}, {640, 480}, {1280, 720}, {1920, 1080}}, 4};
 
 /* BT.601 limited-range Y, U, V of the bars: white, yellow, cyan, green, magenta, red, blue, black (tests/apps/hello-camera checks them) */
 static const uint8_t bars[8][3] = {
@@ -39,52 +40,54 @@ const char apklayer_camera_options[] = "source\tpattern\tfile\ncameras\tback,fro
 
 int apklayer_camera_init(int count, const char *const *options)
 {
+    struct options o = opt;  /* set as a whole at the end: a refused option changes nothing */
     for (int i = 0; i < count; i++) {
         const char *eq = strchr(options[i], '=');
         if (!eq) return -EINVAL;
         size_t key = eq - options[i];
         const char *v = eq + 1;
-        if (key == 6 && !strncmp(options[i], "source", 6)) snprintf(source, sizeof source, "%s", v);
+        if (key == 6 && !strncmp(options[i], "source", 6)) snprintf(o.source, sizeof o.source, "%s", v);
         else if (key == 5 && !strncmp(options[i], "sizes", 5)) {  /* WxH,WxH...: the sizes the camera streams (a real camera's list) */
-            n_sizes = 0;
-            for (const char *p = v; *p && n_sizes < APKLAYER_CAMERA_MAX_SIZES; p += strcspn(p, ",") + (p[strcspn(p, ",")] == ',')) {
+            o.n_sizes = 0;
+            for (const char *p = v; *p && o.n_sizes < APKLAYER_CAMERA_MAX_SIZES; p += strcspn(p, ",") + (p[strcspn(p, ",")] == ',')) {
                 unsigned w, h;
                 if (sscanf(p, "%ux%u", &w, &h) != 2 || w < 16 || h < 16 || (w | h) & 1) return -EINVAL;
-                sizes[n_sizes][0] = w, sizes[n_sizes++][1] = h;
+                o.sizes[o.n_sizes][0] = w, o.sizes[o.n_sizes++][1] = h;
             }
-            if (!n_sizes) return -EINVAL;
+            if (!o.n_sizes) return -EINVAL;
         }
-        else if (key == 3 && !strncmp(options[i], "fps", 3)) { max_fps = atoi(v); if (max_fps < 1 || max_fps > 120) return -EINVAL; }
+        else if (key == 3 && !strncmp(options[i], "fps", 3)) { o.max_fps = atoi(v); if (o.max_fps < 1 || o.max_fps > 120) return -EINVAL; }
         else if (key == 7 && !strncmp(options[i], "cameras", 7)) {
-            n_facings = 0;
-            for (const char *p = v; *p && n_facings < 2; p += strcspn(p, ",") + (p[strcspn(p, ",")] == ',')) {
-                if (!strncmp(p, "back", 4)) facings[n_facings++] = APKLAYER_CAM_BACK;
-                else if (!strncmp(p, "front", 5)) facings[n_facings++] = APKLAYER_CAM_FRONT;
+            o.n_facings = 0;
+            for (const char *p = v; *p && o.n_facings < 2; p += strcspn(p, ",") + (p[strcspn(p, ",")] == ',')) {
+                if (!strncmp(p, "back", 4)) o.facings[o.n_facings++] = APKLAYER_CAM_BACK;
+                else if (!strncmp(p, "front", 5)) o.facings[o.n_facings++] = APKLAYER_CAM_FRONT;
                 else return -EINVAL;
             }
-            if (!n_facings) return -EINVAL;
+            if (!o.n_facings) return -EINVAL;
         } else {
             fprintf(stderr, "camera fake: unknown option %s\n", options[i]);
             return -EINVAL;
         }
     }
+    opt = o;
     return 0;
 }
 
 int apklayer_camera_list(struct apklayer_camera_info *out, int max)
 {
     int n = 0;
-    for (int i = 0; i < n_facings && n < max; i++, n++) {
+    for (int i = 0; i < opt.n_facings && n < max; i++, n++) {
         struct apklayer_camera_info *c = &out[n];
         memset(c, 0, sizeof *c);
-        int back = facings[i] == APKLAYER_CAM_BACK;
+        int back = opt.facings[i] == APKLAYER_CAM_BACK;
         snprintf(c->id, sizeof c->id, "fake-%s", back ? "back" : "front");
         snprintf(c->name, sizeof c->name, "apklayer fake camera (%s)", back ? "back" : "front");
-        c->facing = facings[i];
+        c->facing = opt.facings[i];
         c->orientation = back ? 90 : 270;  /* a phone's: the sensor's long side along the device's short side */
-        c->max_fps = max_fps;
-        c->num_sizes = n_sizes;
-        memcpy(c->sizes, sizes, sizeof c->sizes);
+        c->max_fps = opt.max_fps;
+        c->num_sizes = opt.n_sizes;
+        memcpy(c->sizes, opt.sizes, sizeof c->sizes);
     }
     return n;
 }
@@ -172,10 +175,10 @@ int apklayer_camera_start(struct apklayer_camera *c, uint32_t width, uint32_t he
     for (const uint32_t *f = fourccs; *f; f++) i420 |= *f == APKLAYER_CAM_I420;
     if (!i420 || width < 16 || height < 16 || (width | height) & 1) return -EINVAL;
     apklayer_camera_stop(c);
-    c->width = width, c->height = height, c->fps = fps < 1 || (int)fps > max_fps ? (uint32_t)max_fps : fps;
+    c->width = width, c->height = height, c->fps = fps < 1 || (int)fps > opt.max_fps ? (uint32_t)opt.max_fps : fps;
     c->ready = 0;
     __atomic_store_n(&c->running, 1, __ATOMIC_RELEASE);
-    int file = strcmp(source, "pattern") != 0;
+    int file = strcmp(opt.source, "pattern") != 0;
     if (pthread_create(&c->thread, NULL, file ? fake_file_thread : pattern_thread, c)) { c->running = 0; return -EAGAIN; }
     pthread_mutex_lock(&c->lock);
     while (!c->ready) pthread_cond_wait(&c->ready_cond, &c->lock);
@@ -197,7 +200,7 @@ void apklayer_camera_format(const struct apklayer_camera *c, uint32_t *fourcc, u
     *fourcc = APKLAYER_CAM_I420, *width = c->width, *height = c->height, *fps = c->fps;
 }
 
-const char *fake_source(void) { return source; }
+const char *fake_source(void) { return opt.source; }
 uint32_t fake_width(const struct apklayer_camera *c) { return c->width; }
 uint32_t fake_height(const struct apklayer_camera *c) { return c->height; }
 uint32_t fake_fps(const struct apklayer_camera *c) { return c->fps; }
