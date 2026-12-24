@@ -318,10 +318,12 @@ void fgc_newest(struct fgwin *fg, double us, int first)
     if (!fg->newest) {
         if (!first) return;
         fg->newest_n = us >= (fg->light_pair ? 0.9 : 1.5) * fg->app_us ? fg->newest_n + 1 : 0;
-        if (fg->newest_n == 1) fg->newest_c = fg->commits;
-        if (fg->newest_n < (fg->light_pair ? 3 : 1) * FG_NEWEST_N) return;
-        if ((fg->commits - fg->newest_c) * 12 > fg->newest_n * 13) { fg->newest_n = 0; return; }  /* more than one a frame does come through (fgsim: one queue for all, a game of one job a frame) */
-        fg->newest = 1; fg->newest_n = 0; fg->newest_us = us;
+        fg->newest_far = us >= FG_NEWEST_FAR * fg->app_us ? fg->newest_far + 1 : 0;
+        if (!fg->newest_n) return;
+        const int n = (fg->light_pair ? 3 : 1) * FG_NEWEST_N, k = fg->newest_n - 1;  /* the last n pairs, not n from the first one on: what was queued before the GPU was full still comes on screen, and began the count anew (144 Hz: 1 s more) */
+        fg->newest_c[k % 32] = fg->commits;
+        if (fg->newest_far < FG_NEWEST_FAR_N && (k < n || (fg->commits - fg->newest_c[(k - n) % 32]) * 12 > n * 13)) return;  /* more than one a frame does come through (fgsim: one queue for all, a game of one job a frame) */
+        fg->newest = 1; fg->newest_n = fg->newest_far = 0; fg->newest_us = us;
     } else {
         fg->newest_us += (fmin(us, 2 * fg->app_us) - fg->newest_us) * 0.3;
         if (fg->newest_us >= FG_NEWEST_OUT * fg->app_us) return;

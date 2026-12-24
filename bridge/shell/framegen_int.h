@@ -30,7 +30,9 @@
 #define FG_LIGHT_LATE 10      /* more than so many of a hundred pictures of a second late, and FG_LIGHT_FREE_US passed: the cheap ones (fgc_light) */
 #define FG_LIGHT_FREE_US 3300 /* ... and back once a pair's first picture, the wait behind the game included, takes less than this, or a third of a refresh */
 #define FG_LIGHT_BOUND 1.5    /* ... but not when that wait is more than so many game frames */
-#define FG_NEWEST_N 12        /* so many pairs in a row whose first picture waited for whole game frames (fgc_newest): the game's newest frame alone, ... */
+#define FG_NEWEST_N 6         /* so many pairs in a row whose first picture waited for whole game frames (fgc_newest): the game's newest frame alone, ... */
+#define FG_NEWEST_FAR 2.5     /* ... or FG_NEWEST_FAR_N in a row that waited for so many game frames, however many pictures still come through: those are as old */
+#define FG_NEWEST_FAR_N 4
 #define FG_NEWEST_OUT 0.5     /* ... until that waits for less than this part of a game frame */
 #define FG_COARSE_MS 1000     /* a coarser stride is taken after so long of being asked for */
 #define FG_FAST_IN 0.05       /* a game's own frames are shown where they are at most this uneven (fgc_fast; in refreshes) for FG_FAST_MS, */
@@ -90,8 +92,8 @@ struct fgwin {
     long long due_ms, back_until, back_try; int back_s;  /* the window's start; when to try a finer stride, the last such try (ms); the wait before the next (s) */
     int light, light_pair;    /* the pictures are the hybrid's cheap half (fgc_light); the same for the pair being drawn: a pair is of one kind */
     int busy, busy_pair;      /* a pair's first picture waits for the GPU: no search for small objects (fgc_light); the same for the pair being drawn */
-    int newest, newest_n;     /* the game fills the GPU: its newest frame is the picture (fgc_newest); pairs in a row that said so */
-    int commits, newest_c;    /* new pictures committed; that count when those pairs began */
+    int newest, newest_n, newest_far;     /* the game fills the GPU: its newest frame is the picture (fgc_newest); pairs in a row that said so */
+    int commits, newest_c[32]; /* new pictures committed; that count at each of the last pairs */
     double newest_us;         /* what those pictures wait, submitted to done, smoothed */
     double first_us;          /* a pair's first picture, submitted to done, smoothed; lat_us leaves out those over 50 ms */
     int can_light;            /* it makes a difference on this GPU (framegen_set_light) */

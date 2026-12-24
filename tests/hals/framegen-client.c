@@ -152,6 +152,7 @@ int main(int argc, char **argv)
     const double start = now(), end = start + secs;
     double due = start, longest = 0;
     const double heavy_s = getenv("FG_HEAVY_S") ? atof(getenv("FG_HEAVY_S")) : 0;  /* the GPU-bound part ends after so long (0: never) */
+    const double heavy_from = getenv("FG_HEAVY_FROM") ? atof(getenv("FG_HEAVY_FROM")) : 0;  /* and begins after so long */
     const int follow = getenv("FG_VSYNC") != NULL;
     int f = 0, drawn = 0, slot = n - 1, last = -1;
     GLsync queued = 0;
@@ -182,7 +183,7 @@ int main(int argc, char **argv)
         if (s < 0) break;
         slot = s;
         if (passes > 0) {
-            if (!heavy_s || from < start + heavy_s) burn_draw(&burn, iter, passes);
+            if (from >= start + heavy_from && (!heavy_s || from < start + heavy_s)) burn_draw(&burn, iter, passes);
             glUseProgram(program); glBindVertexArray(vao); glViewport(0, 0, w, h);
         }
         glBindFramebuffer(GL_FRAMEBUFFER, fbo[s]);
