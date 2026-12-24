@@ -79,7 +79,9 @@ Build time on a 17-core x86_64 VM: LinuxHost 912 s (4139 steps), Android64 279 s
 | arm64 Android | `libGLESv1_CM_angle.so` (299792 B) | `36250a5be21ba813f58438107542108a3df9b1e7dc4ebb1db4c4b4e0a8617646` |
 | arm64 Android | `libGLESv2_angle.so` (6588184 B) | `ac7b607354b5091eda7f7c9c4ee37f31b986bebd2f2cc6a952693889f19a3cac` |
 
-The 2026-12-24 `libGLESv2_angle.so` files have not run on a device yet; the checks below were made with the set before patch 0008.
+Verified 2026-12-24 with the set in the table above (POCO Pad X1, Fedora 46, Adreno 732, Turnip/Mesa 26.3.3, apklayer 0.5.25.1, runtime 0.5.23, a private copy, virtual KWin): host and Android libraries on Vulkan, the compositor on Linux ANGLE too (its first run on an aarch64 desktop GPU). `tests/vm/angle-host-probe.c` (on renderD128) clears, imports and reads back dma-bufs; UiBench, hello.gles1 and hello.hwbitmap give the same screenshots, byte for byte, as Mesa's GLES and as the Android set before patch 0008; glbench at 1600x1000, two runs each: fill 16.4-16.5 fps (old set 16.4, Mesa 16.9), clear and draws at the display's 60, clear without vsync 3505-3622 (old set 3577-3818, Mesa 538-755). ANGLE offers no frame timestamps there ("timestamps unsupported"), with either set. No game was run.
+
+The checks below were made with the set before patch 0008.
 
 Verified 2026-11-21 (`APKLAYER_GLES_ANGLE=on`, JDK 25, prebuilts 99acf395): Parallels (virgl) and UTM (virgl, Venus present but not used for presentation): groups gpu, gpu-window, gles1, window-formats, vulkan pass on ANGLE's OpenGL ES backend (`GL_RENDERER "ANGLE (Mesa, virgl, ...)"`). On a Venus host (UTM) the apps' ANGLE runs on its Vulkan backend (swapchain memory allocated by Venus, Driver.cpp) while SurfaceFlinger and the buffer transfers stay on the native EGL: the Linux ANGLE compositor (Vulkan) aborts on the virgl buffers the allocator makes. Verified 2026-11-21 on UTM: gpu-smoke, gpu-window, window-formats, gles1, vulkan with `APKLAYER_GLES_ANGLE=on`. The Linux host ANGLE on Vulkan (compositor path) is still unverified on a real aarch64 desktop GPU.
 

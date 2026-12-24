@@ -1,7 +1,8 @@
 ## 2026-12-24: ANGLE for arm64 rebuilt with the ReBAR patch (0008)
 - Linux aarch64 host and arm64 Android libraries, cross-compiled on the x86_64 PC (revision f0d596b6, all eight patches; runtime/angle/README.md): 1911 s and 954 s side by side on 12 cores. Only `libGLESv2_angle.so` changed in each set; EGL and GLESv1 are the same bytes as before.
 - They lie in `runtime/angle/aarch64/` on that PC (not in git). The prebuilts branch, and so the releases, still carry the older Android set.
-- Checked: architecture, dependencies, exported names against the x86_64 set. Not run on any arm64 device.
+- Checked: architecture, dependencies, exported names against the x86_64 set; and run on a POCO Pad X1 (Adreno 732, Turnip): UiBench, GLES 1, hardware bitmaps and glbench, the same pictures and speed as with the set before (runtime/angle/README.md). Not run: a game, a phone with graphics = device.
+- Found there: an arm64 package has no `angle/host`, so `gles-angle=on` stops on an arm64 desktop with Vulkan ("ANGLE GLES buffer transfers need the Linux ANGLE library").
 
 ## 2026-12-24: hardware video decoding: VA-API, NVDEC and V4L2 (Qualcomm Iris) found where they were missed
 - Cause of "software although the GPU can": GStreamer's registry remembers a plugin scanned before its driver worked as one without decoders, for good (this PC: no nvcodec decoder listed, HEVC and AV1 not offered at all). `codec.c` loads such a plugin (va, nvcodec, video4linux2) itself.
