@@ -1,9 +1,9 @@
-## 2026-12-24: ANGLE by default on Adreno; the arm64 packages carry the Linux ANGLE
-- `gles-angle` auto takes ANGLE on an Adreno with Mesa (kernel driver `adreno` or `msm*`), only on its Vulkan backend and never with graphics = device. The manager's switch and texts follow.
-- auto no longer stops where the package has no Linux ANGLE library: native GLES, with a line on stderr (`on` still stops).
+## 2026-12-24: the arm64 packages carry the Linux ANGLE
 - Meson installs `angle/host` on aarch64 from the prebuilts branch (`arm64/angle/host`, 22 MB), so `gles-angle=on` works on an arm64 desktop; prebuilts also has the Android `libGLESv2_angle.so` with patch 0008. nix/prebuilts.nix pins that commit.
-- Checked on a POCO Pad X1 (Adreno 732) with the CLI cross-compiled: auto with the library (UiBench, GLES 1 on ANGLE), auto without it (native), on without it (stops). Not built: an arm64 package.
-- Frame generation is the shell's and does not go through the app's ANGLE: glbench at 30 fps, x2, one 24 s run each: 58.6-59.3 pictures/s with ANGLE, 58.7-58.8 with Mesa.
+- `gles-angle` auto (ANGLE on NVIDIA only, as before) no longer stops where the package has no Linux ANGLE library: native GLES, with a line on stderr (`on` still stops).
+- ANGLE as the default on Adreno was tried and left out (owner): no faster than Mesa there (glbench fill 16.4 against 16.9 fps), and frame generation is the shell's, the same with either (58.6-59.3 against 58.7-58.8 pictures/s at 30 fps x2, one run each).
+- Not built: an arm64 package.
+
 ## 2026-12-24: tests for pull requests 20, 21 and 22
 - New group `nsc` (the default trust manager in a provider, in onCreate and in a component host has the app's CA, another private CA stays refused), native test `fortify-write`, and the `installer` group confirms by session id, for a result, and looks at EXTRA_PRE_APPROVAL. x86_64 PC: all pass; the first two fail without the changes.
 - `fault-chain` (native) aborts on this PC, with the library before 0096 too.

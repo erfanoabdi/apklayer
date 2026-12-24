@@ -398,9 +398,7 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
     std::string angleMode = getenvOr("APKLAYER_GLES_ANGLE", "auto");
     if (angleMode != "auto" && angleMode != "on" && angleMode != "off") die("APKLAYER_GLES_ANGLE: auto, on, or off");
     bool nvidiaGpu = gpu && gpu->vendorDevice.rfind("10de:", 0) == 0;
-    // Adreno with Mesa (Turnip): only ANGLE's Vulkan backend (its GLES one caps at 3.1, freedreno has 3.2), never over the device's own graphics
-    const bool adrenoAuto = angleMode == "auto" && gpu && isAdreno(*gpu) && !deviceGraphics(layout, instance);
-    bool useAngle = angleMode == "on" || (angleMode == "auto" && nvidiaGpu) || adrenoAuto;
+    bool useAngle = angleMode == "on" || (angleMode == "auto" && nvidiaGpu);
     // graphics = device: ANGLE needs the host Vulkan/EGL plumbing (HAL buffer transfers, the compositor's host EGL), which the device's own
     // gralloc/Mali do not have. Only an explicit "on" runs ANGLE's Vulkan backend straight on the vendor's Vulkan driver (Android-target libraries only).
     const bool angleDevice = useAngle && angleMode == "on" && deviceGraphics(layout, instance);
@@ -411,7 +409,6 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
     // ANGLE uses its GLES backend when usable Vulkan presentation isn't detected.
     bool venus = false;
     std::string vulkan = hostVulkanStaged && !vulkanDisabled ? hostVulkan(layout, env, &venus) : "";
-    if (adrenoAuto && vulkan.empty()) useAngle = false;
     const std::string hostAngleEgl = getenvOr("APKLAYER_ANGLE_HOST_EGL", join(layout.angle, "angle/host/libEGL_angle.so"));
     if (useAngle && angleMode == "auto" && !vulkan.empty() && !venus && !exists(hostAngleEgl)) {  // a package without the Linux ANGLE
         fprintf(stderr, "apklayer: no Linux ANGLE library at %s; using native GLES\n", hostAngleEgl.c_str());
