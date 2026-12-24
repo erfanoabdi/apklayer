@@ -6,7 +6,8 @@
  *      an object, not background that came into view;
  *   2. each cell's most unexplained point (FS_OPICK); none where most of the surroundings are unexplained (FS_ODENS: a scene that changes; no
  *      objects lost by it, a third of the time saved); from that point a search over +-96 pixels among b's unexplained texels alone (FS_OSEARCH, FS_OBEST);
- *   3. a vector stays only where most of its neighbours agree (FS_OVOTE): this keeps lists and posts, which match one period off too, as they were;
+ *   3. a vector stays only where about half of its neighbours agree, on a line across it only, or alone if it matches very well (FS_OVOTE): this keeps lists and
+ *      posts, which match one period off too, as they were;
  *   4. the vector fitted on the full-size frames, or dropped (FS_OFIT);
  *   5. a window that b brings (FS_ONEW, FS_OBOX, FS_OGRO): shown whole from b, a dialogue does not come in halves. Alone (sobj_in.window) it takes a
  *      third of the time;

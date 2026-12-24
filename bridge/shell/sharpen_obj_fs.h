@@ -51,7 +51,7 @@ static const char *FS_ODENS =  /* the same, nothing to do where more than 0.45 o
     "    str += q * min(dot(abs(AW[i] - b.rgb), CW), 0.4); return q * q; }\n" \
     "float ocost(vec2 d) { float w = 0.0; str = 0.0; for (int i = 0; i < 25; i += 2) w += tap(i, d); return w; }\n"
 
-/* a's frame, one cell of 16 x 16 pixels as 12 x 12 fragments, each for 4 x 4 texels of b (fewer and larger ones are one long chain of reads each, and that is what takes
+/* a's frame (of equal matches the nearest: a blade or a wire matches all along itself), one cell of 16 x 16 pixels as 12 x 12 fragments, each for 4 x 4 texels of b (fewer and larger ones are one long chain of reads each, and that is what takes
  * the time). The best vector from the cell's point, in texels (red, green), and how much it explains (blue, alpha) */
 static const char *FS_OSEARCH =
     "precision highp float;\n"
@@ -63,7 +63,7 @@ static const char *FS_OSEARCH =
     "  for (int j = 0; j < 4; j++) { vec2 q = k + 2.0 * vec2(mod(float(j), 2.0), floor(float(j) * 0.5)) + 1.0; if (texture2D(rd, q * lpx).a < " TR ") continue;\n"
     "    for (int i = 0; i < 4; i++) { vec2 p = q + vec2(mod(float(i), 2.0), floor(float(i) * 0.5)) - 1.0, d = p * lpx - uv; str = 0.0; float c = tap(12, d); if (str > 0.6 * c) continue;\n"
     "      c += tap(6, d) + tap(18, d); if (str > 0.7 * c) continue; c += tap(8, d) + tap(16, d); if (str > 0.6 * c) continue; c += tap(2, d) + tap(10, d) + tap(14, d) + tap(22, d);\n"
-    "      if (str > 0.5 * c) continue; vec2 l = d / lpx; c = (2.0 * str - c) * (1.0 - 0.005 * length(l)); if (c < bc) { bc = c; best = l; } } }\n"
+    "      if (str > 0.5 * c) continue; vec2 l = d / lpx; c = (2.0 * str - c) * (1.0 - 0.01 * length(l)); if (c < bc) { bc = c; best = l; } } }\n"
     "  float u = min(-bc / 1.5, 1.0) * 255.0; if (bc < 0.0) gl_FragColor = vec4((best + 64.0) / 255.0, floor(u) / 255.0, fract(u)); }\n";
 /* the best of the 144; the field's own vector where that carries the texel */
 static const char *FS_OBEST =
@@ -76,7 +76,9 @@ static const char *FS_OBEST =
     "  else if (pk.y > 0.2) { d = fat(uv); d = fat(uv + 0.5 * d); }\n"
     "  gl_FragColor = vec4(enc(d.x), enc(d.y)); }\n";
 
-/* the neighbours' vectors tried too; only where most of those round it agree */
+/* the neighbours' vectors tried too; only where about half of those round it agree, or a vector with no other near it matches very well (a shot is one cell). On a line (a
+ * blade, a wire: the unexplained texels' second moments, l1 along it, l2 across) only the part across it is compared; along it any vector matches. A turning blade's
+ * vectors differ from cell to cell: 2 texels for the 8 cells round it, 3 for the 4 beyond */
 static const char *FS_OVOTE =
     "precision highp float;\n"
     "uniform sampler2D la; uniform sampler2D lb; uniform sampler2D rs; uniform sampler2D rd; uniform sampler2D ob; uniform sampler2D gk; uniform vec2 lpx; uniform vec2 px; vec2 uv; float kg;\n"
@@ -84,14 +86,17 @@ static const char *FS_OVOTE =
     "vec2 at(vec2 o) { vec4 e = texture2D(ob, (gl_FragCoord.xy + o) * px); return vec2(dec(e.xy), dec(e.zw)); }\n"
     "void main() { gl_FragColor = vec4(enc(0.0), enc(0.0)); uv = pick(floor(gl_FragCoord.xy)); if (pk.y == 0.0) return;\n"
     "  vec2 v[13]; float any = 0.0; for (int i = 0; i < 13; i++) { v[i] = at(i < 9 ? vec2(float(i - (i / 3) * 3 - 1), float(i / 3 - 1)) : i == 9 ? vec2(-2.0, 0.0) : i == 10 ? vec2(2.0, 0.0) : i == 11 ? vec2(0.0, -2.0) : vec2(0.0, 2.0)) / lpx; if (dot(v[i], v[i]) > 0.09) any += 1.0; }\n"
-    "  if (any < 1.5) return; kg = gain(); win(2); vec2 best = vec2(0.0); float bc = 0.0;\n"
+    "  if (any < 0.5) return; kg = gain(); win(2); vec2 best = vec2(0.0), c1 = best, al = best; float bc = 0.0, sw = 1e-4; vec3 m = vec3(0.0);\n"
+    "  for (int i = 0; i < 25; i += 2) { vec2 p = vec2(float(i - (i / 5) * 5 - 2), float(i / 5 - 2)); float w = RW[i] * RW[i]; sw += w; c1 += w * p; m += w * vec3(p * p, p.x * p.y); }\n"
+    "  c1 /= sw; m = m / sw - vec3(c1 * c1, c1.x * c1.y); float h = 0.5 * (m.x - m.y), rt = sqrt(h * h + m.z * m.z), l1 = 0.5 * (m.x + m.y) + rt, l2 = l1 - 2.0 * rt;\n"
+    "  if (l1 > 0.5 && l2 < 0.35 * l1) al = abs(m.z) > 1e-4 ? normalize(vec2(l1 - m.y, m.z)) : m.x > m.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);\n"
     "  for (int i = 0; i < 13; i++) { if (dot(v[i], v[i]) < 0.09) continue; bool sn = false; float n = 0.0;\n"
-    "    for (int j = 0; j < 13; j++) { vec2 q = v[i] - v[j]; if (dot(q, q) < 2.6) { n += 1.0; if (j < i && dot(q, q) < 0.01) sn = true; } } if (sn || n < 2.0 || n < 0.6 * any) continue;\n"
+    "    for (int j = 0; j < 13; j++) { vec2 q = v[i] - v[j]; if (j < i && dot(q, q) < 0.01) sn = true; q -= al * dot(al, q); if (dot(q, q) < (i < 9 && j < 9 || i == 4 || j == 4 ? 4.0 : 9.0)) n += 1.0; } if (sn || n < 0.45 * any) continue;\n"
     "    vec2 d = v[i] * lpx; if (texture2D(rd, uv + d).a < " TR ") continue;\n"
-    "    float c = ocost(d); if (str > 0.5 * c) continue; c = (2.0 * str - c) * (1.0 + 0.03 * min(n, 12.0)); if (c < bc) { bc = c; best = d; } }\n"
+    "    float c = ocost(d); if (str > (n > 1.5 ? 0.5 : 0.3) * c) continue; c = (2.0 * str - c) * (1.0 + 0.03 * min(n, 12.0)); if (c < bc) { bc = c; best = d; } }\n"
     "  gl_FragColor = vec4(enc(best.x), enc(best.y)); }\n";
 
-/* the vector fitted to a pixel on the full-resolution pictures, and dropped unless it carries what the camera does not */
+/* the vector fitted to a pixel on the full-resolution pictures, and dropped unless it carries what the camera does not (0.25 dropped thin things, which cover little of the 13 points) */
 static const char *FS_OFIT =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
@@ -106,7 +111,7 @@ static const char *FS_OFIT =
     "  d = floor(d + 0.5); float bc = fc(d * opx);\n"
     "  for (int s = 0; s < 2; s++) { vec2 c0 = d; float st = s == 0 ? 2.0 : 1.0;\n"
     "    for (int i = 1; i < 9; i += 2) { vec2 v = c0 + vec2(float(i - (i / 3) * 3 - 1), float(i / 3 - 1)) * st; float c = fc(v * opx); if (c < bc) { bc = c; d = v; } } }\n"
-    "  if (bc > 0.25) d = vec2(0.0); d *= opx; gl_FragColor = vec4(enc(d.x), enc(d.y)); }\n";
+    "  if (bc > 0.5) d = vec2(0.0); d *= opx; gl_FragColor = vec4(enc(d.x), enc(d.y)); }\n";
 
 /* the window b brings: a's frame has none of it, and that place was explained the pair before. Per 1/16 cell, of its 2 x 2 points: how many are so (red), how much they
  * differ (green) */
