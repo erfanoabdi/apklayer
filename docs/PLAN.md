@@ -23,6 +23,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - UTM: the `webview` test group fails.
 - Settings: App info's buttons untested.
 - A screen another app opens keeps its own window: Back does not return to the caller (Settings search results).
+- WhatsApp: one oversize method (X/JAk.A04) is still a stub that throws if called.
+- Converting a large app takes ~4 GB of memory (WhatsApp); the Droidian phone stopped responding doing it.
 - An instance's first start: an app can read device_provisioned as 0 (Settings writes it itself; cause unknown).
 - Droidian: with the screen off, the power saver freezes apklayer, so setup or an app install stalls until it wakes.
 - Drag and drop: no hover feedback, no app to desktop.

@@ -1,3 +1,6 @@
+## 2026-12-24: current WhatsApp starts (UTM)
+- WhatsApp 2.27.1.71 crashed at start twice in converted code. dex2jvm: large fill-array-data tables go into helper methods (X/08m.A02 was 119 KB of element stores); a kept forwarding constructor whose parent's does real work no longer blocks the constructor repoint (X/ZPB, VerifyError). Welcome screen reached on UTM. Check: tests/tools/dex2jvm-fill.sh; group dex2jvm passes.
+
 ## 2026-12-23: release 0.5.26 prepared
 - Droidian phone, built 0.5.26 deb + bundle: Settings search (tap on a result raises the window), video, both cameras pass; apklayer data moved to /userdata.
 - Settings closed at its first launch in a new instance ("Device is not provisioned"): it writes the flag itself now.

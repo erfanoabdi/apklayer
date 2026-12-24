@@ -2658,11 +2658,45 @@ public final class Translator {
             int width = elementWidth(elem);
             int storeOp = arrayStoreOpForDesc(elem);
             int count = width == 0 ? 0 : data.length / width;
+            if (count > FILL_INLINE_MAX) {
+                emitFillInHelpers(it, payloadOffset, data, count, width, elem, storeOp);
+                return;
+            }
             for (int i = 0; i < count; i++) {
                 pushUse(it, 0);
                 out.pushInt(i);
                 pushArrayElement(data, i, width, elem);
                 out.op(storeOp);
+            }
+        }
+
+        /** apklayer patch: a table this long is filled by helpers, FILL_CHUNK elements each (WhatsApp's X/08m.A02 fills 13795 ints: 119 KB
+         *  of element stores, over the method limit; a chunk is at most 4000 * 14 bytes, its wide constants in the pool). */
+        private static final int FILL_INLINE_MAX = 1000, FILL_CHUNK = 4000;
+
+        void emitFillInHelpers(TypeInference.InsnTypes it, int payloadOffset, byte[] data, int count, int width, String elem, int storeOp) {
+            String desc = "([" + elem + ")V";
+            for (int from = 0; from < count; from += FILL_CHUNK) {
+                String name = Options.syntheticPrefix + "$fill$" + methodTag() + "$" + payloadOffset + "$" + from;
+                // added to the class at once, not with pendingSynthetics (only retries commit those); the name fixes the content, so a
+                // second translation of the method finds it there
+                if (!mw.owner.hasMethod(name, desc)) {
+                    CodeWriter method = out, body = new CodeWriter(mw.owner.pool());
+                    body.setMaxLocals(1);
+                    out = body;
+                    for (int i = from; i < Math.min(count, from + FILL_CHUNK); i++) {
+                        out.varOp(CodeWriter.ALOAD, 0);
+                        out.pushInt(i);
+                        pushArrayElement(data, i, width, elem);
+                        out.op(storeOp);
+                    }
+                    out.op(CodeWriter.RETURN);
+                    out = method;
+                    mw.owner.addMethod(ClassFileWriter.ACC_PRIVATE | ClassFileWriter.ACC_STATIC | ClassFileWriter.ACC_SYNTHETIC, name, desc)
+                            .setCode(body);
+                }
+                pushUse(it, 0);
+                out.methodOp(CodeWriter.INVOKESTATIC, ownerName, name, desc, method.declaringClass().isInterface());
             }
         }
 

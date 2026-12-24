@@ -512,7 +512,11 @@ final class InitRepointPlan {
                     // replacement is emitted ACC_PUBLIC and always can be named.
                     String forwardsTo = canBeNamed(existing, cur, namingClass, referrers)
                             ? pureForwardTarget(c, desc) : null;
-                    if (forwardsTo != null) {
+                    // apklayer patch: only when the chain above it can be completed. WhatsApp's X/ZPB.<init>()V forwards to
+                    // ZPF's, which does real work, and `new ZPB; Object.<init>()` must go around both: ZPB is blocked then
+                    // (a padded constructor), not the whole site left to fail verification
+                    if (forwardsTo != null && walk(forwardsTo, namedOwner, desc, new ArrayList<>(pending),
+                            depth + 1, FIXED_CALLER, referrers, cur) != null) {
                         if (!forwardsTo.equals(superName)) {
                             // Its own super call was re-pointed by R8 too. It
                             // still runs only forwardsTo's constructor, but only
