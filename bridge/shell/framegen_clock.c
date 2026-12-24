@@ -128,7 +128,26 @@ void fgc_measure_refresh(struct fgwin *fg, long long now)
 
 /* how long before its refresh a picture must be committed: half a refresh, at least FG_SLACK_US, at most a whole one. A compositor takes the commits made up to
  * about the next callback (KWin 6.3's virtual 60 Hz output: 94-100 % of those made up to 16 ms after one were on screen at the very next refresh) */
-double fgc_slack_us(double per) { return fmin(per, fmax(per / 2, FG_SLACK_US)); }
+static double slack_long(double per) { return fmin(per, fmax(per / 2, FG_SLACK_US)); }
+
+/* While nothing comes late, less: at 60 Hz half a refresh is 8 ms, all of it latency, and a commit 2 to 4 ms before the callback still made it (hidden KWin 6.3,
+ * all of 60). Twice the unevenness of the game's frames, the draws and the callbacks on top, which the long slack covered unseen; so an uneven game or a shared GPU keeps the long one */
+double fgc_slack_us(const struct fgwin *fg, double per)
+{
+    double l = slack_long(per);
+    return fg->calm ? fmin(l, FG_CALM_US + 2 * (fg->jit_us + fg->lat_dev + fg->cb_err)) : l;
+}
+
+/* the short slack is taken after FG_CALM_S without a late picture, and given up at the first one, drawn too late or taken by the compositor a refresh later
+ * (compositors differ in how long before the callback they stop taking commits, and that does not change: FG_CALM_MAX_S at once). Else the wait doubles: each change moves the picture's motion a little */
+void fgc_calm(struct fgwin *fg, long long now, int late)
+{
+    if (!fg->calm_s) { fg->calm_s = FG_CALM_S; fg->calm_t = now; }
+    if (late) {
+        if (fg->calm) fg->calm_s = late == 2 ? FG_CALM_MAX_S : now - fg->calm_t >= FG_RETRY_OK_MS * 1000LL ? FG_CALM_S : (int)fmin(FG_CALM_MAX_S, 2 * fg->calm_s);
+        fg->calm = 0; fg->calm_t = now;
+    } else if (!fg->calm && now - fg->calm_t >= fg->calm_s * 1000000LL) { fg->calm = 1; fg->calm_t = now; }
+}
 
 /* the output's mode changed, the window went to another output, or the measured rate was taken: 1. The queued pictures lie on refreshes that now come at other
  * times (48 to 165 Hz, 25 fps: the picture went back by up to 39 ms), and the smoothed frame time counts refreshes */
@@ -153,10 +172,11 @@ void fgc_lock_grid(struct fgwin *fg, long long now, int next)
         /* refreshes since the last grid point (more than one when one was skipped). The callback of the refresh after the last one's (next) is one more, also when
          * it is up to 3/4 of a refresh off. Else one half a refresh off is a late one, not an early one of the next refresh: early by at most half the slack.
          * Counted wrong, a refresh went without a picture (KWin: a skip) */
-        double d = ((double)now - fg->vs_us) / per, k = floor(d + fmin(0.5, fgc_slack_us(per) / 2 / per));
+        double d = ((double)now - fg->vs_us) / per, k = floor(d + fmin(0.5, slack_long(per) / 2 / per));
         if (next && d > 0.25 && d < 1.75) k = 1;
         double err = (double)now - (fg->vs_us + k * per);
         int stray = fabs(err) >= per / 3;
+        fg->cb_err += (fabs(err) - fg->cb_err) / 32;
         fg->stray = stray ? fg->stray + 1 : 0;
         if (fg->stray < FG_STRAY) {
             if (k >= 1) { fg->vs_us += k * per + (stray ? 0 : err / 8); fg->vs_n += (long long)k; }
@@ -256,7 +276,7 @@ double fgc_margin_us(struct fgwin *fg, double per)
          * 8 ms more latency (fgsim). It is a whole one again while draws end after their refresh (a GPU overloaded for long, an uneven game: fgsim, combat on 60 Hz
          * at 6 x the GPU time, holds 26.9 -> 20.9 a 10 s), as far as the margin stays within an app frame: past that the picture needs a frame older than the three held (40 fps on 90 Hz
          * at 4 x: holds 23 -> 30). The cap yields to it up to three refreshes */
-        double lt = fgc_draw_us(fg) + fgc_slack_us(per), more = fmin(per - fgc_slack_us(per), fg->app_us - lt);
+        double lt = fgc_draw_us(fg) + fgc_slack_us(fg, per), more = fmin(per - fgc_slack_us(fg, per), fg->app_us - lt);
         fg->missed = fmax(0, fg->missed - FG_MISS_DOWN * per / 1e6);
         if (more > 0) lt += more * fmin(1, fmax(0, (fg->missed - FG_MISS_LO) / (FG_MISS_HI - FG_MISS_LO)));
         tgt = fmax(tgt, lt);
