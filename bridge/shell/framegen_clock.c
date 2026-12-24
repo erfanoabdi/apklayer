@@ -334,14 +334,15 @@ int fgc_pick_stride(struct fgwin *fg, double r)
 /* Cheaper pictures before fewer: with the hybrid a picture is ZeroFG's on a Vulkan queue, our motion pass's by GL and a GL pass that waits for both; on a full GPU each wait lets
  * the game in for another turn (RTX 5060 Ti, passes of 8 ms: 34 to 65 ms a picture for 0.7 ms of work). Our half alone is one GL submission (16 ms, 0.6 of the work; a little less right, a little sharper).
  * On once more than FG_LIGHT_LATE % of a second's pictures were late and a pair's first one waits (not for an uneven game or a compositor that skips: fgsim, 17 switches
- * a run at 40 uneven fps on 60 Hz with GPU to spare); off after 10 s without, twice as long each time that fails within 3 s (at most 60 s), and only while the
+ * a run at 40 uneven fps on 60 Hz with GPU to spare), but not for two game frames: then the game fills the GPU itself, there is one picture a frame of it either way, and the
+ * switch left a gap of 82 ms (RTX 5060 Ti); off after 10 s without, twice as long each time that fails within 3 s (at most 60 s), and only while the
  * light pictures wait for next to nothing: on a GPU still full the hybrid's would be late again. 1: it was switched on just now. APKLAYER_FRAMEGEN_LIGHT=0: never, 1: always */
 static int fgc_light(struct fgwin *fg, long long t, int n, int late)
 {
     static int env = -2;
     if (env == -2) { const char *e = getenv("APKLAYER_FRAMEGEN_LIGHT"); env = e && *e ? atoi(e) != 0 : -1; }
     double room = fmax(FG_LIGHT_FREE_US, fgc_period_us(fg) / 3);
-    int was = fg->light, bad = late * 100 > n * FG_LIGHT_LATE && fg->first_us >= room;
+    int was = fg->light, bad = late * 100 > n * FG_LIGHT_LATE && fg->first_us >= room && (was || fg->first_us < FG_LIGHT_BOUND * fg->app_us);
     if (env >= 0 || !fg->can_light) fg->light = env == 1;
     else if (bad) {
         if (!was) fg->light_s = fg->light_try && t - fg->light_try < 3000 ? (fg->light_s * 2 > 60 ? 60 : fg->light_s * 2) : 10;
