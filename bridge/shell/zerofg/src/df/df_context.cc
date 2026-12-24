@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
-// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations, flow_coarse_stride, final_candidates, halo_fill and final_light, the densification's weight exponent, a record's descriptors and discards batched, no memory for what the texture form never touches, Release (docs/PATCHES.md).
+// From ZeroFG fc906c7 (https://github.com/hy300leosquizz-ctrl/ZeroFG), modified for apklayer: CreateInfo::flow_max_width, flow_iterations, flow_coarse_stride, final_candidates, halo_fill and final_light, the densification's weight exponent, the cut test, a record's descriptors and discards batched, no memory for what the texture form never touches, Release (docs/PATCHES.md).
 // ReallyZero (Mode::kReallyZero), the dense flow: RC5 seed 2 from the ZeroFG laboratory, the Eco form of its `df` profile
 // (testbed/src/core/df_runner.cc on the algorithm repository), written from the published algorithms (DIS, Kroeger et al. 2016; the Super SloMo
 // midpoint flow) and the laboratory's own cleanup:
@@ -77,11 +77,12 @@ constexpr int kCameraShifts = 25 * 25;  // RZ+: the camera search's candidate sh
 constexpr uint32_t kFlowMaxWidth = 400;
 constexpr float kLoopAt640 = 1.5f;
 constexpr int kStillBar = 20;      // thousandths: where the moving samples disagree and A and B agree in place within this, the place is right
-constexpr int kCutCorrelation = 300;  // thousandths: under this co-located correlation of a small pyramid level the pair is a cut and shows B whole
-constexpr uint32_t kCutLevelWidth = 128;
+constexpr int kCutCarried = 450;  // apklayer patch: thousandths (df_cut.comp): with fewer of the textured points carried from A into B by the solved flow the pair is a cut and shows B whole
+constexpr int kCutChanged = 80;   // apklayer patch: or with more of all points not carried and of another brightness (a menu or a dialogue that opens over part of the picture)
+constexpr uint32_t kCutLevelWidth = 320;  // apklayer patch: upstream's 128 was for its co-located correlation
 // Standalone RZ only: direct cleanup args, grouped cut, lazy sharp samples,
 // identity-store elision and texture-only fine flow. Pyramid retention is separate.
-constexpr int kProductOpts = 31 | 32 | 64 | 128 | 256 | 512;  // RZ+ (2026-11-20): 32 the camera start, 64 the HUD hold, 128 the cut over the lit points; 1.2.1: 256 the flow guided by colour (shaders/df/df_common.glsl), 512 the Advanced VTF Filter (Vector Trail Fill): the halo disguised as the background's motion (shaders/df/df_halo.comp, df_clean_t.comp)
+constexpr int kProductOpts = 31 | 32 | 64 | 128 | 256 | 512;  // RZ+ (2026-11-20): 32 the camera start, 64 the HUD hold, 128 the cut over the lit points (apklayer patch: unused, df_cut.comp); 1.2.1: 256 the flow guided by colour (shaders/df/df_common.glsl), 512 the Advanced VTF Filter (Vector Trail Fill): the halo disguised as the background's motion (shaders/df/df_halo.comp, df_clean_t.comp)
 
 uint32_t Groups(uint32_t extent, uint32_t local) { return (extent + local - 1) / local; }
 
@@ -365,8 +366,9 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   // RC6/RC7 consume flow_buffer() as FP32, so their source contexts must
   // neither omit that store nor skip a cleanup summary its shader expects.
   // apklayer patch: with final_light_ (integrated GPUs) the final pass takes its light form: the flow read bilinearly instead of
-  // guided by colour (256) and the sharp colour in four taps (1024, real_sharp4 in df_final.comp). Without halo_fill_ no halo disguise (512).
-  int ProductOpts() const { return !product_ ? 0 : (final_light_ ? (kProductOpts & ~256) | 1024 : kProductOpts) & ~(halo_fill_ ? 0 : 512); }
+  // guided by colour (256) and the sharp colour in four taps (1024, real_sharp4 in df_final.comp), and
+  // the HUD hold also keeps a HUD out of the moving world beside it (2048, on_hud there). Without halo_fill_ no halo disguise (512).
+  int ProductOpts() const { return !product_ ? 0 : (final_light_ ? (kProductOpts & ~256) | 1024 | 2048 : kProductOpts) & ~(halo_fill_ ? 0 : 512); }
   // The final pass's form: the texture form, the sharp colour, the compact words, the output written here and the cleanup only around doubts.
   int FinalOpts() const { return 1 | 2 | 1024 | 2048 | (starts_ ? 64 : 0) | (product_ ? 4096 | 8192 : 0)
                                  | (final_candidates_ ? 128 : 0) | (final_candidates_ == 1 ? 256 : 0); }  // apklayer patch: final_candidates_
@@ -950,8 +952,9 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
       }
       Push cut;
       cut.a[0] = int32_t(levels_[level].w); cut.a[1] = int32_t(levels_[level].h);
-      cut.b[0] = kCutCorrelation;
-      Dispatch(cmd, Stage::kCut, PyramidSet(level), &cut, sizeof(cut), Groups(levels_[level].w, 8), Groups(levels_[level].h, 8));
+      cut.b[0] = kCutCarried; cut.b[3] = kCutChanged;
+      cut.b[1] = int32_t(levels_[finest_].w); cut.b[2] = int32_t(levels_[finest_].h);
+      Dispatch(cmd, Stage::kCut, PyramidSet(level), &cut, sizeof(cut), 4, 3);  // apklayer patch: df_cut.comp's 32 x 18 points
       ComputeBarrier(cmd);
       cut.a[2] = 1;
       Dispatch(cmd, Stage::kCut, PyramidSet(level), &cut, sizeof(cut), 1, 1);

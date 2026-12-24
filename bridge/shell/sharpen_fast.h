@@ -1,8 +1,6 @@
-/* The cheap render filter (`render-filter fast`, apklayer patch): ONE pass from the app's buffer into the output dmabuf, no intermediate picture, no
- * anti-aliasing and no temporal pass (sharpen.c, render_impl). For weak GPUs, where FSR 1's chain (EASU,
- * RCAS, CMAA2, the temporal pass) costs the game frames (AMD Vega 8 at Endfield's 1088x680 -> 1663x1039: FSR 1 ~4.5 ms vs one pass ~0.8 ms, CHANGELOG
- * 2026-12-12). Frame generation upscales its in-between picture with the same shader read as a GL_TEXTURE_2D (fast2d_prog, program_2d; sharpen_fg.c),
- * so it is a peer of FSR 1's EASU+RCAS upscale (sharpen_fg.c kind 2) on the frame-generation path too.
+/* The render filter (`render-filter sgsr1`, apklayer patch): ONE pass from the app's buffer into the output dmabuf, no intermediate picture, no
+ * anti-aliasing and no temporal pass, so nothing of an earlier frame can ghost (sharpen.c, render_impl). Frame generation upscales its in-between picture
+ * with the same shader read as a GL_TEXTURE_2D (fast2d_prog, program_2d; sharpen_fg.c).
  *
  * This is Snapdragon Game Super Resolution 1 (Qualcomm, BSD-3-Clause, sgsr1_shader_mobile.frag, RGBA mode, github.com/SnapdragonStudios/snapdragon-gsr)
  * with its own numbers: the green edge vote against 8/255, the 12-tap fastLanczos2 kernel, EdgeSharpness 2.0, green kept inside its four nearest, the
@@ -11,7 +9,8 @@
  * - FS_FAST31, OpenGL ES 3.1 with the picture as a plain 2D texture (framegen's own, or an app buffer whose modifier allows it: sh_fast_bind, sharpen.c):
  *   textureGather as the reference, 2 reads in flat areas and 5 on edges.
  * - FS_FAST, any GLES 2 and external images: the hardware's bilinear and point fetches of the same texels, 3 in flat areas and 13 on edges.
- * Checked against Qualcomm's file itself: CHANGELOG 2026-12-22. */
+ * Checked against Qualcomm's file itself: CHANGELOG 2026-12-22. One deviation: floor(p + 1/256), the reference has floor(p). At 60 % or 33 % render scale p
+ * falls exactly on a texel, and its rounding must not choose the 12 texels (the same texture came out differently from row to row). */
 #ifndef APKLAYER_SHARPEN_FAST_H
 #define APKLAYER_SHARPEN_FAST_H
 /* the kernel's weights, and (in both shaders' edge branch) the kernel over left, right, ud: x y z w as textureGather orders them */
@@ -45,7 +44,7 @@ static const char *FS_FAST =
     "uniform samplerExternalOES tex; uniform vec2 src; uniform float sharp; varying vec2 uv;\n"
     SGSR_FUNCS
     "void main() {\n"
-    "  vec2 inv = 1.0 / src, p = uv * src - 0.5, i0 = floor(p), q = (i0 + 0.5) * inv, r = q + inv;\n"
+    "  vec2 inv = 1.0 / src, p = uv * src - 0.5, i0 = floor(p + 0.00390625), q = (i0 + 0.5) * inv, r = q + inv;\n"
     "  mediump vec2 f = p - i0;\n"
     "  mediump vec3 color = texture2D(tex, uv).rgb;\n"
     "  mediump float g0 = texture2D(tex, q).g, g2 = texture2D(tex, vec2(q.x, r.y)).g;\n"
@@ -67,7 +66,7 @@ static const char *FS_FAST31 =
     "uniform mediump sampler2D tex; uniform vec2 src; uniform float sharp; in vec2 uv; out mediump vec4 o;\n"
     SGSR_FUNCS
     "void main() {\n"
-    "  vec2 inv = 1.0 / src, p = uv * src - 0.5, i0 = floor(p);\n"
+    "  vec2 inv = 1.0 / src, p = uv * src - 0.5, i0 = floor(p + 0.00390625);\n"
     "  mediump vec3 color = texture(tex, uv).rgb;\n"
     "  mediump vec4 left = textureGather(tex, (i0 + vec2(0.0, 1.0)) * inv, 1);  /* a texel corner: far from where the choice of the four flips */\n"
     "  mediump float edge = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);\n"

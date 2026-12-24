@@ -37,9 +37,9 @@ using manager::summary;
 namespace {
 
 
-// a stored render-filter value as the buttons name it: "sgsr1" (also for its old name, fast), FSR 1 ("sharp", also for the removed filters nis, sgsr, lanczos, anime4k, auto) or "off" (also when unset: the default)
+// a stored render-filter value as the buttons name it: "neural", "sgsr1" (also for its old name, fast, and the removed filters sharp, nis, sgsr, lanczos, anime4k, auto) or "off" (also when unset: the default)
 std::string framegenName(const std::string& v) { return v.empty() ? "off" : v == "3" || v == "max" ? "4" : v; }  // 3 and max are gone (2026-12-23): where stored they run as 4
-std::string filterName(const std::string& v) { return v == "fast" ? "sgsr1" : v.empty() ? "off" : v == "off" || v == "neural" || v == "sgsr1" ? v : "sharp"; }
+std::string filterName(const std::string& v) { return v.empty() ? "off" : v == "off" || v == "neural" ? v : "sgsr1"; }
 
 std::string ownName(std::string (*name)(const std::string&), const std::string& v) { return v.empty() ? v : name(v); }  // an app's own value: "" follows the instance's
 
@@ -168,7 +168,7 @@ public:
         std::string windowOpen;
         appOpen_.clear();  // window-open.<package>
         for (const auto& r : s.settings) {
-            if (field(r, 0) == "window-open" && field(r, 1) != "normal") windowOpen = field(r, 1);
+            if (field(r, 0) == "window-open" && field(r, 1) != "auto") windowOpen = field(r, 1);
             if (field(r, 0).rfind("window-open.", 0) == 0) appOpen_[field(r, 0).substr(12)] = field(r, 1);
         }
         b.set_window_open_setting(slint::SharedString(windowOpen));

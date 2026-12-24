@@ -234,7 +234,7 @@ Overlay {
                     if root.card(0) : SettingCard {
                         tight: root.tight;
                         title: "Upscaling";
-                        help: "Sharpens a scaled picture instead of a soft stretch (with anti-aliasing). Global: " + (Backend.render-filter-setting == "neural" ? "Neural" : Backend.render-filter-setting == "sgsr1" ? "SGSR 1" : Backend.render-filter-setting == "off" ? "Off" : "FSR 1") + ". On the next start.";
+                        help: "Sharpens a scaled picture instead of a soft stretch. Global: " + (Backend.render-filter-setting == "neural" ? "Neural" : Backend.render-filter-setting == "sgsr1" ? "SGSR 1" : "Off") + ". On the next start.";
                         ChoiceRow {
                             labels: root.tight ? ["Global", "Off", "SGSR 1", "Neural"] : ["Global", "Off", "SGSR 1", "Neural (beta)"];
                             values: ["", "off", "sgsr1", "neural"];

@@ -1,6 +1,6 @@
 /* Frame generation's GPU side (apklayer patch; split out of sharpen.c): the in-between picture of two app buffers or two filtered pictures (output slots)
  * at t, by ZeroFG (sharpen_zfg.h) where it runs, else our motion pass (sharpen_flow.c), else a plain blend; and (framegen_up_render_async) the same at the
- * app buffers' own size with the render filter upscaling it after (render-filter fast's one pass, or EASU + RCAS), so the motion estimate and the picture
+ * app buffers' own size with the render filter upscaling it after (SGSR 1's one pass), so the motion estimate and the picture
  * cost the game's pixels and not the window's (mp100's Vega 8, Endfield at 1376x576 in 3440x1440: framegen over the filter's window-sized pictures took the
  * GPU to 99 % and the game to 17 fps; CHANGELOG 2026-12-12). The scheduler is framegen.c. */
 #define _GNU_SOURCE
@@ -14,6 +14,8 @@
 #include "sharpen_int.h"
 #include "sharpen_flow.h"
 
+#define ZFG_HANG_S 0.25  /* ZeroFG's contexts all busy for so long: it hangs, the picture goes on without it */
+
 static int fg_into(struct sharpen *s, int a, int b, float t, struct slot *o, int ow, int oh, int src_slots);
 
 /* the end of a framegen draw: the timer's before the fence, so one flush submits both; a picture the filter upscales next (fg_chain) ends with that pass,
@@ -25,13 +27,14 @@ static void fg_end(struct sharpen *s)
     else sh_gpu_end(s);
 }
 
-/* our motion pass, made when a picture first needs it (its ~35 GL programs build on the main thread; ZeroFG alone never uses them): NULL without */
+/* our motion pass, made when a picture first needs it (framegen_prepare's, on the helper thread: its ~35 GL
+ * programs take NVIDIA's driver 2 s the first time; ZeroFG alone never uses it): NULL without */
 static struct sflow *flow_ensure(struct sharpen *s)
 {
     if (!s->flow_tried) {  /* APKLAYER_FRAMEGEN_FLOW=0: the plain blend (a test knob) */
         const char *e = getenv("APKLAYER_FRAMEGEN_FLOW");
         s->flow_tried = 1;
-        if (!(e && !strcmp(e, "0"))) { s->flow = sflow_create(sh_program, sh_program_2d); if (!s->flow) fprintf(stderr, "[sharpen] frame generation: no motion pass (a shader did not build): plain blends\n"); }
+        if (!(e && !strcmp(e, "0"))) { s->flow = sflow_create(sh_program_start, sh_program_start_2d, sh_program_built); if (!s->flow) fprintf(stderr, "[sharpen] frame generation: no motion pass (a shader did not build): plain blends\n"); }
     }
     return s->flow;
 }
@@ -101,14 +104,20 @@ static int zfg_stage(struct sharpen *s, int buf, long long id, int ow, int oh, s
 
 /* the engine for picture b's size: started with framegen's first picture (a real frame: before the first pair is there) and made on a thread, as is another
  * size's. 1 ready, 0 not yet (the caller shows the nearer real frame), -1 no ZeroFG. APKLAYER_FRAMEGEN_ZFG_WAIT=1 waits for it (sharpen-test) */
+static uint32_t zfg_source(const struct sharpen *s, int b, int src_slots, int *w, int *h)
+{
+    const struct zfg_buf *z = &s->zin[src_slots ? 0 : b];
+    *w = src_slots ? s->out[b].w : s->in[b].w; *h = src_slots ? s->out[b].h : s->in[b].h;
+    return src_slots || z->modifier == 0x00ffffffffffffffull || z->fd < 0 ? DRM_FORMAT_XRGB8888 : z->fourcc;  /* the former: a picture in a buffer of ours (zfg_stage's copy) */
+}
+
 static int zfg_want(struct sharpen *s, int b, struct slot *o, int src_slots)
 {
     static int wait = -1;
     if (wait < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_WAIT"); wait = e && !strcmp(e, "1"); }
-    const struct zfg_buf *z = &s->zin[b];
-    int own = src_slots || z->modifier == 0x00ffffffffffffffull || z->fd < 0;  /* a picture in a buffer of ours (zfg_stage's copy) */
-    int w = src_slots ? s->out[b].w : s->in[b].w, h = src_slots ? s->out[b].h : s->in[b].h;
-    uint32_t fourcc = own ? DRM_FORMAT_XRGB8888 : z->fourcc;
+    int w, h;
+    uint32_t fourcc = zfg_source(s, b, src_slots, &w, &h);
+    if (!s->zfg && s->zfg_fail >= 3 && sh_now() >= s->zfg_until) { s->zfg_tried = 0; s->zfg_until = sh_now() + 1800; }  /* it worked and then failed: once more */
     if (!s->zfg_tried) {
         s->zfg_tried = 1;
         struct zfg_buf probe = slot_zbuf(o);  /* a buffer of ours: the app's may have no explicit modifier */
@@ -119,14 +128,39 @@ static int zfg_want(struct sharpen *s, int b, struct slot *o, int src_slots)
     return r;
 }
 
+static float hybrid_weight(struct sharpen *s)
+{
+    float hyb = s->zfg_hybw;
+    if (hyb < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_HYBRID"); hyb = e && *e ? (float)atof(e) : zfg_device(s->zfg) == 1 ? 0.5f : 0.0f; hyb = hyb < 0 ? 0 : hyb > 1 ? 1 : hyb; s->zfg_hybw = hyb; }
+    return hyb;
+}
+
+/* the two halves of the setup side by side (framegen_prepare): ZeroFG's device and engine on its thread, the motion pass's programs here; the first picture made them one
+ * after the other. o: a buffer of ours */
+static void both_start(struct sharpen *s, int b, const struct slot *o, int src_slots)
+{
+    struct zfg_buf probe = slot_zbuf(o);
+    int w, h;
+    uint32_t fourcc = zfg_source(s, b, src_slots, &w, &h);
+    if (s->zfg_tried || probe.fd < 0) return;
+    s->zfg_tried = 1;
+    s->zfg = zfg_start(&probe, w, h, fourcc);
+    if (zfg_device(s->zfg) < 0 || hybrid_weight(s) > 0) flow_ensure(s);  /* no ZeroFG: our motion pass alone */
+}
+
 /* Frame generation by ZeroFG (sharpen_zfg.h) into slot o (an output slot, or gmid): the pictures are the app's buffers or (src_slots) the filter's output slots, whose GL work it waits
  * for. Its sync fd becomes s->fence (the async callers hand it on; a plain call waits for it). 0, or -1: our motion pass draws it (ZeroFG declined; three
- * failures in a row switch ZeroFG off for this window) */
+ * failures in a row switch ZeroFG off for this window, and it is started again after 30 s, then ever later); -3: later; -4: it hangs */
 static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, int src_slots)
 {
     struct zfg_buf za = src_slots ? slot_buf(s, a) : s->zin[a], zb = src_slots ? slot_buf(s, b) : s->zin[b], zo = slot_zbuf(o);
     int gl = src_slots, da = 0, db = 0;
-    if (s->async && zfg_busy(s->zfg)) return -3;  /* pictures drawn ahead fill its contexts: later, never a wait on the main thread */
+    if (s->async && zfg_busy(s->zfg)) {  /* pictures drawn ahead fill its contexts: later, never a wait on the main thread */
+        double now = sh_now();
+        if (s->zfg_busy_t <= 0) s->zfg_busy_t = now;
+        return now - s->zfg_busy_t < ZFG_HANG_S ? -3 : -4;
+    }
+    s->zfg_busy_t = 0;
     /* an app buffer of no explicit modifier, or with metadata planes (fd -1: ZeroFG takes one plane), goes through a copy of ours */
     if (!src_slots && (za.modifier == 0x00ffffffffffffffull || zb.modifier == 0x00ffffffffffffffull || za.fd < 0 || zb.fd < 0)) {
         /* at the app's own size: ZeroFG works on the game's pixels, the blit into the slot scales (a render scale below 100 %: fewer pixels) */
@@ -135,8 +169,7 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
     }
     /* APKLAYER_FRAMEGEN_HYBRID: the weight of our motion pass's picture averaged into ZeroFG's (0 off). Default 0.5 on a dedicated GPU, our
      * pass in its light form (sharpen_flow.c), off on an integrated one (our pass alone takes ~3 ms on mp100's Vega 8, its budget is 3.3) */
-    float hyb = s->zfg_hybw;
-    if (hyb < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_HYBRID"); hyb = e && *e ? (float)atof(e) : zfg_discrete(s->zfg) ? 0.5f : 0.0f; hyb = hyb < 0 ? 0 : hyb > 1 ? 1 : hyb; s->zfg_hybw = hyb; }
+    float hyb = hybrid_weight(s);
     static float amt_env = -2;  /* APKLAYER_FRAMEGEN_ZFG_SHARP=0..1: CAS on the generated picture. Default 0, none (owner, 2026-12-22): without the hybrid the pass is skipped and ZeroFG
                                   * draws into the slot itself. 0.6 (0.5 with the hybrid) was the default before: 0.95-0.98 of the real frames' detail */
     if (amt_env < -1) { const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_SHARP"); amt_env = e && *e ? (float)atof(e) : -1; }
@@ -161,7 +194,13 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
     if (zfg_draw(s->zfg, &za, &zb, s->fg_ida >= 0 ? (uint64_t)s->fg_ida + 1 : 0, s->fg_idb >= 0 ? (uint64_t)s->fg_idb + 1 : 0, t, &zk, direct ? amt : 0.0f, wait, &fence) < 0) {
         if (da > 0) s->zst_id[a] = -2;  /* no submission waited for the copies: made again */
         if (db > 0) s->zst_id[b] = -2;
-        if (++s->zfg_fail >= 3) { fprintf(stderr, "[sharpen] ZeroFG failed 3 times in a row: our motion pass from now on\n"); zfg_close(s->zfg); s->zfg = NULL; }
+        if (++s->zfg_fail >= 3) {
+            s->zfg_s = s->zfg_s <= 0 ? 30 : s->zfg_s * 4 > 1800 ? 1800 : s->zfg_s * 4;
+            s->zfg_until = sh_now() + s->zfg_s;
+            fprintf(stderr, "[sharpen] ZeroFG failed %d times in a row: our motion pass for %.0f s\n", s->zfg_fail, s->zfg_s);
+            zfg_close(s->zfg);
+            s->zfg = NULL;
+        }
         return -1;
     }
     s->zfg_fail = 0;
@@ -201,6 +240,18 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glUniform1i(glGetUniformLocation(s->zcas_prog, "tex2"), 1);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, ours ? sflow_static(s->flow, s->fg_ida, s->fg_idb) : 0);
+        glUniform1i(glGetUniformLocation(s->zcas_prog, "sm"), 2);
+        GLuint ht[3] = { 0, 0, 0 };  /* HUD pixels kept out of the picture's moving part: the mask of the pair before, this pair's motion, the camera's */
+        if (ours) { ht[0] = sflow_static_before(s->flow, s->fg_ida); sflow_motion(s->flow, s->fg_ida, s->fg_idb, &ht[1], &ht[2]); }
+        static const char *const hn[3] = { "sp", "mv", "gmv" };
+        for (int i = 0; i < 3; i++) { glActiveTexture(GL_TEXTURE3 + i); glBindTexture(GL_TEXTURE_2D, ht[i]); glUniform1i(glGetUniformLocation(s->zcas_prog, hn[i]), 3 + i); }
+        glUniform1f(glGetUniformLocation(s->zcas_prog, "hist"), ht[0] ? 1.0f : 0.0f);
+        glUniform1f(glGetUniformLocation(s->zcas_prog, "t"), t);
+        glActiveTexture(GL_TEXTURE6);
+        glBindTexture(GL_TEXTURE_2D, ours ? sflow_cut(s->flow, s->fg_ida, s->fg_idb) : 0);
+        glUniform1i(glGetUniformLocation(s->zcas_prog, "ct"), 6);
         glUniform2f(glGetUniformLocation(s->zcas_prog, "px2"), 1.0f / (float)o->w, 1.0f / (float)o->h);
         glUniform1f(glGetUniformLocation(s->zcas_prog, "w2"), ours ? hyb : 0.0f);
         glActiveTexture(GL_TEXTURE0);
@@ -225,7 +276,7 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
 
 
 /* Frame generation (apklayer patch): a straight blend mix(in[a], in[b], t) into an output slot, t clamped to 0..1 (0 = a, 1 = b). A single fullscreen-triangle
- * pass with FS_MIX, modelled on render_impl's shrink branch (no FSR/AA/temporal/neural/budget).  Returns the same
+ * pass with FS_MIX, modelled on render_impl's shrink branch (no filter/AA/neural/budget).  Returns the same
  * 0/-1/-2 contract as render_impl. */
 static int framegen_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int src_slots)
 {
@@ -264,7 +315,7 @@ static int fg_into(struct sharpen *s, int a, int b, float t, struct slot *o, int
 #ifdef HAVE_SHARPEN_ZFG
     int zw = zfg_want(s, b, o, src_slots);
     int zr = zw > 0 && a != b && t > 0.0f && t < 1.0f ? zfg_impl(s, a, b, t, o, src_slots) : -1;
-    if (zw == 0) t = t < 0.5f ? 0.0f : 1.0f;  /* the engine is still being made: the nearer real frame */
+    if ((zw == 0 && s->zfg_fail < 3) || zr == -4) t = t < 0.5f ? 0.0f : 1.0f;  /* the engine is still being made (made again after failures: our motion pass goes on), or its GPU work hangs: the nearer real frame */
     if (zr == -3) return -3;  /* ZeroFG busy with pictures drawn ahead: the caller draws this one later */
     if (zr == 0) return 0;
 #endif
@@ -283,12 +334,6 @@ static int fg_into(struct sharpen *s, int a, int b, float t, struct slot *o, int
     for (int u = 0; u < 2; u++) {
         glActiveTexture(GL_TEXTURE0 + u);
         glBindTexture(target, src_slots ? s->out[u ? b : a].tex : s->in[u ? b : a].tex);
-        if (src_slots) {  /* slot textures are render targets made without sampling state (the default min filter wants mipmaps: incomplete) */
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        }
     }
     glUniform1i(glGetUniformLocation(prog, "texA"), 0);
     glUniform1i(glGetUniformLocation(prog, "texB"), 1);
@@ -383,17 +428,16 @@ int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int ow
     *fence = -1;
     return framegen_async(s, a, b, t, ow, oh, slot, fresh, fence, 1);
 }
-/* The render filter on frame generation's picture (or a real frame) at the game's size, into output slot o (ow x oh): kind 1 render-filter fast (FS_FAST,
- * one pass), kind 2 FSR 1's EASU into the intermediate picture, then RCAS (no CMAA2, no temporal pass: its history must hold real frames only). The source
- * is an app buffer (external) or gmid (2D), sampled as the filter samples the app's buffer (bilinear, clamped): the same pixels as filtering a frame. */
-static void up_pass(struct sharpen *s, int kind, GLenum tgt, GLuint tex, int sw, int sh, struct slot *o, int ow, int oh, float sharp)
+/* SGSR 1 on frame generation's picture (or a real frame) at the game's size, into output slot o (ow x oh). The source is an app buffer (external) or gmid (2D),
+ * sampled as the filter samples the app's buffer (bilinear, clamped): the same pixels as filtering a frame. */
+void sh_up_pass(struct sharpen *s, GLenum tgt, GLuint tex, int sw, int sh, struct slot *o, int ow, int oh, float sharp)
 {
-    GLuint prog = kind == 1 ? (tgt == GL_TEXTURE_2D ? (s->fast31_prog ? s->fast31_prog : s->fast2d_prog) : s->fast_prog) : (tgt == GL_TEXTURE_2D ? s->up2d_prog : s->up_prog);
+    GLuint prog = tgt != GL_TEXTURE_2D ? s->fast_prog : s->fast31_prog ? s->fast31_prog : s->fast2d_prog;
     glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
     glDisable(GL_BLEND);
-    glBindFramebuffer(GL_FRAMEBUFFER, kind == 1 ? o->fbo : sh_mid_ensure(s, ow, oh));
+    glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
     sh_discard(s);
     glViewport(0, 0, ow, oh);
     glUseProgram(prog);
@@ -407,16 +451,7 @@ static void up_pass(struct sharpen *s, int kind, GLenum tgt, GLuint tex, int sw,
     }
     glUniform1i(glGetUniformLocation(prog, "tex"), 0);
     glUniform2f(glGetUniformLocation(prog, "src"), (float)sw, (float)sh);
-    if (kind == 1) glUniform1f(glGetUniformLocation(prog, "sharp"), sh_sgsr_sharpness(sharp));
-    else glUniform1f(glGetUniformLocation(prog, "down"), 0.0f);
-    sh_draw();
-    if (kind == 1) return;
-    glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);  /* RCAS, as render_impl's pass 2 without the temporal pass */
-    glUseProgram(s->cas_prog);
-    glBindTexture(GL_TEXTURE_2D, s->mid_tex);
-    glUniform1i(glGetUniformLocation(s->cas_prog, "tex"), 0);
-    glUniform2f(glGetUniformLocation(s->cas_prog, "px"), 1.0f / (float)ow, 1.0f / (float)oh);
-    glUniform1f(glGetUniformLocation(s->cas_prog, "sharp"), sharp);
+    glUniform1f(glGetUniformLocation(prog, "sharp"), sh_sgsr_sharpness(sharp));
     sh_draw();
 }
 
@@ -432,10 +467,10 @@ static void gl_wait_fence(struct sharpen *s)
 }
 
 /* framegen_up_render_async's work, the context current: 0 with the slot, -1, -2 (all output slots held), -3 (ZeroFG's contexts full) */
-static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int kind, float sharp, int *slot, int *fresh)
+static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, float sharp, int *slot, int *fresh)
 {
     if (!s || !s->ready || a < 0 || a >= BUFS || b < 0 || b >= BUFS || !s->in[a].image || !s->in[b].image || ow <= 0 || oh <= 0 || !s->mix_prog) return -1;
-    if (kind == 1 ? !s->fast_prog || !s->fast2d_prog : kind != 2 || !s->up_prog || !s->up2d_prog || !s->cas_prog) return -1;
+    if (!s->fast_prog || !s->fast2d_prog) return -1;
     int gw = s->in[a].w, gh = s->in[a].h;
     if (s->in[b].w != gw || s->in[b].h != gh) return -1;
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
@@ -445,8 +480,8 @@ static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int
     sharp = sharp < 0 ? 0 : sharp > 1 ? 1 : sharp;
     if (a == b || t <= 0.0f || t >= 1.0f) {  /* a real frame: the filter on the app's buffer itself, as the filter alone draws it */
         if (!s->fg_untimed) gt_begin(&s->up_time);
-        int buf = t <= 0.0f && a != b ? a : b, plain = kind == 1 && sh_fast_bind(s, buf) != s->fast_prog;
-        up_pass(s, kind, plain ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES, plain ? s->in[buf].tex2d : s->in[buf].tex, gw, gh, o, ow, oh, sharp);
+        int buf = t <= 0.0f && a != b ? a : b, plain = sh_fast_bind(s, buf) != s->fast_prog;
+        sh_up_pass(s, plain ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES, plain ? s->in[buf].tex2d : s->in[buf].tex, gw, gh, o, ow, oh, sharp);
         gt_stop(&s->up_time);
     } else {
         int fresh_g = !s->gmid.bo || s->gmid.w != gw || s->gmid.h != gh;
@@ -459,7 +494,7 @@ static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int
         gl_wait_fence(s);
         if (fresh_g) glFinish();  /* as zmid's first read (zfg_impl): ZeroFG may have written gmid itself */
         if (!s->fg_untimed) gt_begin(&s->up_time);
-        up_pass(s, kind, GL_TEXTURE_2D, s->gmid.tex, gw, gh, o, ow, oh, sharp);  /* gmid is written again only after this read: GL keeps the order, ZeroFG waits (fg_chain) */
+        sh_up_pass(s, GL_TEXTURE_2D, s->gmid.tex, gw, gh, o, ow, oh, sharp);  /* gmid is written again only after this read: GL keeps the order, ZeroFG waits (fg_chain) */
         gt_stop(&s->up_time);
     }
     sh_gpu_end(s);  /* waited for, or s->fence for the async caller */
@@ -473,7 +508,7 @@ static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, int
     return 0;
 }
 
-int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int kind, float sharp, int *slot, int *fresh, int *fence)
+int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, float sharp, int *slot, int *fresh, int *fence)
 {
     int rc = -1;
     *fence = -1;
@@ -481,11 +516,68 @@ int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int ow, i
     pthread_mutex_lock(&s->lock);
     s->async = 1;
     s->fence = -1;
-    LOCKED(s, rc = up_impl(s, a, b, t, ow, oh, kind, sharp, slot, fresh));
+    LOCKED(s, rc = up_impl(s, a, b, t, ow, oh, sharp, slot, fresh));
     s->async = 0;
     if (rc == 0) *fence = s->fence;
     else if (s->fence >= 0) close(s->fence);
     s->fence = -1;
     pthread_mutex_unlock(&s->lock);
     return rc;
+}
+
+/* the picture of a and b at t (a == b: the real frame) as the window's will be drawn: its slot, or below 0. The context is released after it */
+static int unseen(struct sharpen *s, int a, int b, float t, enum framegen_how how, int ow, int oh, float sharp)
+{
+    int k = -1, fresh, rc = -1;
+    if (how == FRAMEGEN_UP) LOCKED(s, rc = up_impl(s, a, b, t, ow, oh, sharp, &k, &fresh));
+    else LOCKED(s, (rc = framegen_impl(s, a, b, t, ow, oh, &k, &fresh, how == FRAMEGEN_SLOTS), gt_end(&s->fg_time)));
+    return rc < 0 ? rc : k;
+}
+
+/* Pictures nobody sees from the imported app buffers bufs (n, 2 or more): the driver's work at each buffer's, each output slot's and each program's first draw, and the
+ * motion pass's memory for both pairs it keeps. On the main thread that work made the first real pairs take 8 to 40 ms */
+void framegen_warm(struct sharpen *s, const int *bufs, int n, enum framegen_how how, int ow, int oh, float sharp)
+{
+    static int calls;
+    long long id = (1LL << 40) + 16LL * __atomic_fetch_add(&calls, 1, __ATOMIC_RELAXED);  /* numbers no frame of the window has */
+    int src[BUFS], held[BUFS + 2], nh = 0, fresh, fence = -1;
+    if (!s || !s->ready || n < 2) return;
+    if (n > BUFS) n = BUFS;
+    if (how == FRAMEGEN_SLOTS && n > 3) n = 3;  /* the filter's pictures: framegen holds as many */
+    for (int i = 0; i < n; i++) {
+        src[i] = bufs[i];
+        if (how == FRAMEGEN_SLOTS && sharpen_render(s, bufs[i], ow, oh, sharp, &src[i], &fresh) < 0) { for (int k = 0; k < i; k++) sharpen_slot_release(s, src[k]); return; }
+    }
+    if (how == FRAMEGEN_SLOTS) { s->nn_ms = 0; s->nn_slow = 0; }  /* the network's first frames say nothing about its pace */
+#ifdef HAVE_SHARPEN_ZFG
+    LOCKED(s, eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx); int k = sh_pick_slot(s, ow, oh, &fresh); if (k >= 0) both_start(s, src[1], &s->out[k], how == FRAMEGEN_SLOTS));
+#endif
+    for (int i = 0; i <= n; i++) {  /* each pair, the last one going round; then a real frame */
+        int a = src[i < n ? i : 0], b = src[(i + 1) % n];
+        framegen_set_pair(s, id + i, id + i + 1);
+        int k = unseen(s, i < n ? a : b, b, i < n ? 0.5f : 1.0f, how, ow, oh, sharp);
+        if (k >= 0 && nh < 4) held[nh++] = k;  /* held to the end: that many slots are made */
+        else if (k >= 0) sharpen_slot_release(s, k);
+    }
+    if (framegen_still_async(s, src[0], src[1], how == FRAMEGEN_SLOTS, &fence) == 0) {
+        if (fence >= 0) { struct pollfd p = { fence, POLLIN, 0 }; poll(&p, 1, 1000); close(fence); }
+        framegen_still_take(s);
+    }
+    framegen_set_pair(s, -1, -1);
+    while (nh > 0) sharpen_slot_release(s, held[--nh]);
+    if (how == FRAMEGEN_SLOTS) for (int i = 0; i < n; i++) sharpen_slot_release(s, src[i]);
+}
+
+/* Everything a window's first pictures need, made and used once on the helper thread that prepares the pass (sharpen_win.c), from two imports of the sample buffer:
+ * ZeroFG's device and engine, our motion pass's programs, the driver's work at each one's first draw. All of it on the main thread, or beside its GL calls (NVIDIA's
+ * driver makes them wait while it compiles), stopped the window and the app for up to 2 s. Nothing here must succeed: what is missing is made by the first picture */
+void framegen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, const int *fds, const uint32_t *strides, const uint32_t *offsets, uint64_t mod,
+                      enum framegen_how how, int ow, int oh, float sharp)
+{
+    static const int two[2] = { 0, 1 };
+    if (!s || !s->ready) return;
+    if (sharpen_import(s, 0, fourcc, w, h, n, fds, strides, offsets, mod) == 0 && sharpen_import(s, 1, fourcc, w, h, n, fds, strides, offsets, mod) == 0)
+        framegen_warm(s, two, 2, how, ow, oh, sharp);
+    sharpen_forget(s, 0);
+    sharpen_forget(s, 1);
 }

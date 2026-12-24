@@ -9,8 +9,9 @@
 struct sflow;
 
 /* Needs the context current. prog builds a fragment shader written for samplerExternalOES sources, prog_2d the same with sampler2D (sharpen.c's
- * program / program_2d). NULL when a shader does not build (frame generation then blends without motion). */
-struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs));
+ * program / program_2d); both may return a program that is still being built: built waits for it and returns it, or 0 when it does not build. NULL when a
+ * shader does not build (frame generation then blends without motion). */
+struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs), GLuint (*built)(GLuint prog));
 /* The in-between picture at t (0 = a, 1 = b) of sources a and b (external images when ext, else GL_TEXTURE_2D) into the bound framebuffer
  * (viewport ow x oh, the fullscreen triangle's attribute set up), moving the content along the motion of the pair of frames numbered ida, idb (estimated at the
  * first call for it; the last two pairs and three frames' luma pyramids are kept). ag: the anti-ghost strength where the motion does not explain the pictures. sharp: the
@@ -21,4 +22,8 @@ int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int 
                int sharp, int ow, int oh, GLuint fbo);
 /* its pictures go back (made again by the next draw); the programs stay */
 void sflow_trim(struct sflow *f);
+GLuint sflow_static(struct sflow *f, long long ida, long long idb);  /* the static-content mask (a HUD) of the pair sflow_draw drew last, at the output size */
+GLuint sflow_static_before(struct sflow *f, long long ida);  /* the mask of the pair before, the one that ended on frame ida; 0: not kept */
+void sflow_motion(struct sflow *f, long long ida, long long idb, GLuint *mv, GLuint *gmv);  /* that pair's motion field and camera model (GLOB, sharpen_flow_enc.h) */
+GLuint sflow_cut(struct sflow *f, long long ida, long long idb);  /* the same pair's cut test, 1 x 1: blue 1 where the two frames do not belong together (its pictures are b whole) */
 #endif

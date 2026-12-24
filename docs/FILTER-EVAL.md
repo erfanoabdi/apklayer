@@ -1,23 +1,55 @@
 # Render filter yardstick (`tests/vm/evalfilter.py`)
 
-One command measures the whole render filter (FSR 1 and the AA pass, `bridge/shell/sharpen*.c`) against bilinear on a generated corpus. Every
-filter change (EASU/RCAS, AA, shader edits) is judged with it: run before, run after, quote the table. This is the yardstick; `tests/vm/sharpen-eval.py`
+One command measures the render filter (`bridge/shell/sharpen*.c`: SGSR 1, one pass, or the neural upscaler) against bilinear on a generated corpus. Every
+filter change is judged with it: run before, run after, quote the table. This is the yardstick; `tests/vm/sharpen-eval.py`
 (two pictures, PSNR/SSIM/edge/steepness/halo, `--env` for the knobs) stays as the small quick check and for the numbers older changelog entries quote.
 
     ninja -C b bridge/shell/sharpen-test                 # once (or set SHARPEN_TEST=<binary>)
-    python3 tests/vm/evalfilter.py                        # 35/50/75 %, bilinear vs the current default pipeline ("fsr1"), ~3 s
+    python3 tests/vm/evalfilter.py                        # 60/75 %, bilinear vs SGSR 1 ("sgsr1"), ~3 s
     python3 tests/vm/evalfilter.py --json before.json     # ... change the shader, rebuild ...
     python3 tests/vm/evalfilter.py --compare before.json  # mean differences current - saved
-    python3 tests/vm/evalfilter.py --filter 'fsr1-noaa:APKLAYER_SHARPEN_AA=off' --scales 60 --only text_small,text_large
+    python3 tests/vm/evalfilter.py --filter sgsr1 --filter neural:APKLAYER_SHARPEN_NN=1,APKLAYER_NN_WEIGHTS=bridge/native/nn/student.bin
     python3 tests/vm/evalfilter.py --save /tmp/x          # ref.png and every output as PNG, to look at
 
-Options: `--filter label[:ENV=VAL,...]` (repeatable; the environment of the pass: `APKLAYER_SHARPEN_AA=off` (a test knob: the shell always runs CMAA2 ultra; `APKLAYER_SHARPEN_AA=smaa` forces the SMAA ultra fallback)), `--sharp` (the RCAS constant exp2(-stops): 0.8706 = the default 0.2 stops), `--scales`, `--only`, `--check` (exit 1 if any
-filter is below bilinear on PSNR/SSIM of the smooth and 3D scores; group `evalfilter` gates the default pipeline and FSR 1 with AA off).
-Without OpenGL ES 3.1 compute (virgl: ES 3.0) the default pipeline is the SMAA ultra fallback, which blurs this already smooth source: its floor is
-bilinear - 1.0 dB / - 0.008 SSIM. 3D scores measured 2026-12-22 (PSNR/SSIM; bilinear, CMAA2 on Intel, SMAA on virgl, AA off): 60 % 31.49/0.9281,
-32.12/0.9372, 31.04/0.9221, 33.30/0.9497; 65 % 31.97/0.9337, 32.48/0.9425, 31.16/0.9287, 33.53/0.9532; 75 % 33.16/0.9499, 34.01/0.9591,
-33.21/0.9538, 34.99/0.9674. Intel with SMAA forced gives virgl's numbers (31.07/0.9220 at 60 %). It skips (exit 0) without a render node or the binary; on NVIDIA
+Options: `--filter label[:ENV=VAL,...]` (repeatable; the environment of the pass), `--sharp` (render-sharpness as the shell passes it: 0.8706 = medium, SGSR 1's
+EdgeSharpness 2.0), `--scales`, `--only`, `--check` (group `evalfilter`: exit 1 if a filter is below bilinear on PSNR or SSIM of the text, UI, smooth or 3D score;
+3D PSNR may be 0.4 dB below, see the next section). It skips (exit 0) without a render node or the binary; on NVIDIA
 it retries with the block-linear modifier (`SHARPEN_MODIFIER` overrides). `tests/vm/sharpen.py` stays the quick pass/fail smoke test.
+
+FSR 1 (EASU, RCAS, CMAA2 and a temporal pass) was the default pipeline here until 2026-12-23 and is removed; `fsr1`, `fast` and the AA levels in the sections below the
+metrics are history.
+
+## Current numbers (2026-12-23, RTX 5060 Ti, GLES; SGSR 1 has no anti-aliasing and keeps no history)
+
+PSNR / SSIM / edge; fsr1 is the removed default pipeline, measured the same day just before the removal:
+
+| scale | score | bilinear | sgsr1 | neural | fsr1 (removed) |
+|---|---|---|---|---|---|
+| 60 % | text | 20.32 / 0.871 / 0.74 | 21.41 / 0.903 / 0.85 | 21.72 / 0.902 / 0.79 | 20.73 / 0.885 / 0.75 |
+| 60 % | 3d | 31.49 / 0.928 / 0.89 | 31.24 / 0.947 / 1.01 | 32.55 / 0.945 / 0.91 | 32.11 / 0.937 / 0.89 |
+| 60 % | ui | 24.17 / 0.902 / 0.74 | 25.42 / 0.923 / 0.87 | 26.08 / 0.933 / 0.83 | 24.87 / 0.914 / 0.78 |
+| 60 % | smooth | 39.35 / 0.993 / 0.99 | 45.81 / 0.998 / 1.00 | 48.55 / 0.997 / 1.00 | 49.81 / 0.997 / 1.01 |
+| 75 % | text | 21.90 / 0.913 / 0.81 | 23.65 / 0.941 / 0.93 | 22.91 / 0.929 / 0.85 | 22.57 / 0.926 / 0.84 |
+| 75 % | 3d | 33.16 / 0.950 / 0.91 | 33.20 / 0.965 / 1.03 | 33.91 / 0.960 / 0.94 | 34.01 / 0.959 / 0.93 |
+| 75 % | ui | 25.93 / 0.940 / 0.84 | 27.99 / 0.960 / 0.97 | 28.21 / 0.959 / 0.91 | 27.12 / 0.955 / 0.88 |
+| 75 % | smooth | 43.41 / 0.996 / 0.99 | 50.22 / 0.999 / 1.00 | 49.10 / 0.998 / 1.00 | 50.17 / 0.997 / 1.02 |
+
+SGSR 1's weak spot is dense foliage: its sharpening (up to 23 levels, the green channel's change added to all three) overshoots there: PSNR 30.59 / 31.86 dB against
+bilinear's 31.23 / 33.06 at 60 / 75 %, 5 % of the tile's pixels outside the original's range, SSIM still higher (0.944 / 0.962 against 0.917 / 0.948). Hence the 3D PSNR floor.
+
+On a point-sampled source (a game without anti-aliasing; `tests/vm/shimmer.py`, flick = crawl, lower is calmer) that is also the price of having no AA and no history:
+
+| scale | region | bilinear | sgsr1 | neural | fsr1 (removed) |
+|---|---|---|---|---|---|
+| 65 % | all | 20.29 | 24.33 | 19.07 | 19.91 |
+| 65 % | foliage | 4.35 | 10.83 | 4.96 | 5.07 |
+| 65 % | text | 23.73 | 26.19 | 23.46 | 24.43 |
+| 75 % | all | 18.13 | 22.01 | 16.97 | 17.95 |
+| 75 % | foliage | 3.48 | 9.60 | 4.04 | 4.20 |
+| 75 % | text | 20.90 | 23.30 | 20.55 | 21.68 |
+
+What it buys is no smear: `tests/vm/ghost.py` at 75 %, a bar moving 1 / 4 / 12 px a frame, the mean error in the 2..10 px behind it (band) is 0.37 / 0.38 / 0.40 levels
+for SGSR 1, 0.96 / 0.72 / 0.63 for fsr1 and 1.34 / 0.81 / 0.71 for neural; scrolling text keeps 0.95 of the truth's edge strength (fsr1 0.88-0.90).
 
 ## Corpus (`tests/vm/evalcorpus.py`)
 
@@ -26,7 +58,7 @@ printed so two machines can tell whether they compare like with like): `text_sma
 `text_light` (dark on light), `icons` (24/32 px outlines, filled glyphs), `thin_lines` (1 px combs, 1/2 px horizontals, a fan of angles, thin shapes),
 `stems` (calibrated: 1/2/3 px vertical stems and a step edge, light on dark and dark on light, rows alike), `ui_panel`, `shaded_3d` (lit spheres, 3x3
 supersampled), `foliage` (1400 small leaves, high-frequency colour noise), `gradients`, `anime_flat` (flats, 2 px outlines, cel shade), `checker_persp`
-(textured floor in perspective). The frame is box-reduced to the scale (35/50/75 % of 1280x720) and every candidate brings it back to 1280x720;
+(textured floor in perspective). The frame is box-reduced to the scale (60/75 % of 1280x720, `--scales`) and every candidate brings it back to 1280x720;
 bilinear is PIL's. Measured on the tile minus a 6 px border (the neighbouring tile bleeds into it).
 
 ## Metrics (`tests/vm/evalmetrics.py`)

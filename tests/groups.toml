@@ -453,6 +453,11 @@ run = ["python3 -u tests/vm/fullscreen.py", "python3 -u tests/vm/fullscreen.py -
 optional = true
 run = ["python3 -u tests/vm/window-open.py"]
 
+[framegen-window]  # frame generation in the real shell under a headless KWin of its own: a GPU-drawn moving pattern, buffer waits, picture intervals, the picture on screen
+optional = true
+alone = true  # it measures timing
+run = ["python3 -u tests/vm/framegen-window.py"]
+
 [render-scale]  # the per-app render scale of a fullscreen game (APKLAYER_RENDER_SCALE, settings render-scale[.<package>])
 needs = ["com.android.test.uibench"]
 run = ["python3 -u tests/vm/render-scale.py"]
@@ -461,8 +466,8 @@ run = ["python3 -u tests/vm/render-scale.py"]
 run = ["python3 -u tests/vm/sharpen.py"]
 
 
-[evalfilter]  # the render filter yardstick (docs/FILTER-EVAL.md): the synthetic corpus at 60/75%; fails when the default pipeline (CMAA2) or FSR 1 alone (AA off) is not above bilinear on smooth and 3D tiles; without ES 3.1 compute (SMAA fallback) the default's floor is lower (evalfilter.py SMAA_FLOOR)
-run = ["python3 -u tests/vm/evalfilter.py --check --filter fsr1 --filter fsr1-noaa:APKLAYER_SHARPEN_AA=off"]
+[evalfilter]  # the render filter yardstick (docs/FILTER-EVAL.md): the synthetic corpus at 60/75%; fails when SGSR 1 is below bilinear on the text, UI, smooth or 3D score (3D PSNR: more than 0.4 dB below, evalfilter.py CHECKED)
+run = ["python3 -u tests/vm/evalfilter.py --check"]
 
 [decoration]
 # server-side title bars under sway (headless, its own socket) when sway is on the VM, else under the desktop's own compositor if it has xdg-decoration (KDE)
@@ -885,6 +890,16 @@ run = ["python3 -u tests/vm/progressbar.py"]
 # F1-F12 arrive as KEYCODE_F1..F12 (keysym_to_android)
 apps = ["hello-input"]
 run = ["python3 -u tests/vm/fkeys.py"]
+
+[nsc]
+# the app's network_security_config in the default trust manager a content provider and Application.onCreate take, component hosts too; another private CA stays refused
+apps = ["hello-nsc"]
+run = ["tests/vm/nsc.sh"]
+
+[density]
+# the display's density before an app's window is configured: attachBaseContext, a configuration copied there, onCreate, a process without a window
+apps = ["hello-density"]
+run = ["tests/vm/density.sh"]
 
 [cipher]
 # a Cipher works again after a failed decrypt (Conscrypt overlay OpenSSLEvpCipher; Gameloft's licence check)

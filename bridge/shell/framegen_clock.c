@@ -96,14 +96,35 @@ void fgc_measure_refresh(struct fgwin *fg, long long now)
     }
 }
 
+/* how long before its refresh a picture must be committed: half a refresh, at least FG_SLACK_US, at most a whole one. A compositor takes the commits made up to
+ * about the next callback (KWin 6.3's virtual 60 Hz output: 94-100 % of those made up to 16 ms after one were on screen at the very next refresh) */
+double fgc_slack_us(double per) { return fmin(per, fmax(per / 2, FG_SLACK_US)); }
+
+/* the output's mode changed, the window went to another output, or the measured rate was taken: 1. The queued pictures lie on refreshes that now come at other
+ * times (48 to 165 Hz, 25 fps: the picture went back by up to 39 ms), and the smoothed frame time counts refreshes */
+int fgc_rate_changed(struct fgwin *fg)
+{
+    double per = fgc_period_us(fg), was = fg->per_was;
+    if (was > 0 && fabs(per - was) < 0.1 * was) return 0;  /* the measured rate drifts a little */
+    fg->per_was = per;
+    if (was <= 0) return 0;
+    fg->stride_r *= was / per;
+    fg->stride_b = fg->stride_new = fg->back = 0;
+    return 1;
+}
+
 /* a frame callback: the refresh grid follows it by an eighth of the error. One more than a third of a refresh off is a callback that came late or early (a busy
  * compositor), not another grid: that one goes on by itself, and starts anew only after FG_STRAY of them in a row (or after a second without one). Each new
  * start moved every coming refresh, so the queue was drawn again */
-void fgc_lock_grid(struct fgwin *fg, long long now)
+void fgc_lock_grid(struct fgwin *fg, long long now, int next)
 {
     double per = fgc_period_us(fg);
     if (fg->vs_us > 0 && (double)now - fg->vs_us < 1e6) {
-        double k = floor(((double)now - fg->vs_us) / per + 0.5);  /* refreshes since the last grid point (more than one when one was skipped) */
+        /* refreshes since the last grid point (more than one when one was skipped). The callback of the refresh after the last one's (next) is one more, also when
+         * it is up to 3/4 of a refresh off. Else one half a refresh off is a late one, not an early one of the next refresh: early by at most half the slack.
+         * Counted wrong, a refresh went without a picture (KWin: a skip) */
+        double d = ((double)now - fg->vs_us) / per, k = floor(d + fmin(0.5, fgc_slack_us(per) / 2 / per));
+        if (next && d > 0.25 && d < 1.75) k = 1;
         double err = (double)now - (fg->vs_us + k * per);
         int stray = fabs(err) >= per / 3;
         fg->stray = stray ? fg->stray + 1 : 0;
@@ -112,12 +133,25 @@ void fgc_lock_grid(struct fgwin *fg, long long now)
             return;
         }
     }
-    fg->vs_us = (double)now; fg->vs_n = 0; fg->c_idx = -1; fg->stray = 0;
+    if (fg->vs_us > 0) {  /* the numbers go on: the queued pictures keep theirs. From 0 again they lay far ahead, and the newest frame waited for the watchdog */
+        fg->vs_n += (long long)fmax(1, floor(((double)now - fg->vs_us) / per + 0.5));
+        if (fg->c_idx > fg->vs_n) fg->c_idx = fg->vs_n;
+    }
+    fg->vs_us = (double)now; fg->stray = 0;
+}
+
+/* The timeline runs one app frame behind (pick_at). A game that goes from 60 to 30 fps moves that by 17 ms at once: the picture went back in time by 4 to 7 ms
+ * at each such step, or forward by as much the other way (fgsim, SIM_STEPS). So a change is followed over time, the motion at 1 -+ FG_EASE of its speed meanwhile */
+double fgc_ease(const struct fgwin *fg, double disp)
+{
+    double left = fabs(fg->ease_us) - FG_EASE * fmax(0, disp - fg->ease_t);
+    return left > 0 ? copysign(left, fg->ease_us) : 0;
 }
 
 /* the app's clock: median inter-arrival over the ring, and cur's arrival smoothed onto it (a gap over half a second restarts both) */
 void fgc_track(struct fgwin *fg, long long now)
 {
+    double was = fg->app_us;
     if (fg->last_us) {
         long long d = now - fg->last_us;
         if (d > 0 && d < 500000) {
@@ -131,12 +165,45 @@ void fgc_track(struct fgwin *fg, long long now)
         } else { fg->ia_n = 0; fg->ia_head = 0; fg->app_us = 0; }
     }
     fg->last_us = now;
+    if (was <= 0 || fg->app_us <= 0) fg->ease_us = 0;
+    else if (fabs(fg->app_us - was) > fgc_period_us(fg) / 2) {  /* a smaller one cannot turn the motion back. From the third refresh on: the next two keep their pictures (revalidate) */
+        double t = (double)now + 2 * fgc_period_us(fg);
+        fg->ease_us = fgc_ease(fg, t) + fg->app_us - was; fg->ease_t = t;
+    }
     double pred = fg->arr_us + fg->app_us, err = (double)now - pred;
     if (fg->app_us > 0 && fg->arr_us > 0 && fabs(err) < fg->app_us / 2) {
         fg->arr_us = pred + err / 4; fg->jit_us = 0.9 * fg->jit_us + 0.1 * fabs(err);
     }
     else fg->arr_us = (double)now;
     if (fg->arr_us > (double)now) fg->arr_us = (double)now;  /* never after the real arrival */
+}
+
+double fgc_draw_us(const struct fgwin *fg) { return fg->lat_us + 2.0 * fg->lat_dev + 500.0; }
+
+/* how uneven a game's own frames are on screen, the newest at each refresh, at n frames a refresh: the mean error of a step in refreshes (n = 2.5: steps of 2 and 3
+ * frames, 0.2). Nothing at a whole n; fgsim measures the same */
+static double beat(double n) { double f = n - floor(n); return 2 * f * (1 - f) / n; }
+
+/* A game steady at a whole multiple of the display's rate (120 or 180 fps on 60 Hz) has a new frame for every refresh, evenly spaced as it is: framegen adds no
+ * picture there, only its frame and margin of latency (fgsim, 120 fps on 60 Hz: 26-33 ms against 9). So the game's own frames are shown. Not between two
+ * multiples (150 fps on 60 Hz: 0.20 of a refresh uneven without framegen, 0.03-0.07 with), nor at the display's own rate (frames doubled and lost).
+ * In after FG_FAST_MS without a frame longer than a refresh, out after 0.25 s or two such frames: a switch moves the picture by the latency's difference, once. */
+int fgc_fast(struct fgwin *fg)
+{
+    double per = fgc_period_us(fg), mx = 0;
+    if (!fg->ia_n) { fg->fast_r = 0; fg->fast_ms = 0; return 0; }  /* the first frame, or after a gap */
+    double last = (double)fg->ia[(fg->ia_head + FG_WIN - 1) % FG_WIN], d = last / per;
+    if (fg->fast_r > 0) d = fmin(d, 2 * fmax(fg->fast_r, fg->app_us / per));  /* one long frame counts as two: a hitch is no other rate. The median too: a mean begun with two frames 0.1 ms apart could not grow for 8 to 20 s */
+    fg->fast_r = fg->fast_r > 0 ? fg->fast_r + (d - fg->fast_r) * fmin(1, d * per / (FG_FAST_AVG_MS * 1000.0)) : d;  /* the mean over time: the median of frames that come in pairs is no rate */
+    for (int i = 0; i < fg->ia_n; i++) mx = fmax(mx, (double)fg->ia[i]);
+    if (fg->fast == 1 && fg->ia_n > 1 && fmin(last, (double)fg->ia[(fg->ia_head + FG_WIN - 2) % FG_WIN]) > 0.9 * per) { fg->fast_ms = 0; return 0; }  /* two long frames in a row: refreshes go by without a new one */
+    double n = 1 / fg->fast_r;
+    int want = fg->fast == 1 ? n >= 1.8 && beat(n) <= FG_FAST_OUT : n >= 1.9 && beat(n) <= FG_FAST_IN && mx <= per && fg->jit_us <= FG_FAST_JIT * per;
+    long long t = now_ms();
+    if (want == (fg->fast == 1)) fg->fast_ms = 0;
+    else if (!fg->fast_ms) fg->fast_ms = t;
+    else if (t - fg->fast_ms >= (want ? FG_FAST_MS : FG_FAST_OUT_MS)) { fg->fast_ms = 0; return want; }
+    return fg->fast == 1;
 }
 
 /* how far the timeline runs behind the smoothed arrivals: 4 x the mean arrival jitter + 1 ms, at least 0.5 ms, at most three refreshes and 0.6 of an app
@@ -154,10 +221,14 @@ double fgc_margin_us(struct fgwin *fg, double per)
     static int latm = -1;
     if (latm < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_LATMARGIN"); latm = !(e && !strcmp(e, "0")); }
     if (latm && fg->lat_us > 0) {
-        /* a picture is committed at the callback of the refresh before the one that shows it, so its draw has the margin less one refresh: the margin is the draw
-         * (submit to done) plus two deviations plus that refresh. Navi 14 and UHD 630 (glbench 30 fps on 60 Hz, 1920x1080, first picture 13-15 ms): 275 late pictures
-         * a 10 s with the draw alone and 0.6 of a frame as the cap, 70-77 with this (margin 38-42 ms, ~20 ms more latency); the cap yields to it up to three refreshes */
-        double lt = fg->lat_us + 2.0 * fg->lat_dev + 500.0 + per;
+        /* the draw (submit to done) plus two deviations, and the slack its commit needs before the refresh: a frame may come, and its picture be done, after the
+         * callback of the refresh before (step waits for it, its fence commits it). Until 2026-12-23 a whole refresh stood here for the slack: 30 fps on 60 Hz
+         * 8 ms more latency (fgsim). It is a whole one again while draws end after their refresh (a GPU overloaded for long, an uneven game: fgsim, combat on 60 Hz
+         * at 6 x the GPU time, holds 26.9 -> 20.9 a 10 s), as far as the margin stays within an app frame: past that the picture needs a frame older than the three held (40 fps on 90 Hz
+         * at 4 x: holds 23 -> 30). The cap yields to it up to three refreshes */
+        double lt = fgc_draw_us(fg) + fgc_slack_us(per), more = fmin(per - fgc_slack_us(per), fg->app_us - lt);
+        fg->missed = fmax(0, fg->missed - FG_MISS_DOWN * per / 1e6);
+        if (more > 0) lt += more * fmin(1, fmax(0, (fg->missed - FG_MISS_LO) / (FG_MISS_HI - FG_MISS_LO)));
         tgt = fmax(tgt, lt);
         cap = fmax(cap, fmin(3.0 * per, lt));
     }
@@ -186,10 +257,12 @@ int fgc_may_sleep(struct fgwin *fg)
     return fg->slept <= 1000;
 }
 
-/* asleep: when to commit the next queued picture, half a ms after the refresh before its own (where a frame callback would have come); nothing queued: now */
+/* asleep: when to commit the next queued picture: a quarter of a refresh after the one before its own (nothing queued: after wake_idx). Half a ms after it
+ * (until 2026-12-23) lay where the compositor composes: a ms of jitter there put the picture on screen a refresh early or late (hidden KWin, x2 at 15 fps on
+ * 60 Hz: 1 and 3 refreshes in turn instead of 2) */
 long long fgc_wake_us(struct fgwin *fg)
 {
-    return fg->nq ? (long long)(fg->vs_us + (double)(fg->q[0].idx - 1 - fg->vs_n) * fgc_period_us(fg)) + 500 : 0;
+    return (long long)(fg->vs_us + (double)((fg->nq ? fg->q[0].idx - 1 : fg->wake_idx) - fg->vs_n + 1.0 / 4) * fgc_period_us(fg));
 }
 
 /* a picture's GPU time, measured for the pacing line (every picture is drawn: the app shares the GPU with them) */
@@ -215,13 +288,19 @@ void fgc_gpu_measure(struct fgwin *fg, double us)
  * The back-off (fgc_backoff) may ask for fewer pictures than n. */
 int fgc_pick_stride(struct fgwin *fg, double r)
 {
+    double raw = r;
+    fg->stride_far = r < fg->stride_r * (1 - FG_RATE_DIP) ? fg->stride_far + 1 : 0;
+    fg->stride_slow = r > fg->stride_r * (1 + FG_RATE_SLOW) ? fg->stride_slow + 1 : 0;
+    if (fg->stride_r <= 0 || fg->stride_far > 2 * r || fg->stride_slow * fgc_period_us(fg) > FG_RATE_SLOW_MS * 1000.0) { fg->stride_r = r; fg->stride_far = fg->stride_slow = 0; }  /* the first, or a game really faster for two frames, slower for longer */
+    else fg->stride_r += (r - fg->stride_r) * fmin(1, fgc_period_us(fg) / (FG_RATE_MS * 1000.0));
+    if (fg->n == 2) r = fg->stride_r;  /* x2 only (x4 and x6 hardly change stride, and lose pictures in 18-30 fps combat): the median of 9 of an uneven game (10 %) wanders over the limits below: 20 changes in 100 s at 30 fps, x2, 240 Hz (fgsim) */
     int stride = (int)floor(r / fg->n + 0.1);
     if (stride < 1) stride = 1;
     if (stride < fg->stride_b && r / fg->n + 0.25 >= fg->stride_b) stride = fg->stride_b;  /* a short dip of the median */
     double wait = stride > fg->stride_b ? fmax(2 * r, FG_COARSE_MS * 1000.0 / fgc_period_us(fg)) : 2 * r;
     if (!fg->stride_b || stride == fg->stride_b || ++fg->stride_new > wait) { fg->stride_b = stride; fg->stride_new = 0; }
     fg->stride_k = fg->stride_b;
-    if (fg->back > fg->stride_b) fg->stride_k = (int)fmax(fg->stride_b, fmin(fg->back, floor(r / 2 + 0.1)));  /* never under two pictures a frame */
+    if (fg->back > fg->stride_b) fg->stride_k = (int)fmax(fg->stride_b, fmin(fg->back, floor(raw / 2 + 0.1)));  /* never under two pictures a frame */
     return fg->stride_k;
 }
 

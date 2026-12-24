@@ -218,7 +218,7 @@ def main():
     if not exe: sys.exit('SKIP sharpen-test not built')
     if not glob.glob('/dev/dri/renderD*'): sys.exit('SKIP no render node')
     filters = [('bilinear', None), ('truth', 'truth')]
-    for f in a.filter or ['cmaa2-ultra:', 'smaa-ultra:APKLAYER_SHARPEN_AA=smaa', 'noaa:APKLAYER_SHARPEN_AA=off']:
+    for f in a.filter or ['sgsr1:', 'neural:APKLAYER_SHARPEN_NN=1;APKLAYER_NN_WEIGHTS=%s' % (F.ROOT / 'bridge/native/nn/student.bin')]:
         label, _, env = f.partition(':'); filters.append((label, dict(kv.split('=', 1) for kv in env.split(';') if kv)))
     hi, truth, tiles = corpus()
     if a.save: os.makedirs(a.save, exist_ok=True); truth.save(os.path.join(a.save, 'truth.png'))

@@ -127,7 +127,7 @@ enum { MSG_HELLO = 1, MSG_WINDOW_CREATE, MSG_FRAME, MSG_WINDOW_DESTROY,
 enum { MOUSE_MOTION = 0, MOUSE_BUTTON = 1, MOUSE_CAPTURE_LOST = 2 /* no capture on this compositor */ };
 #define MSG_PAD_RUMBLE 19     /* app -> shell: {i32 dev, strong 0..65535, weak 0..65535, ms (0: stop)} */
 enum { WM_AUTO = 0, WM_DESKTOP = 1, WM_MOBILE = 2 };
-enum { WO_NORMAL = 0, WO_MAXIMIZED = 1, WO_FULLSCREEN = 2 };  /* how a window opens (setting window-open) */
+enum { WO_NORMAL = 0, WO_MAXIMIZED = 1, WO_FULLSCREEN = 2, WO_AUTO = 3 };  /* how a window opens (setting window-open); auto: window_open_state */
 enum { NB_AUTO = 0, NB_ON = 1, NB_OFF = 2 };  /* the navbar setting: a desktop window gets the navigation bar when the compositor draws its title bar (auto), always, never */
 #define KEYMETA_NAVBAR 0x40000000  /* MSG_KEY meta bit: the Back key is a navigation bar press (the host gives a haptic tick) */
 #define MSG_GAMEMODE 22      /* `apklayer run|gamemode` -> shell: {i32 on}: windows are (not) fullscreen from now on, the running ones too (window.c) */
@@ -141,6 +141,7 @@ enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, T
 #define MSG_TEXT_INPUT 6
 /* app -> shell uses type 5 for MSG_CLIPBOARD_SET (text); shell -> app 109 pushes the selection */
 #define MSG_CLIPBOARD_SET 5
+#define MSG_PREPARE 23       /* `apklayer run` -> shell: {i32 neural}: an app with frame generation starts, prepare it now (sharpen_win_ahead) */
 #define MSG_CLIPBOARD_SET_RICH 60  /* app -> shell: text, HTML and an image by files (clipboard_rich.c) */
 #define MSG_CLIPBOARD_RICH 130     /* shell -> app: the same for the system selection */
 enum { EV_DOWN = 0, EV_UP = 1, EV_MOVE = 2, EV_HOVER = 3, EV_SECONDARY = 4, EV_KEY = 100 };
@@ -244,11 +245,11 @@ struct window {
     int32_t pending_damage[4];
     struct swin *sharp;         /* the upscale pass of this window (sharpen_win.c), NULL until a frame asks for it */
     struct fgwin *fg;           /* the frame-generation scheduler of this window (framegen.c), NULL until APKLAYER_FRAMEGEN engages it */
-    int filter;                 /* the app wants the render filter (DMABUF_FRAME flags word, bit 0) */
-    int neural;                 /* ... as the neural upscaler (bit 18) */
-    int fast;                   /* ... as the one-pass SGSR 1 filter, render-filter fast (bit 19) */
+    int filter;                 /* the app wants the render filter (DMABUF_FRAME flags word, bit 0): SGSR 1 */
+    int neural;                 /* ... or the neural upscaler (bit 18) */
     int fg_said;                /* the framegen value the app's refresh rate was last told for (client.c: a change re-sends the rate, vsync.c) */
     int framegen;               /* the app's frame-generation multiplier (DMABUF_FRAME flags bits 14-16: 0 off, else 2, 4 or 6); APKLAYER_FRAMEGEN overrides it (framegen.c) */
+    uint32_t dbuf_held;         /* the app's buffers (bits) that came with a frame and did not go back yet (window_dmabuf_release) */
     int plain_buf;              /* the app buffer on screen as it is (dmabuf.c), -1: none: the filter shows it again once the pass is ready */
     int pending_dbuf;           /* dmabuf frame received before the first configure (committing a buffer earlier is an xdg-shell error) */
     int32_t pending_ddamage[4];
@@ -394,6 +395,8 @@ extern int dmabuf_linear_n;
 #define DMABUF_MODS_MAX 64
 extern uint64_t dmabuf_xrgb_mods[DMABUF_MODS_MAX]; /* the modifiers it takes for XRGB8888 (feedback.c) */
 extern int dmabuf_xrgb_n;
+extern dev_t dmabuf_main_device;   /* the compositor's GPU (feedback.c), when dmabuf_have_main_device */
+extern int dmabuf_have_main_device;
 void dmabuf_bind(struct wl_registry *r, uint32_t name, uint32_t ver);  /* feedback.c */
 #define DMABUF_PAIRS_MAX 256
 struct dmabuf_pair { uint32_t format; uint64_t modifier; };
@@ -408,6 +411,7 @@ void window_attach_input(struct client *c, int own_id, const char *title);  /* w
 void window_drop_proxy(struct client *c);  /* window.c */
 void window_dmabuf_show(struct window *w, int buf, const int32_t *damage);
 void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage);  /* dmabuf.c: without the render filter */
+void window_dmabuf_release(struct window *w, int buf);  /* dmabuf.c: DMABUF_RELEASE, once a frame */
 void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int nfds);  /* dmabuf.c */
 void wlshell_create(struct window *w, const char *label, const char *app_id);  /* wlshell.c */
 void wlshell_first_configure(struct window *w);
@@ -428,6 +432,7 @@ void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *
 int sharpen_win_show(struct window *w, int buf);
 void sharpen_win_new_frame(struct window *w, int buf);
 void sharpen_win_poll(void);     /* the main loop: a helper may have prepared the pass */
+void sharpen_win_ahead(int neural);  /* frame generation is prepared for a window to come (MSG_PREPARE) */
 int sharpen_win_timeout(void);   /* ms the poll may wait while one prepares, -1 */
 int sharpen_win_fd(void);        /* readable when a render-filter job has news for sharpen_win_poll (-1: none, the timeout polls instead) */
 void sharpen_win_forget(struct window *w, int buf);
@@ -437,19 +442,23 @@ struct sharpen;
 struct sharpen *sharpen_win_ready(struct window *w, int a, int b);  /* the GLES sharpen instance iff the pass is ready and buffers a and b are imported, else NULL */
 int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh);  /* attach output slot `slot` to the surface and commit (no app-buffer give-back); -1 if the slot has no dmabuf */
 struct sharpen *sharpen_win_sharpen(struct window *w);              /* the GLES sharpen instance while the pass is ready, else NULL */
+int sharpen_win_own_pixels(const struct window *w, int bw, int bh, int ow, int oh);  /* 1: a bw x bh buffer is the window's own picture (a rounding pixel off at most): no filter on it */
 int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh);  /* an imported app buffer's size: 0, or -1 */
 float sharpen_win_sharpness(const struct window *w);                 /* the render filter's sharpness for the window's render-sharpness (sharpen_render's) */
 void sharpen_win_slot_unbind(struct window *w, int slot);            /* a fresh output slot kept unshown: its next attach makes a new wl_buffer */
 void sharpen_win_trim(struct window *w);                             /* drops the wl_buffers of output slots whose memory was given back */
+int sharpen_win_busy(const struct window *w);  /* the render filter draws a frame of the app that is not shown yet */
 void sharpen_win_ep_add(int fd);  /* add/remove a fence fd to sharpen_win's shared epoll (sharpen_win_fd) so the main loop wakes on it */
 void sharpen_win_ep_del(int fd);
 /* the frame-generation scheduler (framegen.c) */
 int fgwin_want(const struct window *w);       /* frame generation is asked for on this window (the setting or APKLAYER_FRAMEGEN) */
 int fgwin_set(const struct window *w);        /* the window's framegen setting is on (whatever its state: paused, latched off) */
+void fgwin_rate(struct window *w, int buf);   /* an app frame, before anything else sees it: framegen steps aside while the game runs at a whole multiple (2 or more) of the display's rate */
 int fgwin_frame(struct window *w, int buf);   /* 1 = framegen owns this frame, 0 = fall back to the plain present */
-int fgwin_upscales(const struct window *w);   /* the render filter runs after frame generation, on each picture at the game's size (1 fast, 2 FSR 1's EASU + RCAS), 0 before it */
+int fgwin_upscales(const struct window *w);   /* the render filter runs after frame generation, on each picture at the game's size (1), or before it (0) */
 int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh);  /* the render filter's picture in output slot `slot`: 1 = framegen keeps it (and shows it) */
 void fgwin_forget(struct window *w, int buf); /* an app buffer was dropped: clear retention, abort a cycle that used it */
+int fgwin_holds(const struct window *w, int buf); /* framegen still needs app buffer buf: a wl_buffer release is not passed on, framegen gives it back */
 void fgwin_poll(struct window *w);            /* main loop: commit the tween in flight when its fence signals */
 int fgwin_timeout(struct window *w);          /* ms the main loop may sleep: to the next picture's refresh, 1000 (the hung-GPU and wedge watchdogs), -1 idle */
 int fgwin_idle_ms(const struct window *w);    /* ms until an idle window's frame generation gives its GPU memory back (0: now), -1 nothing to wait for */
@@ -497,7 +506,8 @@ void window_nav_layer(struct window *w);  /* MSG_NAVBAR_LAYER */
 void window_gamemode(int on);  /* MSG_GAMEMODE */
 int gamemode_wanted(void);  /* game mode on: GAMESCOPE_WAYLAND_DISPLAY, APKLAYER_GAMEMODE or `apklayer gamemode` */
 void window_set_fullscreen(struct window *w, int on);  /* MSG_FULLSCREEN */
-void window_open_state(struct window *w, int open);  /* WO_*: before the window's first commit */
+extern int seat_touch;  /* registry.c: the seat has a touchscreen */
+void window_open_state(struct window *w, int open, int dialog);  /* WO_*: before the window's first commit */
 void window_nav_action(struct window *w, int button);    /* a navigation bar button (NAV_*) was pressed */
 void window_send_back(struct window *w, int from_navbar); /* pointer.c: KEYCODE_BACK down and up (from_navbar: KEYMETA_NAVBAR) */
 int window_nav(const struct window *w);  /* geometry.c: the navigation bar inset in effect (logical) */

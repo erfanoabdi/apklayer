@@ -13,6 +13,8 @@
 #include "df_common.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 
+#define DF_HUD_LAND 0.16  // apklayer patch: how far the two samples differ (hud_l1: a green line on brown grass has its luma) before their places are looked up in the HUD hold
+#define DF_HUD_SOFT 0.15  // and how far the two Reals may be apart there (more than at rest: a soft edge)
 const vec2 CAND[9] = vec2[9](vec2(8, 0), vec2(-8, 0), vec2(0, 8), vec2(0, -8), vec2(16, 0), vec2(-16, 0), vec2(0, 16), vec2(0, -16), vec2(0, 0));
 
 // The A/B luma disagreement of the midpoint motion t at (x, y) over a plus of five taps two pixels apart (0..255 per tap).
@@ -39,6 +41,20 @@ vec3 real_sharp4(int frame, vec2 at, vec3 cbil) {
     s += wl * textureLod(realA, vec2(c0.x, c12.y), 0.0).rgb + wr * textureLod(realA, vec2(c3.x, c12.y), 0.0).rgb +
          wt * textureLod(realA, vec2(c12.x, c0.y), 0.0).rgb + wb * textureLod(realA, vec2(c12.x, c3.y), 0.0).rgb;
   return s / (wc + wl + wr + wt + wb);
+}
+
+// apklayer patch (DF_PRODUCT_OPTS 2048): the hold begins after 3 pairs, not 6 (0.1 s at 30 fps, a digit that changed).
+const uint HUD_PAIRS = (DF_PRODUCT_OPTS & 2048) != 0 ? 3u : DF_HUD_PAIRS;
+
+// apklayer patch (DF_PRODUCT_OPTS 2048): whether the HUD hold knows the pixel at p as the screen's. c is the sample there, still the other Real's: about the
+// same on a HUD and seldom in a moving world, so most pixels never read their run (a storage read costs more than a fetch). The runs are being advanced by
+// this very pass: one seen up to the pair before counts one less, so a word reads the same before and after its own pixel's turn.
+bool on_hud(vec2 p, vec3 c, vec3 still, int W, int H) {
+  const vec3 d = abs(c - still);
+  if (max(d.x, max(d.y, d.z)) > DF_HUD_SOFT) return false;
+  const ivec2 q = clamp(ivec2(floor(p + 0.5)), ivec2(0), ivec2(W - 1, H - 1));
+  const uint word = acc[q.y * W + q.x], age = (uint(pc.c.z) >> 1) - (word >> 6);
+  return age < 2u && (word & 63u) + age >= HUD_PAIRS;
 }
 
 float sym_sad5(vec2 t, float x, float y) {
@@ -71,6 +87,7 @@ void main() {
   vec2 pa, pb;
   float ea, eb, dis;
   vec3 ca, cb;
+  bool hud_held = false;  // apklayer patch: the screen's own pixel, left alone by the cleanup (df_clean_t.comp)
   if (tx) {
     // apklayer patch: the two Reals at this very pixel, read once (the guides of the flows here, the HUD hold and the place rule)
     const vec3 at_a = texelFetch(realA, ivec2(x, y), 0).rgb, at_b = texelFetch(realB, ivec2(x, y), 0).rgb;
@@ -175,7 +192,7 @@ void main() {
             } else {
               next = stamp == cur ? run : 0u;
             }
-            held = next >= DF_HUD_PAIRS;
+            held = next >= HUD_PAIRS;
           }
         }
         if (held || (dis > pc.p.y && most * 1000.0 < float(pc.c.y))) {
@@ -185,6 +202,19 @@ void main() {
           eb = 0.0;
           dis = 0.0;
           place = true;
+        }
+        hud_held = held && (DF_PRODUCT_OPTS & 2048) != 0;
+      }
+      // apklayer patch (DF_PRODUCT_OPTS 2048): a moving sample that lands on the screen's HUD would leave a copy of it beside it: the other Real's
+      // sample alone, or where both land on it, the pixel as it stands.
+      if ((DF_PRODUCT_OPTS & 2048) != 0 && !place && hud_l1(ca, cb) > DF_HUD_LAND) {
+        const bool ha = on_hud(pa, ca, real_bil(1, pa.x, pa.y), W, H), hb = on_hud(pb, cb, real_bil(0, pb.x, pb.y), W, H);
+        if (ha || hb) {
+          if (ha && hb) { ca = at_a; cb = at_b; }
+          else if (ha) { ca = cb; ea = eb; }
+          else { cb = ca; eb = ea; }
+          dis = 0.0;
+          place = true;  // the bilinear sample as it is
         }
       }
       if (sharp && !place && (DF_PRODUCT_OPTS & 1024) != 0) {  // apklayer patch: the light form
@@ -250,7 +280,7 @@ void main() {
   bool doubt = dis > pc.p.y || min(ea, eb) > pc.p.z;
   if ((DF_OPTS & 1024) != 0) {   // bit 10: the compact form for df_clean_t: one word per pixel
     uvec3 q = uvec3(clamp(sp, 0.0, 1.0) * 1023.0 + 0.5);
-    midw[i] = q.r | (q.g << 10) | (q.b << 20) | (doubt ? 1u << 30 : 0u);
+    midw[i] = q.r | (q.g << 10) | (q.b << 20) | (doubt ? 1u << 30 : 0u) | (hud_held ? 1u << 31 : 0u);
     // Bit 11: without a doubt within reach this is already the output; the cleanup runs only on the tiles with one.
     if ((DF_OPTS & 2048) != 0) {
 #ifdef ZFG_DF_IMAGE_OUT

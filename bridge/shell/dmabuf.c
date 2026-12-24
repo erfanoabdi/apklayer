@@ -7,13 +7,22 @@
 
 struct zwp_linux_dmabuf_v1 *dmabuf_mgr;
 
+/* Buffer buf goes back to the app: once for each frame it sent. A size change gives every old buffer back, also those the app has already: it may have drawn the
+ * next frame into one and sent it, and took this release for that frame's (the buffer on screen was drawn into) */
+void window_dmabuf_release(struct window *w, int buf)
+{
+    if (buf < 0 || buf >= DBUF_MAX || !(w->dbuf_held & 1u << buf)) return;
+    w->dbuf_held &= ~(1u << buf);
+    send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+}
+
 static void dbuf_release(void *data, struct wl_buffer *b)
 {
     struct window *w = data;
     for (int i = 0; i < DBUF_MAX; i++)
         if (w->dbufs[i] == b) {
             if (w->plain_buf == i) w->plain_buf = -1;  /* no longer on screen as it is */
-            send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, i }, 2);
+            if (!fgwin_holds(w, i)) window_dmabuf_release(w, i);
         }
 }
 static const struct wl_buffer_listener dbuf_listener = { dbuf_release };
@@ -43,6 +52,7 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
                 buf, m[3], m[4], nfds, (uint32_t)m[7], (uint32_t)m[6]);
     }
     if (buf < 0 || buf >= DBUF_MAX) return;
+    w->dbuf_held |= 1u << buf;
     sharpen_win_new_frame(w, buf);  /* the render filter gives back the buffers it has drawn */
     if (nfds > 0) {
         if (!dmabuf_mgr) {  /* dmabuf_shm.c: the frames are copied */
@@ -69,12 +79,13 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
                 wl_buffer_destroy(w->dbufs[buf]);
                 w->dbufs[buf] = NULL;
             }
-            send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+            window_dmabuf_release(w, buf);
             return;
         }
         for (int i = 0; i < nfds; i++)
             zwp_linux_buffer_params_v1_add(p, fds[i], i, (uint32_t)m[12 + i], (uint32_t)m[8 + i], (uint32_t)(modifier >> 32), (uint32_t)modifier);
         if (w->dbufs[buf]) wl_buffer_destroy(w->dbufs[buf]);
+        if (w->plain_buf == buf) w->plain_buf = -1;  /* the wl_buffer that was on screen: no release comes for it any more */
         if (m[3] > 0 && m[4] > 0 && (m[3] != w->w || m[4] != w->h)) {  /* the display changed size */
             /* the app's other buffers are of the old size and will not be shown again, yet the display sink keeps them acquired until their slots are replaced:
              * with the new buffers that passes its six ("max acquired buffer count reached: 7", the app then waits for ever: PGR going fullscreen). Given back now. */
@@ -85,7 +96,7 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
                 fgwin_forget(w, i);
                 wl_buffer_destroy(w->dbufs[i]);
                 w->dbufs[i] = NULL;
-                send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, i }, 2);
+                window_dmabuf_release(w, i);
             }
             w->w = m[3]; w->h = m[4]; if (w->configured) window_layout(w);
         }
@@ -96,13 +107,13 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
     }
     if (!w->dbufs[buf] && !(w->dshm && !dmabuf_mgr)) {
         /* an index the shell cannot show (its import was refused, or it was given back at a resize): the producer still holds this frame until a release */
-        if (dmabuf_mgr) send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+        if (dmabuf_mgr) window_dmabuf_release(w, buf);
         return;
     }
 pending:
     if (!w->configured) {  // the first configure has not been acknowledged yet: show it from there
         if (w->pending_dbuf >= 0 && w->pending_dbuf != buf)
-            send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, w->pending_dbuf }, 2);
+            window_dmabuf_release(w, w->pending_dbuf);
         w->pending_dbuf = buf;
         memcpy(w->pending_ddamage, m + 16, sizeof w->pending_ddamage);
         return;
@@ -113,6 +124,7 @@ pending:
 void window_dmabuf_show(struct window *w, int buf, const int32_t *damage)
 {
     if (!dmabuf_mgr && w->dshm) { dshm_show(w, buf, damage); return; }  /* without linux-dmabuf only a copied dmabuf frame has its own path; a gralloc buffer (android_wlegl, Lomiri) is attached below */
+    fgwin_rate(w, buf);                    /* a game at a whole multiple of the display's rate: its frames go the plain way */
     if (sharpen_win_show(w, buf)) return;  /* the render filter: frame generation, when on, takes its pictures (fgwin_picture) */
     if (fgwin_frame(w, buf)) return;       /* frame generation over the app's own buffers (no filter on this frame) */
     window_dmabuf_attach(w, buf, damage);

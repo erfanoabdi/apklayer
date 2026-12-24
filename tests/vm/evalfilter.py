@@ -4,7 +4,7 @@
 A synthetic 1280x720 corpus (tests/vm/evalcorpus.py: text at several sizes and fonts, icons, thin lines, calibrated stems and edges, a UI panel, shaded
 3D, foliage noise, gradients, anime flats, a perspective checker; no game data) is box-reduced to each scale (65/75% of 1280x720, the render scale's range starts at 65) and brought back
 to 1280x720 by a bilinear stretch and by every --filter (the shell pass bridge/shell/sharpen.c through sharpen-test: dmabuf in, EGL/GLES, readback;
-default filter 'fsr1' = the current default pipeline; a filter takes environment variables, e.g. --filter 'fsr1-noaa:APKLAYER_SHARPEN_AA=off' (a test knob: the shell always runs cmaa2-ultra) or 'fsr1-smaa:APKLAYER_SHARPEN_AA=smaa' (the SMAA ultra fallback)). Per tile: PSNR, SSIM and edge ratio (out/original; 1.0 = as sharp as the
+default filter 'sgsr1' = SGSR 1, the pass without any variable; a filter takes environment variables, e.g. --filter 'neural:APKLAYER_SHARPEN_NN=1,APKLAYER_NN_WEIGHTS=bridge/native/nn/student.bin'). Per tile: PSNR, SSIM and edge ratio (out/original; 1.0 = as sharp as the
 original) against the original, halo (percent of pixels outside the original's local range by more than 3 levels). Text: stem contrast and width
 ratio (1, 2, 3 px stems, both polarities; 1.0 = like the original) and edge acuity (10-90% rise in px, 1.0 = hard edge) with overshoot. The 'score'
 rows average the tiles (text = the three text tiles, 3d = shaded_3d, foliage, checker_persp). Reads the sharpen-test binary from SHARPEN_TEST or the
@@ -28,10 +28,9 @@ import evalmetrics as M  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 NVIDIA_MOD = '300000000606010'  # NVIDIA block-linear 2D, 16 gob
-# --check's floor under bilinear where the GPU has no ES 3.1 compute and SMAA ultra stands in for CMAA2: it blurs the already smooth (box-reduced) source.
-# Measured 3D at 60/65 %: -0.45/-0.81 dB, SSIM -0.0061/-0.0050, the same on virgl and on Intel with SMAA forced (docs/FILTER-EVAL.md)
-SMAA_FLOOR = {'psnr': 1.0, 'ssim': 0.008}
-smaa_fallback = set()  # labels of the filters that ran on it
+# --check: the scores that must reach bilinear's, and how far below it one may be. 3D PSNR alone has a floor: SGSR 1's fixed sharpening overshoots in dense foliage
+# (-0.65 dB there at 60 %, the whole 3D score -0.24; its SSIM is 0.019 above; RTX 5060 Ti, docs/FILTER-EVAL.md)
+CHECKED = {('text', 'psnr'): 0, ('text', 'ssim'): 0, ('ui', 'psnr'): 0, ('ui', 'ssim'): 0, ('smooth', 'psnr'): 0, ('smooth', 'ssim'): 0, ('3d', 'psnr'): 0.4, ('3d', 'ssim'): 0}
 MARGIN = 6  # px cut from every tile's border before measuring
 GROUPS = {'text': ('text_small', 'text_large', 'text_light'), '3d': ('shaded_3d', 'foliage', 'checker_persp'), 'ui': ('ui_panel', 'icons', 'thin_lines', 'anime_flat'), 'smooth': ('gradients',)}
 
@@ -42,7 +41,7 @@ def find_exe():
     return c[-1] if c else None
 
 
-def run_filter(exe, small, W, H, sharp, env, label=''):
+def run_filter(exe, small, W, H, sharp, env):
     with tempfile.TemporaryDirectory(prefix='apklayer-evalfilter-') as tmp:
         rin, rout = os.path.join(tmp, 'in.raw'), os.path.join(tmp, 'out.raw')
         Path(rin).write_bytes(small.convert('RGBA').tobytes())
@@ -52,7 +51,6 @@ def run_filter(exe, small, W, H, sharp, env, label=''):
             if run.returncode != 5: break
         if run.returncode in (3, 4): sys.exit('SKIP the GPU cannot take the picture as a dma-buf (rc %d)' % run.returncode)
         if run.returncode != 0: sys.exit('sharpen-test failed (rc %d): %s' % (run.returncode, run.stderr.strip()))
-        if 'CMAA2 needs OpenGL ES 3.1' in run.stderr: smaa_fallback.add(label)
         return Image.frombytes('RGBA', (W, H), Path(rout).read_bytes()).convert('RGB')
 
 
@@ -132,20 +130,20 @@ def compare(all_res, old, labels):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--scales', default='60,75')
-    ap.add_argument('--filter', action='append', default=[], help="label[:ENV=VAL,...]; default 'fsr1'")
-    ap.add_argument('--sharp', type=float, default=0.8706, help='RCAS constant passed to the pass: exp2(-stops), default 0.8706 = 0.2 stops, the shell default')
+    ap.add_argument('--filter', action='append', default=[], help="label[:ENV=VAL,...]; default 'sgsr1'")
+    ap.add_argument('--sharp', type=float, default=0.8706, help='render-sharpness as the shell passes it, 0..1; default 0.8706 = medium (SGSR 1: EdgeSharpness 2.0)')
     ap.add_argument('--only', default='', help='comma separated tiles')
     ap.add_argument('--json', help='write the numbers here')
     ap.add_argument('--compare', help='a --json file of an earlier run: print the mean differences')
     ap.add_argument('--save', help='write the corpus and every output as PNG into this directory')
-    ap.add_argument('--check', action='store_true', help='exit 1 unless every filter beats bilinear (PSNR, SSIM) on the smooth and 3D scores at every scale (SMAA fallback: SMAA_FLOOR below it)')
+    ap.add_argument('--check', action='store_true', help='exit 1 unless every filter reaches bilinear (PSNR, SSIM) on every score at every scale (3D PSNR: at most 0.4 dB below, see CHECKED)')
     ap.add_argument('--exe')
     a = ap.parse_args()
     exe = a.exe or find_exe()
     if not exe: sys.exit('SKIP sharpen-test not built (ninja -C b bridge/shell/sharpen-test)')
     if not glob.glob('/dev/dri/renderD*'): sys.exit('SKIP no render node')
     filters = []
-    for f in a.filter or ['fsr1']:
+    for f in a.filter or ['sgsr1']:
         label, _, env = f.partition(':')
         filters.append((label, dict(kv.split('=', 1) for kv in env.split(',') if kv)))
     labels = ['bilinear'] + [l for l, _ in filters]
@@ -158,7 +156,7 @@ def main():
         sw, sh = round(C.W * int(s) / 100), round(C.H * int(s) / 100)
         small = ref.resize((sw, sh), Image.BOX)
         outs = {'bilinear': small.resize((C.W, C.H), Image.BILINEAR)}
-        for label, env in filters: outs[label] = run_filter(exe, small, C.W, C.H, a.sharp, env, label)
+        for label, env in filters: outs[label] = run_filter(exe, small, C.W, C.H, a.sharp, env)
         all_res[s] = {l: measure(o, ref, tiles, stems) for l, o in outs.items()}
         if a.save:
             for l, o in outs.items(): o.save(os.path.join(a.save, '%s-%s.png' % (s, l)))
@@ -166,10 +164,10 @@ def main():
     if a.compare:
         print(compare(all_res, json.loads(Path(a.compare).read_text()), labels))
     if a.check:
-        bad = [(l, s, g, k) for l in labels[1:] for s, per in all_res.items() for g in ('smooth', '3d') for k in ('psnr', 'ssim')
-               if mean(per[l], GROUPS[g], k) < mean(per['bilinear'], GROUPS[g], k) - (SMAA_FLOOR[k] if l in smaa_fallback else 0)]
+        bad = [(l, s, g, k) for l in labels[1:] for s, per in all_res.items() for (g, k), slack in CHECKED.items()
+               if mean(per[l], GROUPS[g], k) < mean(per['bilinear'], GROUPS[g], k) - slack]
         if bad: sys.exit('FAIL %s' % ', '.join('%s %s%% %s %s below the bar' % b for b in bad))
-        print('PASS evalfilter: %s against bilinear on the smooth and 3D scores at %s%% (SMAA fallback: %s)' % (', '.join(labels[1:]), '/'.join(all_res), ', '.join(sorted(smaa_fallback)) or 'none'))
+        print('PASS evalfilter: %s against bilinear on the text, UI, smooth and 3D scores at %s%%' % (', '.join(labels[1:]), '/'.join(all_res)))
     if a.json: Path(a.json).write_text(json.dumps(all_res, indent=1))
 
 

@@ -31,10 +31,12 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
 - Hub dialogs without a requesting package guess their owner.
 - Shell HELLO not verified: a client can name any package.
+- Native test `fault-chain` aborts on Debian 13 (x86_64).
 - Flaky tests: autofill, credentials, spare-race, native-surface.
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
 - UT: `apklayer stop` leaves always-on dead until next login.
+- Video encoding is software only.
 - Old AOT configuration files stay in the cache; two builds delete each other's cache.
 - AIDA64 aborts at render scale 200 (NVIDIA PC).
 - Minecraft: crashes in PairIP check.
@@ -42,7 +44,11 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Godot 4 game crashes compiling shaders (x86_64).
 - VP9 async decoder.
 - Scoped storage: old links in the app's own data.
-- Frame generation: heavy first frame at 1080p, +20 ms at 30 fps.
+- Frame generation: about 10 ms of latency at 60 Hz on top of the one frame it holds.
+- Frame generation: with an empty shader cache, a window that opens within about 3 s of its app's launch is unfiltered at first.
+- Frame generation: HUD parts that move double; small dialogues tear for a frame; thin fast objects vanish.
+- Frame generation on integrated GPUs: a translucent HUD smears; the cost of the HUD fix is not measured on one.
+- Shell: a GPU reset is not noticed.
 - arm32 on x86_64: gamepads, large video.
 - Desktop: Android keyboard shows no window.
 - Clipboard: no paste in manager on Lomiri/GNOME; UT copies HTML/images as text.
@@ -52,8 +58,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 ## Checks still to run
 - AV1 through VA; Intel Arc/Xe buffers and VP8.
 - Game A/B for berberis 0304 and 0306.
-- CPU-drawn tiled windows (NVIDIA PC); ANGLE on arm64 desktop.
-- 3DMark through its UI; frame generation in a real game, 120 Hz.
+- CPU-drawn tiled windows (NVIDIA PC).
+- 3DMark through its UI; frame generation in a real game, over 60 Hz, on GNOME and wlroots, on AMD and Intel.
 - Scaled single layer; fp16 filter speed on a phone.
 - videoview: assert which GPU ran.
 - NewPipe fullscreen player.

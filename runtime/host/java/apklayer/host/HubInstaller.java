@@ -1,11 +1,13 @@
 package apklayer.host;
 
+import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageParser;
 import android.net.Uri;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
+import android.os.ResultReceiver;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -128,7 +130,7 @@ final class HubInstaller {
     void preapprove(HubDirectory.Peer caller, int sessionId, String pkg, String label, IBinder status) {
         if (!sessions.owns(caller.name(), sessionId)) throw new SecurityException("Caller has no access to session " + sessionId);
         String denied = mayRequest(caller.name(), REQUEST_INSTALL, 26);
-        if (denied != null) { send(status, sessionId, pkg, PackageInstaller.STATUS_FAILURE, denied, null); return; }
+        if (denied != null) { send(status, sessionId, pkg, PackageInstaller.STATUS_FAILURE, denied, null, true); return; }
         askLater(new Request(Kind.PREAPPROVE, caller.name(), sessionId, pkg, label != null ? label : labelOf(pkg, pkg), null, status, MODE_FULL_INSTALL));
     }
 
@@ -151,16 +153,44 @@ final class HubInstaller {
         return false;
     }
 
-    /** startActivity of a confirmation intent this hub handed out: true when it was one (the caller's own). */
-    boolean confirm(HubDirectory.Peer caller, Intent intent) {
+    /** startActivity of a confirmation intent this hub handed out, or of one for the caller's session: true when it was one (the caller's own). */
+    boolean confirm(HubDirectory.Peer caller, Intent intent, ResultReceiver resultTo) {
         String token = intent.getStringExtra(CONFIRM);
-        if (token == null) return false;
+        if (token == null && !confirmsSession(intent)) return false;
         Request found;
-        synchronized (pending) { found = pending.get(token); if (found != null && found.installer.equals(caller.name())) pending.remove(token); else found = null; }
+        synchronized (pending) {
+            if (token == null) token = waiting(caller.name(), intent);
+            found = pending.get(token);
+            if (found != null && found.installer.equals(caller.name())) pending.remove(token); else found = null;
+        }
         Request request = found;
-        if (request == null) { System.out.println("[apklayer-hub] " + caller.name() + " starts an unknown or used install confirmation"); return true; }
-        submit(() -> confirmed(request));
+        if (request == null) {
+            System.out.println("[apklayer-hub] " + caller.name() + " starts an unknown or used install confirmation");
+            tell(resultTo, false);
+            return true;
+        }
+        submit(() -> confirmed(request, resultTo));
         return true;
+    }
+
+    /**
+     * Whether the intent confirms a session by its id alone, as Android's installer takes it: an app store may read the action of the intent it was
+     * given and start one of its own with that action and EXTRA_SESSION_ID.
+     */
+    static boolean confirmsSession(Intent intent) {
+        return intent.getComponent() == null && intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, 0) != 0
+                && (PackageInstaller.ACTION_CONFIRM_INSTALL.equals(intent.getAction()) || PackageInstaller.ACTION_CONFIRM_PRE_APPROVAL.equals(intent.getAction()));
+    }
+
+    /** The token of what the installer's own session waits for (the lock is held), or null. */
+    private String waiting(String installer, Intent intent) {
+        int id = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, 0);
+        Kind kind = PackageInstaller.ACTION_CONFIRM_PRE_APPROVAL.equals(intent.getAction()) ? Kind.PREAPPROVE : Kind.INSTALL;
+        for (Map.Entry<String, Request> entry : pending.entrySet()) {
+            Request request = entry.getValue();
+            if (request.sessionId == id && request.kind == kind && request.installer.equals(installer)) return entry.getKey();
+        }
+        return null;
     }
 
     private void askLater(Request request) {
@@ -172,30 +202,43 @@ final class HubInstaller {
         Intent confirmation = new Intent(request.kind == Kind.PREAPPROVE ? PackageInstaller.ACTION_CONFIRM_PRE_APPROVAL : request.kind == Kind.INSTALL ? PackageInstaller.ACTION_CONFIRM_INSTALL
                 : Intent.ACTION_UNINSTALL_PACKAGE).putExtra(PackageInstaller.EXTRA_SESSION_ID, request.sessionId).putExtra(CONFIRM, token);
         System.out.println("[apklayer-hub] " + request.kind + " of " + request.pkg + " by " + request.installer + " waits for the person");
-        send(request.status, request.sessionId, request.pkg, PackageInstaller.STATUS_PENDING_USER_ACTION, null, confirmation);
+        send(request.status, request.sessionId, request.pkg, PackageInstaller.STATUS_PENDING_USER_ACTION, null, confirmation, request.kind == Kind.PREAPPROVE);
     }
 
     /** The person's answers (on the installer thread), then the work. */
-    private void confirmed(Request request) {
-        if (request.kind != Kind.UNINSTALL && !allowed(request.installer) && !allowSource(request.installer)) { abort(request); return; }
-        boolean update = request.kind != Kind.UNINSTALL && packages.get(request.pkg) != null;
-        String verb = request.kind == Kind.UNINSTALL ? "Uninstall" : update ? "Update" : "Install";
-        String body = request.kind == Kind.UNINSTALL ? "Remove " + request.label + " (" + request.pkg + ") and its data?"
-                : (update ? "An update of " : "") + request.label + " (" + request.pkg + ")" + (update ? "" : " will be installed") + ", requested by " + labelOf(request.installer, request.installer) + ".";
-        if (!HubInstallDialog.forApp(request.installer, () -> HubInstallDialog.ask(verb + " " + request.label + "?", body, verb, "Cancel"))) { abort(request); return; }
+    private void confirmed(Request request) { confirmed(request, null); }
+
+    /** {@code resultTo}: the activity that started the confirmation for a result, told when the question is answered. */
+    private void confirmed(Request request, ResultReceiver resultTo) {
+        boolean yes = approve(request);
+        tell(resultTo, yes);
+        if (!yes) { abort(request); return; }
         switch (request.kind) {
             case INSTALL -> install(request);
             case UNINSTALL -> remove(request);
             case PREAPPROVE -> {
                 sessions.preapproved(request.installer, request.sessionId, request.pkg);
-                send(request.status, request.sessionId, request.pkg, PackageInstaller.STATUS_SUCCESS, null, null);
+                send(request.status, request.sessionId, request.pkg, PackageInstaller.STATUS_SUCCESS, null, null, true);
             }
         }
     }
 
+    private static void tell(ResultReceiver resultTo, boolean yes) {
+        if (resultTo != null) HubActivityClient.answer(resultTo, yes ? Activity.RESULT_OK : Activity.RESULT_CANCELED, null);
+    }
+
+    private boolean approve(Request request) {
+        if (request.kind != Kind.UNINSTALL && !allowed(request.installer) && !allowSource(request.installer)) return false;
+        boolean update = request.kind != Kind.UNINSTALL && packages.get(request.pkg) != null;
+        String verb = request.kind == Kind.UNINSTALL ? "Uninstall" : update ? "Update" : "Install";
+        String body = request.kind == Kind.UNINSTALL ? "Remove " + request.label + " (" + request.pkg + ") and its data?"
+                : (update ? "An update of " : "") + request.label + " (" + request.pkg + ")" + (update ? "" : " will be installed") + ", requested by " + labelOf(request.installer, request.installer) + ".";
+        return HubInstallDialog.forApp(request.installer, () -> HubInstallDialog.ask(verb + " " + request.label + "?", body, verb, "Cancel"));
+    }
+
     private void abort(Request request) {
         delete(request.staged);
-        send(request.status, request.sessionId, request.pkg, PackageInstaller.STATUS_FAILURE_ABORTED, "INSTALL_FAILED_ABORTED: User rejected permissions", null);
+        send(request.status, request.sessionId, request.pkg, PackageInstaller.STATUS_FAILURE_ABORTED, "INSTALL_FAILED_ABORTED: User rejected permissions", null, request.kind == Kind.PREAPPROVE);
     }
 
     /** "Install unknown apps" for this installer, as Settings asks it on Android; the answer is kept for the instance. */
@@ -394,10 +437,14 @@ final class HubInstaller {
     }
 
     /** The session's status, through the installer's IntentSender (a PendingIntent of the hub), as PackageInstallerService reports it. */
-    private void send(IBinder status, int sessionId, String pkg, int code, String message, Intent confirmation) {
+    private void send(IBinder status, int sessionId, String pkg, int code, String message, Intent confirmation) { send(status, sessionId, pkg, code, message, confirmation, false); }
+
+    /** {@code preapproval}: the answer to requestUserPreapproval, which an installer tells from the install's own by EXTRA_PRE_APPROVAL. */
+    private void send(IBinder status, int sessionId, String pkg, int code, String message, Intent confirmation, boolean preapproval) {
         System.out.println("[apklayer-hub] install status " + code + " session " + sessionId + " " + pkg + (message == null ? "" : ": " + message));
         if (status == null) return;  // a legacy install intent has no status receiver
         Intent fill = new Intent().putExtra(PackageInstaller.EXTRA_STATUS, code).putExtra(PackageInstaller.EXTRA_SESSION_ID, sessionId);
+        fill.putExtra(PackageInstaller.EXTRA_PRE_APPROVAL, preapproval);
         if (pkg != null) fill.putExtra(PackageInstaller.EXTRA_PACKAGE_NAME, pkg);
         if (message != null) fill.putExtra(PackageInstaller.EXTRA_STATUS_MESSAGE, message);
         if (confirmation != null) fill.putExtra(Intent.EXTRA_INTENT, confirmation);

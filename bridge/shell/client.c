@@ -183,7 +183,7 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
         struct window *w = len >= 80 ? window_find(c, v[0]) : NULL;
         int nplanes = len >= 80 ? v[5] : 0;
         if (nplanes < 0 || nplanes > 4 || nplanes > c->nfds) nplanes = 0;
-        if (w) { w->filter = len >= 84 && (v[20] & 1); w->neural = len >= 84 && ((v[20] >> 18) & 1); w->fast = len >= 84 && ((v[20] >> 19) & 1);  /* bit 19: render-filter fast (sharpen_fast.h) */  /* FSR 1; bits 1-10 and bit 17 are unused (once render-text, render-aa and render-calm: ignored) */ w->sharpl = len >= 84 ? (v[20] >> 11) & 7 : 0; w->framegen = len >= 84 ? (v[20] >> 14) & 7 : 0;  /* bits 14-16: frame-generation multiplier (framegen.c) */
+        if (w) { w->filter = len >= 84 && (v[20] & 1); w->neural = len >= 84 && ((v[20] >> 18) & 1);  /* SGSR 1 unless neural; bits 1-10, 17 and 19 are ignored (once render-text, render-aa, render-calm and render-filter fast) */ w->sharpl = len >= 84 ? (v[20] >> 11) & 7 : 0; w->framegen = len >= 84 ? (v[20] >> 14) & 7 : 0;  /* bits 14-16: frame-generation multiplier (framegen.c) */
             { const char *fge = getenv("APKLAYER_FRAMEGEN"); if (fge && *fge) { int n = !strcmp(fge, "max") ? 7 : atoi(fge); if ((n >= 1 && n <= 4) || n == 6 || n == 7) w->framegen = n; } }  /* apklayer patch: shell-side override, lets a build run framegen against a HAL that does not pack bits 14-16 (local test) */
             if (w->framegen != w->fg_said) { w->fg_said = w->framegen; display_refresh_changed(); vsync_source_changed(); }  /* framegen on: the app's vsync uncapped (vsync.c) */
             window_dmabuf_frame(w, v, c->fds, nplanes); }
@@ -218,7 +218,7 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
         c->window_mode = v[1] + 1;
         int pref = len >= 12 && v[2] >= NB_AUTO && v[2] <= NB_OFF ? v[2] : NB_AUTO, pref_changed = pref != c->navbar_pref;
         c->navbar_pref = pref;
-        if (len >= 16 && v[3] >= WO_NORMAL && v[3] <= WO_FULLSCREEN) c->window_open = v[3];
+        if (len >= 16 && v[3] >= WO_NORMAL && v[3] <= WO_AUTO) c->window_open = v[3];
         struct window *w = window_find_input(c, v[0]);
         if (w) w->navbar_pref = pref;
         if (w && (w->mode != v[1] || pref_changed)) window_set_mode(w, v[1]);
@@ -249,6 +249,9 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
         break;
     case MSG_GAMEMODE:
         if (len >= 4) window_gamemode(v[0]);
+        break;
+    case MSG_PREPARE:
+        if (len >= 4) sharpen_win_ahead(v[0]);
         break;
     case MSG_ACTIVATE:
         activate_message(c, p, len);

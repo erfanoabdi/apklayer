@@ -19,11 +19,17 @@ if gbm_dep.found() and drm_dep.found()
     include_directories: gfx_inc, dependencies: [drm_dep, gbm_dep], link_with: libgfx)
   executable('display-test', '../../../tests/hals/display-test.c',
     include_directories: gfx_inc, dependencies: [drm_dep, dependency('threads')], link_with: libgfx)
+  test('display-resize', executable('display-resize-test', '../../../tests/hals/display-resize-test.c',
+    include_directories: gfx_inc, link_with: libgfx))
   egl_dep = dependency('egl', required: false)
   glesv2_dep = dependency('glesv2', required: false)
   if egl_dep.found() and glesv2_dep.found()
     executable('egl-probe', '../../../tests/hals/egl-probe.c',
       include_directories: gfx_inc, dependencies: [drm_dep, gbm_dep, egl_dep, glesv2_dep], link_with: libgfx)
+    executable('framegen-client', '../../../tests/hals/framegen-client.c',  # the app of tests/vm/framegen-window.py
+      include_directories: gfx_inc, dependencies: [drm_dep, gbm_dep, egl_dep, glesv2_dep, dependency('threads')], link_with: libgfx)
+    shared_module('kwin-nvidia', '../../../tests/native/kwin-nvidia.c',  # preloaded into the tests' own KWin (tests/lib/headless.py)
+      dependencies: [drm_dep, gbm_dep, egl_dep, dependency('dl')])
   endif
 endif
 

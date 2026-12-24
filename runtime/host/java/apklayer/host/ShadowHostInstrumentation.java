@@ -28,6 +28,9 @@ public class ShadowHostInstrumentation extends ShadowInstrumentation {
         // onCreate attaches the primary volume it finds)
         if (System.getProperty("apklayer.package") != null) HostStorage.install(app);
         if (System.getProperty("apklayer.package") != null) HostTrimMemory.install(app);  // onTrimMemory when its UI goes away
+        // the app's network_security_config before its providers and Application.onCreate, as bindApplication: an HTTP client made there keeps the trust
+        // manager it was given, and with the system's roots alone it refused servers whose root only the app's configuration has
+        if (System.getProperty("apklayer.package") != null) HostProviders.install(app);
         // in every process of the app, component hosts included: one ANDROID_ID per app (its SSAID), the providers of this process (a service process of its
         // own, such as the WebView's renderer, gets none of the main process's)
         if (!providersInstalled && System.getProperty("apklayer.package") != null) {

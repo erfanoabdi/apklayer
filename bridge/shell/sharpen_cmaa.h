@@ -9,8 +9,8 @@ struct cmaa;
 
 /* The context current. NULL when the context is below ES 3.1 or a kernel does not build (one line on stderr says which). */
 struct cmaa *cmaa_create(GLuint (*prog)(const char *fs));
-/* Same contract as smaa_run (the source is the app's external image when ext, else a GL_TEXTURE_2D; the result goes into dst, a framebuffer of the same size): the reference's ULTRA preset (edge
+/* Same contract as smaa_run (the source is a GL_TEXTURE_2D; the result goes into dst, a framebuffer of the same size): the reference's ULTRA preset (edge
  * threshold 0.05) plus colour edges, the text gate and 1..4 runs by the upscale `ratio` (output / source width; 1.4 x ratio). */
-int cmaa_run(struct cmaa *c, int ext, GLuint src, int w, int h, float ratio, GLuint dst, GLuint vbo);
+int cmaa_run(struct cmaa *c, GLuint src, int w, int h, float ratio, GLuint dst, GLuint vbo);
 void cmaa_free(struct cmaa *c);
 #endif

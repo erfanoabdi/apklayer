@@ -1,5 +1,5 @@
-/* The upscale pass: see sharpen.h. EGL on the first render node that imports the app's dmabuf, two GLES2 passes: FSR 1's EASU upscale into an
- * intermediate texture, then its RCAS sharpening into one of the exportable dmabufs (a source larger than the output is shrunk with an area filter instead). */
+/* The upscale pass: see sharpen.h. EGL on the first render node that imports the app's dmabuf, then one GLES pass from the app's buffer into one of the
+ * exportable dmabufs: SGSR 1 (sharpen_fast.h), or the neural upscaler; a source larger than the output is shrunk with an area filter and anti-aliased instead. */
 #define _GNU_SOURCE
 #include "sharpen.h"
 
@@ -31,19 +31,41 @@
 #include "sharpen_zfg.h"  /* frame generation by ZeroFG (apklayer patch) */
 #endif
 
+#include "sharpen_flow_enc.h"  /* ENC, GLOB: the motion pass's field, read by FS_ZCAS */
 #include "sharpen_int.h"  /* struct sharpen, shared with sharpen_fg.c (frame generation) */
 
 #ifdef HAVE_SHARPEN_ZFG
 /* ZeroFG's picture sharpened (apklayer patch): AMD FidelityFX CAS at its lightest (peak -1/8, no scaling: px is the picture's own texel, the bilinear tap at the
  * output's uv scales), mixed back by amt. ZeroFG's pictures keep 0.76-0.78 of the real frames' detail (mean |Laplacian| on 1080p60 game recordings), ours 0.92;
  * amt 0.6 brings it to 0.94-0.95 (CHANGELOG 2026-12-09). The hybrid (w2 > 0): each tap is mix(ZeroFG's, our motion pass's picture in tex2, w2) first, the
- * two engines' errors are independent enough that their average beats either (Xiph game footage, CHANGELOG 2026-12-09) */
+ * two engines' errors are independent enough that their average beats either (Xiph game footage, CHANGELOG 2026-12-09).
+ * w2 is the weight where the two pictures agree. Where they differ, the average would show both at once: there it goes to ZeroFG's, except on static content
+ * (sm, the motion pass's mask: a HUD), which stays at w2 or goes to ours. ZeroFG has no such mask: it drags a fixed HUD along with the world under it, a
+ * copy half a frame's motion to each side, and breaks thin lines. So on HUD pixels, and where a sample moved along the motion (t's share of it back in a,
+ * the rest on in b; the pixel's own vector, the camera's) lands on one, the picture is ours, which leaves the HUD out. A HUD pixel here is one marked in this pair and in
+ * the one before (sp; hist 0: there is none, the rule is off): lone marks in a moving world do not stay in place.
+ * Where our motion does not hold (ct, sflow_cut: our picture is b whole there), all of it is ZeroFG's but the HUD's pixels: b has the HUD where it belongs */
 static const char *FS_ZCAS =
     "precision highp float;\n"
-    "uniform sampler2D tex; uniform sampler2D tex2; uniform vec2 px; uniform vec2 px2; uniform float amt; uniform float w2; varying vec2 uv;\n"
-    "vec3 T(float x, float y) { vec3 z = texture2D(tex, uv + vec2(x, y) * px).rgb; return w2 > 0.0 ? mix(z, texture2D(tex2, uv + vec2(x, y) * px2).rgb, w2) : z; }\n"
+    "uniform sampler2D tex; uniform sampler2D tex2; uniform sampler2D sm; uniform sampler2D sp; uniform sampler2D mv; uniform sampler2D gmv; uniform sampler2D ct; uniform float hist; uniform float t;\n"
+    "uniform vec2 px; uniform vec2 px2; uniform float amt; uniform float w2; varying vec2 uv; float w0;\n"
+    ENC GLOB
+    "vec3 T(float x, float y) { vec3 z = texture2D(tex, uv + vec2(x, y) * px).rgb; return w0 > 0.0 ? mix(z, texture2D(tex2, uv + vec2(x, y) * px2).rgb, w0) : z; }\n"
+    "float both(vec2 p) { return min(texture2D(sm, p).r, texture2D(sp, p).r); }\n"
+    "float hud(vec2 p) { vec2 o = 1.5 * px2; return max(max(both(p), max(both(p + o), both(p - o))), max(both(p + vec2(o.x, -o.y)), both(p + vec2(-o.x, o.y)))); }\n"  /* and 1.5 pixels round p: its soft edge */
+    "float from(vec2 d) { return max(hud(uv - t * d), hud(uv + (1.0 - t) * d)); }\n"
     "void main() {\n"
-    "  vec3 a = T(-1.0, -1.0), b = T(0.0, -1.0), c = T(1.0, -1.0), d = T(-1.0, 0.0), e = T(0.0, 0.0), f = T(1.0, 0.0), g = T(-1.0, 1.0), h = T(0.0, 1.0), i = T(1.0, 1.0);\n"
+    "  w0 = w2;\n"
+    "  if (w2 > 0.0 && texture2D(ct, vec2(0.5)).b > 0.5) w0 = hist > 0.0 ? smoothstep(0.3, 0.7, both(uv)) : 0.0;\n"  /* our field carries little of one frame into the other: a cut, or a turn past its reach that ZeroFG's still follows: its picture alone (b whole on a cut), ours on a HUD */
+    "  else if (w2 > 0.0) { float e = dot(abs(texture2D(tex, uv).rgb - texture2D(tex2, uv).rgb), vec3(1.0 / 3.0)), k = smoothstep(0.1, 0.275, e);\n"  /* the two disagree: one of them, not a double image: ZeroFG's, on static content (a HUD) ours */
+    "    if (k > 0.0) { float m0 = texture2D(sm, uv).r, m = m0;\n"
+    "      for (int i = 0; i < 12; i++) { float a = float(i) * 2.4; m += texture2D(sm, uv + sqrt((float(i) + 0.5) / 12.0) * 10.0 * vec2(cos(a), sin(a)) * px2).r; }\n"  /* a lone marked pixel in the moving world is no HUD */
+    "      m /= 13.0; w0 = mix(w2, w2 * smoothstep(0.1, 0.35, m) + (1.0 - w2) * smoothstep(0.25, 0.5, m) * m0, k); }\n"
+    "    if (hist > 0.0 && e > 0.04) { vec4 v = texture2D(mv, uv); float r = max(hud(uv), max(from(vec2(dec(v.xy), dec(v.zw))), from(glob())));\n"
+    "      w0 = mix(w0, 1.0, smoothstep(0.3, 0.7, r) * smoothstep(0.04, 0.1, e)); } }\n"
+    "  vec3 e = T(0.0, 0.0);\n"
+    "  if (amt <= 0.0) { gl_FragColor = vec4(e, 1.0); return; }\n"
+    "  vec3 a = T(-1.0, -1.0), b = T(0.0, -1.0), c = T(1.0, -1.0), d = T(-1.0, 0.0), f = T(1.0, 0.0), g = T(-1.0, 1.0), h = T(0.0, 1.0), i = T(1.0, 1.0);\n"
     "  vec3 mn = min(min(min(d, e), min(f, b)), h), mx = max(max(max(d, e), max(f, b)), h);\n"
     "  mn += min(mn, min(min(a, c), min(g, i))); mx += max(mx, max(max(a, c), max(g, i)));\n"
     "  vec3 w = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-5)), 0.0, 1.0)) * -0.125;\n"
@@ -87,7 +109,7 @@ static const char *FS_MIX2D =
     MIX_BODY;
 static const char *VS = "attribute vec2 p; varying vec2 uv; void main() { uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }";
 
-#include "sharpen_fsr.h"
+#include "sharpen_cas.h"
 #include "sharpen_fast.h"
 
 static GLuint compile(GLenum type, const char *src)
@@ -127,37 +149,64 @@ static GLuint program_vs(const char *vs, const char *fs)
 
 static GLuint program(const char *fs) { return program_vs(VS, fs); }
 
-/* EASU / RCAS with their 16 bit math (mediump, sharpen_fsr.h) or, hp, the same in highp (APKLAYER_SHARPEN_FP16=0); 2d: reading a plain 2D texture (the external-image
- * extension line dropped and the sampler type changed) */
-static char *fsr_text(const char *fs, int hp, int is2d)
+/* A program whose build is only started, and the wait for it: a driver with compiler threads builds what was started side by side as long as nobody asks for a
+ * result (NVIDIA, the motion pass's 34 programs with an empty shader cache: 2.6 -> 1.4 s) */
+static GLuint program_start(const char *fs)
+{
+    const char *src[2] = { VS, fs };
+    GLuint p = glCreateProgram();
+    for (int i = 0; i < 2; i++) {
+        GLuint o = glCreateShader(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+        glShaderSource(o, 1, &src[i], NULL);
+        glCompileShader(o);
+        glAttachShader(p, o);
+        glDeleteShader(o);  /* gone with the program */
+    }
+    glBindAttribLocation(p, 0, "p");
+    glLinkProgram(p);
+    return p;
+}
+
+GLuint sh_program_built(GLuint p)
+{
+    GLint ok = 0;
+    if (!p) return 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (ok) return p;
+    char log[512] = "";
+    glGetProgramInfoLog(p, sizeof log, NULL, log);
+    fprintf(stderr, "[sharpen] program: %s\n", log);
+    glDeleteProgram(p);
+    return 0;
+}
+
+/* a fragment shader changed before it is built: hp, its 16 bit math (mediump) in highp (RCAS, APKLAYER_SHARPEN_FP16=0); 2d: reading a plain 2D texture (the
+ * external-image extension line dropped and the sampler type changed) */
+static GLuint program_by(GLuint (*build)(const char *), const char *fs, int hp, int is2d)
 {
     static const char ext[] = "#extension GL_OES_EGL_image_external : require\n", mp[] = "precision mediump float;", hpl[] = "precision highp float;  ";
     char *t = strdup(fs), *q;
-    if (!t) return NULL;
+    if (!t) return 0;
     if (hp && (q = strstr(t, mp))) memcpy(q, hpl, sizeof mp - 1);  /* the same length (two spaces more) */
-    if (!is2d) return t;
-    if ((q = strstr(t, ext))) memmove(q, q + sizeof ext - 1, strlen(q + sizeof ext - 1) + 1);
-    while ((q = strstr(t, "samplerExternalOES"))) { memcpy(q, "sampler2D", 9); memmove(q + 9, q + 18, strlen(q + 18) + 1); }
-    return t;
-}
-
-static GLuint program_fsr(const char *fs, int hp, int is2d)
-{
-    char *t = fsr_text(fs, hp, is2d);
-    GLuint g = t ? program(t) : 0;
+    if (is2d) {
+        if ((q = strstr(t, ext))) memmove(q, q + sizeof ext - 1, strlen(q + sizeof ext - 1) + 1);
+        while ((q = strstr(t, "samplerExternalOES"))) { memcpy(q, "sampler2D", 9); memmove(q + 9, q + 18, strlen(q + 18) + 1); }
+    }
+    GLuint g = build(t);
     free(t);
     return g;
 }
 
-static GLuint program_2d(const char *fs) { return program_fsr(fs, 0, 1); }
+static GLuint program_as(const char *fs, int hp, int is2d) { return program_by(program, fs, hp, is2d); }
+
+static GLuint program_2d(const char *fs) { return program_as(fs, 0, 1); }
 
 struct sharpen *sharpen_open(void)
 {
     struct sharpen *s = calloc(1, sizeof *s);
     if (s) { pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(&s->lock, &a); pthread_mutexattr_destroy(&a); }
     if (s) { const char *t = getenv("APKLAYER_SHARPEN_TEMPORAL"); s->tmp_off = t && !strcmp(t, "off"); s->fg_sharp = 1; }
-    if (s) { const char *t = getenv("APKLAYER_SHARPEN_FAST"); s->fast = s->fast_env = t && !strcmp(t, "1"); }
-    if (s) { const char *t = getenv("APKLAYER_SHARPEN_FP16"); s->fp32 = !t ? 0 : !strcmp(t, "0") ? 3 : !strcmp(t, "easu") ? 2 : !strcmp(t, "rcas") ? 1 : 0; }
+    if (s) { const char *t = getenv("APKLAYER_SHARPEN_FP16"); s->fp32 = t && !strcmp(t, "0"); }
     if (s) { const char *a = getenv("APKLAYER_SHARPEN_AA"); s->aa_off = a && !strcmp(a, "off"); s->aa_smaa = a && !strcmp(a, "smaa"); s->drm_fd = -1; for (int i = 0; i < SLOTS; i++) s->out[i].fd = -1; s->gmid.fd = -1; }
 #ifdef HAVE_SHARPEN_ZFG
     if (s) { s->zmid.fd = s->omid.fd = s->zrd = -1; s->zfg_hybw = -1; }
@@ -189,6 +238,8 @@ static int device_open(struct sharpen *s, const char *node)
     const char *gl = (const char *)glGetString(GL_EXTENSIONS);
     if (!gl || !strstr(gl, "GL_OES_EGL_image_external") || !strstr(gl, "GL_OES_EGL_image")) { eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); eglDestroyContext(dpy, ctx); goto fail_term; }
     s->drm_fd = fd; s->gbm = gbm; s->dpy = dpy; s->ctx = ctx;
+    void (*threads)(GLuint) = strstr(gl, "GL_KHR_parallel_shader_compile") ? (void *)eglGetProcAddress("glMaxShaderCompilerThreadsKHR") : NULL;
+    if (threads) threads(4);  /* for programs started together (sh_program_start) */
     s->create_image = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
     s->destroy_image = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
     s->image_target = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
@@ -199,6 +250,7 @@ static int device_open(struct sharpen *s, const char *node)
         s->dup_fence = (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID");
         s->wait_sync = (PFNEGLWAITSYNCKHRPROC)eglGetProcAddress("eglWaitSyncKHR");
     }
+    sh_context_new(s);
     return 1;
 fail_term:
     eglTerminate(dpy);
@@ -290,29 +342,24 @@ int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, con
             continue;
         }
         s->destroy_image(s->dpy, probe);
-        s->up_prog = program_fsr(FS_UP, s->fp32 & 1, 0);
-        s->cas_prog = program_fsr(FS_CAS, s->fp32 & 2, 0);
-        if (!s->up_prog || !s->cas_prog) { if (d) closedir(d); return -1; }
-        s->up2d_prog = program_fsr(FS_UP, s->fp32 & 1, 1);
-        s->smaa = s->up2d_prog ? smaa_create(program) : NULL;
+        s->cas_prog = program_as(FS_CAS, s->fp32, 0);  /* 0 if it does not build: the neural picture goes unsharpened */
+        s->smaa = smaa_create(program);
         s->cmaa = s->smaa ? cmaa_create(program) : NULL;
-        fprintf(stderr, "[sharpen] %s; FSR 1 math %s; SMAA %s, CMAA2 %s\n", glGetString(GL_VERSION), (const char *[]){ "16 bit", "16 bit RCAS only", "16 bit EASU only", "32 bit" }[s->fp32], s->smaa ? "ready" : "unavailable", s->cmaa ? "ready" : "unavailable (needs OpenGL ES 3.1 compute)");
+        fprintf(stderr, "[sharpen] %s; SMAA %s, CMAA2 %s\n", glGetString(GL_VERSION), s->smaa ? "ready" : "unavailable", s->cmaa ? "ready" : "unavailable (needs OpenGL ES 3.1 compute)");
         s->blit_prog = program(FS_BLIT);
 #ifdef HAVE_SHARPEN_ZFG
         s->zcas_prog = program(FS_ZCAS);  /* 0 if it does not build: ZeroFG's picture goes into the slot unsharpened */
 #endif
-        s->fast_prog = program(FS_FAST);  /* 0 if it does not build: FSR 1 runs */
+        s->fast_prog = program(FS_FAST);  /* 0 if it does not build: an upscale fails, the window is shown unfiltered */
         { const char *v = (const char *)glGetString(GL_VERSION), *g = getenv("APKLAYER_SHARPEN_GATHER"); int ma = 0, mi = 0;  /* APKLAYER_SHARPEN_GATHER=0: FS_FAST only (a test knob) */
           if (v && sscanf(v, "OpenGL ES %d.%d", &ma, &mi) == 2 && ma * 10 + mi >= 31 && !(g && !strcmp(g, "0"))) s->fast31_prog = program_vs(VS_FAST31, FS_FAST31);
           s->discard = ma >= 3 ? (void *)eglGetProcAddress("glInvalidateFramebuffer") : strstr((const char *)glGetString(GL_EXTENSIONS), "GL_EXT_discard_framebuffer") ? (void *)eglGetProcAddress("glDiscardFramebufferEXT") : NULL; }
         s->fast2d_prog = program_2d(FS_FAST);  /* the same on frame generation's picture at the game's size (sharpen_fg.c) */
         s->mix_prog = program(FS_MIX);  /* framegen's blends; 0 if one does not build, framegen_impl just declines then */
         s->mix2d_prog = program(FS_MIX2D);
-        s->tmpl = s->tmp_off ? NULL : tmpl_create(program, 0);
-        { char *c = fsr_text(FS_CAS, s->fp32 & 2, 0); if (c) tmpl_fuse(s->tmpl, c); free(c); }  /* RCAS inside the temporal pass (ES 3) */
-        s->tmpl_nn = s->tmp_off ? NULL : tmpl_create(program, 1);
+        s->tmpl_nn = s->tmp_off ? NULL : tmpl_create(program);
         { const char *e = getenv("APKLAYER_SHARPEN_NN"); s->nn_want = s->nn_want_env = e && !strcmp(e, "1"); }  /* a test knob; the setting arrives through sharpen_set_neural */
-        s->down_prog = program(FS_DOWN);  /* optional: without it a larger source is shrunk by EASU's own `down` branch */
+        s->down_prog = program(FS_DOWN);  /* 0 if it does not build: a larger source is shown unfiltered */
         static const GLfloat tri[] = { -1, -1, 3, -1, -1, 3 };
         glGenBuffers(1, &s->vbo);
         glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
@@ -395,6 +442,11 @@ static int slot_finish(struct sharpen *s, struct slot *o, int w, int h)
     glGenTextures(1, &o->tex);
     glBindTexture(GL_TEXTURE_2D, o->tex);
     s->image_target(GL_TEXTURE_2D, (GLeglImageOES)o->image);
+    /* frame generation samples filtered pictures (sharpen_flow.c sets nothing itself): the default filter wants mipmaps, and the texture reads black */
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glGenFramebuffers(1, &o->fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, o->tex, 0);
@@ -481,7 +533,7 @@ static void draw(void)
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
-/* The post pass (GLES backend): SMAA / CMAA2 on the filter's output (the downscale path: no place before an upscale), t0 into the output. */
+/* The post pass (GLES backend): SMAA / CMAA2 on the filter's output (the downscale path), t0 into the output. */
 static GLuint rt_ensure(struct rt *r, int w, int h)
 {
     if (r->w != w || r->h != h) {
@@ -525,24 +577,19 @@ static void post_tex(GLuint prog, int unit, const char *name, GLuint tex)
 }
 
 /* CMAA2 (aa 2) or SMAA (aa 1, the fallback), both ultra, on src into dst, w x h; 0: done */
-static int aa_run(struct sharpen *s, int ext, GLuint src, int w, int h, int aa, float ratio, GLuint dst)
+static int aa_run(struct sharpen *s, GLuint src, int w, int h, int aa, float ratio, GLuint dst)
 {
     static int said;
     if (aa == 2 && s->cmaa) {
-        if (cmaa_run(s->cmaa, ext, src, w, h, ratio, dst, s->vbo) == 0) return 0;
+        if (cmaa_run(s->cmaa, src, w, h, ratio, dst, s->vbo) == 0) return 0;
         if (!said++) fprintf(stderr, "[sharpen] CMAA2 failed (gl error 0x%x): SMAA ultra runs\n", glGetError());
     }
-    return smaa_run(s->smaa, rt_ensure, ext, src, w, h, ratio, dst, s->vbo);
+    return smaa_run(s->smaa, rt_ensure, src, w, h, ratio, dst, s->vbo);
 }
 
 static void post_run(struct sharpen *s, GLuint out_fbo, int w, int h, float ratio, int aa)
 {
-    if (aa_run(s, 0, s->t0.tex, w, h, aa, ratio, out_fbo) < 0) { post_tex(s->blit_prog, 0, "tex", s->t0.tex); post_draw(s, s->blit_prog, out_fbo, w, h); }
-}
-
-void sharpen_set_fast(struct sharpen *s, int on)
-{
-    if (s) s->fast = on || s->fast_env;
+    if (aa_run(s, s->t0.tex, w, h, aa, ratio, out_fbo) < 0) { post_tex(s->blit_prog, 0, "tex", s->t0.tex); post_draw(s, s->blit_prog, out_fbo, w, h); }
 }
 
 void sharpen_set_neural(struct sharpen *s, int on)
@@ -564,7 +611,7 @@ static const char *nn_weights(char *buf, size_t n)
     return inst;
 }
 
-/* CMAA2 on snapshot `snap` (the source, before the network, as FSR 1's path does): the game's aliased 3D edges would otherwise be enlarged as stairs. APKLAYER_NN_AA=off is a test knob */
+/* CMAA2 on snapshot `snap` (the source, before the network): the game's aliased 3D edges would otherwise be enlarged as stairs. APKLAYER_NN_AA=off is a test knob */
 static void nn_aa(struct sharpen *s, int snap, int ow)
 {
     int w, h, aa = s->aa_off ? 0 : s->cmaa && !s->aa_smaa ? 2 : s->smaa ? 1 : 0;
@@ -572,11 +619,11 @@ static void nn_aa(struct sharpen *s, int snap, int ow)
     nn_snap_aa(s->nn, snap, 0);
     if (!aa || (e && !strcmp(e, "off")) || nn_snap_size(s->nn, snap, &w, &h) < 0) return;
     GLuint f = nn_snap_aa_fbo(s->nn, snap);
-    if (f && aa_run(s, 0, nn_snap_tex(s->nn, snap), w, h, aa, (float)ow / (float)w, f) == 0) nn_snap_aa(s->nn, snap, 1);
+    if (f && aa_run(s, nn_snap_tex(s->nn, snap), w, h, aa, (float)ow / (float)w, f) == 0) nn_snap_aa(s->nn, snap, 1);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
-/* the intermediate (upscaled, unsharpened) picture at ow x oh, which RCAS reads: EASU's output, or the neural pass's (apklayer patch) */
+/* the intermediate (upscaled, unsharpened) picture at ow x oh, which RCAS reads: the neural pass's (apklayer patch) */
 static GLuint mid_ensure(struct sharpen *s, int ow, int oh)
 {
     if (s->mid_w == ow && s->mid_h == oh) return s->mid_fbo;
@@ -613,6 +660,24 @@ static void cas_draw(struct sharpen *s, GLuint tex, GLuint dst, int ow, int oh, 
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
+/* the neural pass is over for this window: its feature maps (1.5 GB for a 4K source), snapshots and temporal pictures go */
+static void nn_off(struct sharpen *s)
+{
+    s->nn_slow = 12;
+    nn_free(s->nn);
+    s->nn = NULL;
+    tmpl_drop(s->tmpl_nn);
+    glFinish();  /* once: without it the driver (NVIDIA) frees them after the next pictures were made, and keeps 500 MB more */
+}
+
+/* a neural frame failed: the third in a row switches the pass off for this window (it stays failed: no memory for its feature maps) */
+static void nn_failed(struct sharpen *s)
+{
+    fprintf(stderr, "[sharpen] the neural pass failed (gl error 0x%x)%s\n", glGetError(), ++s->nn_fail >= 3 ? ": SGSR 1 runs for this window" : "");
+    while (glGetError() != GL_NO_ERROR) {}
+    if (s->nn_fail >= 3) nn_off(s);
+}
+
 /* the neural pass from snapshot `snap` into output slot k: timed, and ended for this window when it is too slow (the guard) */
 static int neural_frame(struct sharpen *s, int snap, struct slot *o, int k, int ow, int oh, float sharp, int *slot)
 {
@@ -622,35 +687,44 @@ static int neural_frame(struct sharpen *s, int snap, struct slot *o, int k, int 
     if (!said_nn_on++) fprintf(stderr, "[sharpen] neural pass: %dx%d -> %dx%d\n", iw, ih, ow, oh);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    GLuint mid = sharp > 0 ? mid_ensure(s, ow, oh) : 0;  /* RCAS after the network, as after EASU (the app's render-sharpness; off: none) */
+    GLuint mid = sharp > 0 && s->cas_prog ? mid_ensure(s, ow, oh) : 0;  /* RCAS after the network (the app's render-sharpness; off: none) */
     if (nn_run(s->nn, snap, mid ? mid : o->fbo, ow, oh, s->vbo) != 0) return -1;
     if (mid) cas_draw(s, s->mid_tex, o->fbo, ow, oh, sharp);
-    tmpl_run(s->tmpl_nn, rt_ensure, s->vbo, o->tex, o->fbo, ow, oh, nn_snap_tex(s->nn, snap), iw, ih, 0.0f, 0, 0.0f);  /* the shimmer calming, from the raw snapshot */
+    tmpl_run(s->tmpl_nn, rt_ensure, s->vbo, o->tex, o->fbo, ow, oh, nn_snap_tex(s->nn, snap), iw, ih);  /* the shimmer calming, from the raw snapshot */
     gpu_wait(s);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     static int n_nn; static double sum_nn;
     double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
     sum_nn += ms;
-    /* a pass over 25 ms a frame (a big window, a GPU busy with a game) is no use: FSR 1 runs for this window */
+    /* a pass over 25 ms a frame (a big window, a GPU busy with a game) is no use: SGSR 1 runs for this window */
     s->nn_ms = s->nn_ms ? s->nn_ms * 0.8 + ms * 0.2 : ms;
     s->nn_slow = s->nn_ms > 25.0 ? s->nn_slow + 1 : 0;
-    if (s->nn_slow == 12) fprintf(stderr, "[sharpen] the neural pass takes %.0f ms per frame at %dx%d -> %dx%d: FSR 1 runs for this window\n", s->nn_ms, iw, ih, ow, oh);
+    s->nn_fail = 0;
+    if (s->nn_slow == 12) fprintf(stderr, "[sharpen] the neural pass takes %.0f ms per frame at %dx%d -> %dx%d: SGSR 1 runs for this window\n", s->nn_ms, iw, ih, ow, oh);
     if (getenv("APKLAYER_RUNTIME_DEBUG") && n_nn < 10) fprintf(stderr, "[sharpen] neural frame %d: %.1f ms\n", n_nn, ms);
     if (getenv("APKLAYER_RUNTIME_DEBUG") && ++n_nn % 30 == 0) { fprintf(stderr, "[sharpen] neural pass: %.1f ms per frame (last 30)\n", sum_nn / 30); sum_nn = 0; }
     o->busy = 1;
     o->used = ++s->tick;
     s->last = k;
     *slot = k;
-    if (s->nn_slow == 12) {  /* the pass is over for this window: its feature maps (1.5 GB for a 4K source), snapshots and temporal pictures go */
-        nn_free(s->nn);
-        s->nn = NULL;
-        tmpl_drop(s->tmpl_nn);
-        glFinish();  /* once: without it the driver (NVIDIA) frees them after FSR 1's pictures were made, and keeps 500 MB more */
-    }
+    if (s->nn_slow == 12) nn_off(s);
     return 0;
 }
 
 static int pick_slot(struct sharpen *s, int ow, int oh, int *fresh);
+
+double sh_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
+
+/* no output buffer of this size could be made, and it is not time to try again (the GPU's memory may only be full while a game loads) */
+static int nobuf(const struct sharpen *s, int ow, int oh) { return s->nobuf_w == ow && s->nobuf_h == oh && sh_now() < s->nobuf_until; }
+
+/* enough output buffers of this size exist to go on with them alone (with fewer, every second picture found none free and was shown unfiltered) */
+static int ring_has(const struct sharpen *s, int ow, int oh)
+{
+    int n = 0;
+    for (int i = 0; i < SLOTS; i++) n += s->out[i].bo && s->out[i].w == ow && s->out[i].h == oh;
+    return n >= 4;
+}
 
 /* the network, made at the first frame that wants it */
 static int nn_available(struct sharpen *s)
@@ -664,7 +738,7 @@ static int nn_available(struct sharpen *s)
         s->nn = nn_create(program, nn_weights(pb, sizeof pb));
         clock_gettime(CLOCK_MONOTONIC, &c1);
         if (getenv("APKLAYER_RUNTIME_DEBUG")) fprintf(stderr, "[sharpen] neural network made in %.0f ms\n", (double)(c1.tv_sec - c0.tv_sec) * 1000 + (double)(c1.tv_nsec - c0.tv_nsec) / 1e6);
-        if (!s->nn) fprintf(stderr, "[sharpen] neural upscaler unavailable: FSR 1 runs\n");
+        if (!s->nn) fprintf(stderr, "[sharpen] neural upscaler unavailable: SGSR 1 runs\n");
     }
     return s->nn != NULL;
 }
@@ -675,7 +749,7 @@ static int capture_impl(struct sharpen *s, int buf, int ow, int oh, int snap)
 {
     if (!s || !s->ready || buf < 0 || buf >= BUFS || !s->in[buf].image || ow <= 0 || oh <= 0) return -1;
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
-    if (!nn_available(s) || !(ow > s->in[buf].w && oh > s->in[buf].h) || (s->nobuf_w == ow && s->nobuf_h == oh)) return -1;
+    if (!nn_available(s) || !(ow > s->in[buf].w && oh > s->in[buf].h) || (nobuf(s, ow, oh) && !ring_has(s, ow, oh))) return -1;
     if (nn_capture(s->nn, s->in[buf].tex, s->in[buf].w, s->in[buf].h, snap, s->vbo) != 0) return -1;
     nn_aa(s, snap, ow);
     if (getenv("APKLAYER_SHARPEN_DUMP") && getenv("APKLAYER_SHARPEN_DUMP_SEQ")) {  /* a test aid: once the file <dir>/go exists, the next N captures one after the other (seq-NNNN.ppm), to measure shimmer on real content */
@@ -717,7 +791,21 @@ static int render_snap_impl(struct sharpen *s, int snap, int ow, int oh, float s
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
     glDisable(GL_BLEND);
-    return neural_frame(s, snap, &s->out[k], k, ow, oh, sharp, slot);
+    struct slot *o = &s->out[k];
+    if (neural_frame(s, snap, o, k, ow, oh, sharp, slot) == 0) return 0;
+    /* the app has its buffer back by now, so this frame is only in the snapshot: SGSR 1 draws it from there (dropped, a pass that kept failing froze the window) */
+    int w, h, rc = -1;
+    if (s->fast2d_prog && nn_snap_size(s->nn, snap, &w, &h) == 0) {
+        sh_up_pass(s, GL_TEXTURE_2D, nn_snap_tex(s->nn, snap), w, h, o, ow, oh, sharp);
+        gpu_wait(s);
+        o->busy = 1;
+        o->used = ++s->tick;
+        s->last = k;
+        *slot = k;
+        rc = 0;
+    }
+    nn_failed(s);
+    return rc;
 }
 
 static void slot_trim(struct sharpen *s, int i)
@@ -750,7 +838,7 @@ static void slots_trim(struct sharpen *s, int k, int ow, int oh)
     }
 }
 
-/* the least recently used free output slot, its dmabuf made for ow x oh; -2: all are with the compositor, -1: no buffer could be made */
+/* the least recently used free output slot, its dmabuf made for ow x oh; -2: all are with the compositor (or those there are, and no more can be made), -1: no buffer could be made */
 static int pick_slot(struct sharpen *s, int ow, int oh, int *fresh)
 {
     static int said_busy;
@@ -770,222 +858,134 @@ static int pick_slot(struct sharpen *s, int ow, int oh, int *fresh)
         return -2;
     }
     struct slot *o = &s->out[k];
+    int ring = ring_has(s, ow, oh);  /* there are buffers of this size, all held: where no more can be made, the picture waits for one of them */
     *fresh = 0;
     if (!o->bo || o->w != ow || o->h != oh) {
-        if (s->nobuf_w == ow && s->nobuf_h == oh) return -1;  /* failed at this size before: not three 4-byte-per-pixel allocations again on every frame */
-        if (slot_make(s, o, ow, oh) < 0) { slot_free(s, o); s->nobuf_w = ow; s->nobuf_h = oh; fprintf(stderr, "[sharpen] no output buffer %dx%d (%d modifiers offered, gl error 0x%x)\n", ow, oh, s->accept_n, glGetError()); return -1; }
+        if (nobuf(s, ow, oh)) return ring ? -2 : -1;  /* failed at this size a moment ago: not three 4-byte-per-pixel allocations again on every frame */
+        if (slot_make(s, o, ow, oh) < 0) {
+            slot_free(s, o);
+            s->nobuf_s = s->nobuf_w != ow || s->nobuf_h != oh || s->nobuf_s <= 0 ? 2 : s->nobuf_s * 4 > 300 ? 300 : s->nobuf_s * 4;
+            s->nobuf_w = ow; s->nobuf_h = oh; s->nobuf_until = sh_now() + s->nobuf_s;
+            fprintf(stderr, "[sharpen] no output buffer %dx%d (%d modifiers offered, gl error 0x%x): tried again in %.0f s\n", ow, oh, s->accept_n, glGetError(), s->nobuf_s);
+            return ring ? -2 : -1;
+        }
+        if (s->nobuf_w == ow && s->nobuf_h == oh) s->nobuf_w = s->nobuf_h = 0;
         *fresh = 1;
-        __atomic_and_fetch(&s->trimmed, ~(1u << k), __ATOMIC_RELAXED);
+        __atomic_or_fetch(&s->trimmed, 1u << k, __ATOMIC_RELAXED);  /* a new buffer: the wl_buffer of the old one goes, also when this picture is never shown */
     }
     slots_trim(s, k, ow, oh);
     return k;
 }
 
-/* FSR 1's budget (apklayer patch): a pass that takes over FSR_BUDGET ms a frame (a weak GPU at a large output: Vega 8 iGPU, 1720x720 -> 3440x1440 under a game,
- * ~45 ms) holds the shell's main thread that long each frame and takes the GPU from the game. The cost is the passes' GPU time (timer queries), the fence's
- * wall time where they do not work; after 12 frames in a row over it the temporal pass is dropped (back after 120 frames under half the budget), after 12 more
- * the window is shown unfiltered */
-#define FSR_BUDGET 16.0  /* APKLAYER_SHARPEN_BUDGET_MS sets it, 0 turns the guard off */
-#define FSR_WARMUP 4      /* frames not counted at a new output size: output buffers, the intermediate texture and first-use shader work */
-static void fsr_size(struct sharpen *s, int ow, int oh)
+/* The filter's budget (apklayer patch): a pass that takes over FLT_BUDGET ms a frame (a weak GPU at a large output under a game) takes the GPU from the game.
+ * The cost is the pass's GPU time (timer queries), the fence's wall time where they do not work; after 12 frames in a row over it the window is shown
+ * unfiltered */
+#define FLT_BUDGET 16.0  /* APKLAYER_SHARPEN_BUDGET_MS sets it, 0 turns the guard off */
+#define FLT_WARMUP 4      /* frames not counted at a new output size: output buffers and first-use shader work */
+static void flt_size(struct sharpen *s, int ow, int oh)
 {
-    if (ow == s->fsr_ow && oh == s->fsr_oh) return;
-    s->fsr_ow = ow; s->fsr_oh = oh;  /* a new size (a resize, another render scale): measured from scratch, a window that gave up tries again */
-    s->fsr_ms = 0; s->fsr_gms = 0; s->fsr_nogpu = 0;
-    s->fsr_slow = 0;
-    s->fsr_skip = FSR_WARMUP;
-    s->fsr_notmp = 0; s->fsr_good = 0; s->fsr_back = 0;  /* the temporal pass comes back (tmpl_run makes its pictures again) */
+    if (ow == s->flt_ow && oh == s->flt_oh) return;
+    s->flt_ow = ow; s->flt_oh = oh;  /* a new size (a resize, another render scale): measured from scratch, a window that gave up tries again */
+    s->flt_ms = 0; s->flt_gms = 0; s->flt_nogpu = 0;
+    s->flt_slow = 0;
+    s->flt_skip = FLT_WARMUP;
 }
 
-static void fsr_timed(struct sharpen *s, const struct timespec *t0, int fresh, int iw, int ih, int ow, int oh)
+static void flt_timed(struct sharpen *s, const struct timespec *t0, int fresh, int iw, int ih, int ow, int oh)
 {
     static double budget = -1;
-    if (budget < 0) { const char *e = getenv("APKLAYER_SHARPEN_BUDGET_MS"); budget = e && *e ? atof(e) : FSR_BUDGET; }
+    if (budget < 0) { const char *e = getenv("APKLAYER_SHARPEN_BUDGET_MS"); budget = e && *e ? atof(e) : FLT_BUDGET; }
     if (budget <= 0) return;
-    double gus = gt_take(&s->fsr_time);  /* a frame or two old: the queries are collected without waiting */
-    if (s->fsr_skip > 0 || fresh) { if (s->fsr_skip > 0) s->fsr_skip--; return; }  /* warm-up or a newly made output buffer: not the filter's steady cost */
+    double gus = gt_take(&s->flt_time);  /* a frame or two old: the queries are collected without waiting */
+    if (s->flt_skip > 0 || fresh) { if (s->flt_skip > 0) s->flt_skip--; return; }  /* warm-up or a newly made output buffer: not the filter's steady cost */
     struct timespec t1;
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double ms = (double)(t1.tv_sec - t0->tv_sec) * 1000 + (double)(t1.tv_nsec - t0->tv_nsec) / 1e6;
-    s->fsr_ms = s->fsr_ms ? s->fsr_ms * 0.8 + ms * 0.2 : ms;
-    if (gus >= 0) { s->fsr_gms = s->fsr_gms ? s->fsr_gms * 0.8 + gus / 1000 * 0.2 : gus / 1000; s->fsr_nogpu = 0; }
-    else if (s->fsr_time.state == 1 && ++s->fsr_nogpu < 8) return;  /* the GPU time is still in flight: no decision on the wall time alone */
-    double cost = gus >= 0 ? s->fsr_gms : s->fsr_ms;  /* the GPU time where timer queries work, the fence's wall time as the fallback */
-    s->fsr_slow = cost > budget ? s->fsr_slow + 1 : 0;
-    if (s->fsr_notmp) {  /* the temporal pass is off: it comes back after 120 frames in a row under half the budget (240, 480, 960 after each return) */
-        s->fsr_good = cost < budget / 2 ? s->fsr_good + 1 : 0;
-        if (s->fsr_good >= 120 << (s->fsr_back < 3 ? s->fsr_back : 3)) {
-            static int said_back;
-            if (said_back++ < 4) fprintf(stderr, "[sharpen] the filter takes %.1f ms per frame (GPU %.1f, wall %.1f) at %dx%d -> %dx%d: the temporal pass is on again\n", cost, s->fsr_gms, s->fsr_ms, iw, ih, ow, oh);
-            s->fsr_notmp = 0; s->fsr_good = 0; s->fsr_slow = 0; s->fsr_back++;
-        }
-    }
-    if (s->fsr_slow < 12) return;
-    int tmp = s->tmpl && !s->fsr_notmp && !(s->fast && s->fast_prog) && iw <= ow && ih <= oh;  /* the temporal pass ran on these frames (render_impl; never with render-filter fast) */
-    fprintf(stderr, "[sharpen] the filter takes %.1f ms per frame at %dx%d -> %dx%d (GPU %.1f ms%s, wall %.1f ms, budget %.1f): %s\n", cost, iw, ih, ow, oh, s->fsr_gms,
-            s->fsr_time.state == 1 ? "" : ": no timer queries", s->fsr_ms, budget, tmp ? "the temporal pass is dropped" : "the window is shown unfiltered");
-    if (!tmp) return;  /* fsr_slow stays at 12: render_impl and sharpen_gave_up stop the filter for this size */
-    s->fsr_notmp = 1;  /* render_impl frees its pictures (the context current there) */
-    s->fsr_slow = 0; s->fsr_good = 0; s->fsr_nogpu = 0;
-    s->fsr_ms = 0; s->fsr_gms = 0; s->fsr_skip = FSR_WARMUP;  /* measured afresh without it */
+    s->flt_ms = s->flt_ms ? s->flt_ms * 0.8 + ms * 0.2 : ms;
+    if (gus >= 0) { s->flt_gms = s->flt_gms ? s->flt_gms * 0.8 + gus / 1000 * 0.2 : gus / 1000; s->flt_nogpu = 0; }
+    else if (s->flt_time.state == 1 && ++s->flt_nogpu < 8) return;  /* the GPU time is still in flight: no decision on the wall time alone */
+    double cost = gus >= 0 ? s->flt_gms : s->flt_ms;  /* the GPU time where timer queries work, the fence's wall time as the fallback */
+    s->flt_slow = cost > budget ? s->flt_slow + 1 : 0;
+    if (s->flt_slow < 12) return;  /* it stays at 12: render_impl and sharpen_gave_up stop the filter for this size */
+    fprintf(stderr, "[sharpen] the filter takes %.1f ms per frame at %dx%d -> %dx%d (GPU %.1f ms%s, wall %.1f ms, budget %.1f): the window is shown unfiltered\n", cost, iw, ih, ow, oh, s->flt_gms,
+            s->flt_time.state == 1 ? "" : ": no timer queries", s->flt_ms, budget);
 }
 
 int sharpen_gave_up(struct sharpen *s, int ow, int oh)
 {
-    return s && ((s->fsr_slow >= 12 && s->fsr_ow == ow && s->fsr_oh == oh) || (s->nobuf_w == ow && s->nobuf_h == oh));
+    return s && ((s->flt_slow >= 12 && s->flt_ow == ow && s->flt_oh == oh) || (nobuf(s, ow, oh) && !ring_has(s, ow, oh)));
 }
 
 static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpness, int *slot, int *fresh)
 {
-    static int said_in, said_busy;
-    (void)said_busy;
+    static int said_in;
     if (!s || !s->ready || buf < 0 || buf >= BUFS || !s->in[buf].image || ow <= 0 || oh <= 0) {
         if (!said_in++) fprintf(stderr, "[sharpen] nothing to draw: buffer %d %s\n", buf, s && buf >= 0 && buf < BUFS && s->in[buf].image ? "ok" : "not imported");
         return -1;
     }
-    fsr_size(s, ow, oh);
-    if (s->fsr_slow >= 12) return -1;
+    flt_size(s, ow, oh);
+    if (s->flt_slow >= 12) return -1;
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
-    if (s->fsr_notmp == 1) { tmpl_drop(s->tmpl); s->fsr_notmp = 2; }  /* the budget guard's first step (fsr_timed) */
+    int iw = s->in[buf].w, ih = s->in[buf].h;
+    int shrink = iw > ow || ih > oh;  /* render scale above 100 */
+    int neural = ow > iw && oh > ih && nn_available(s);
+    if (shrink ? !s->down_prog : !neural && !s->fast_prog) return -1;  /* its shader does not build */
     int k = pick_slot(s, ow, oh, fresh);
     if (k < 0) return k;
     struct slot *o = &s->out[k];
-    int shrink = s->down_prog && (s->in[buf].w > ow || s->in[buf].h > oh);  /* render scale above 100: one pass, no EASU */
-    if (!shrink && s->fast && s->fast_prog) {  /* render-filter fast (sharpen_fast.h): one pass into the output, nothing else */
-        struct timespec ft0;
-        clock_gettime(CLOCK_MONOTONIC, &ft0);
-        gt_begin(&s->fsr_time);
-        gm_mark(&s->passes, "start");
-        glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
-        glViewport(0, 0, ow, oh);
-        glDisable(GL_BLEND);
-        sh_discard(s);
-        glActiveTexture(GL_TEXTURE0);
-        GLuint fp = sh_fast_bind(s, buf);
-        glUseProgram(fp);
-        glUniform1i(glGetUniformLocation(fp, "tex"), 0);
-        glUniform2f(glGetUniformLocation(fp, "src"), (float)s->in[buf].w, (float)s->in[buf].h);
-        glUniform1f(glGetUniformLocation(fp, "sharp"), sh_sgsr_sharpness(sharpness));
-        glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        gm_mark(&s->passes, "fast");
-        gt_end(&s->fsr_time);
-        gm_frame(&s->passes);
-        gpu_end(s);
-        if (s->fence >= 0) { s->pend_timed = 1; s->pend_t0 = ft0; s->pend_fresh = *fresh; s->pend_iw = s->in[buf].w; s->pend_ih = s->in[buf].h; s->pend_ow = ow; s->pend_oh = oh; }
-        else fsr_timed(s, &ft0, *fresh, s->in[buf].w, s->in[buf].h, ow, oh);
-        o->busy = 1;
-        o->used = ++s->tick;
-        s->last = k;
-        *slot = k;
-        return 0;
-    }
-    if (!shrink) mid_ensure(s, ow, oh);
     glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
     glDisable(GL_BLEND);
-    int up = ow > s->in[buf].w && oh > s->in[buf].h;  /* an upscale: SMAA / CMAA2 run on the app's buffer before EASU */
-    struct timespec ft0;
-    clock_gettime(CLOCK_MONOTONIC, &ft0);
-    nn_available(s);
-    if (s->nn && s->nn_want && up && s->nn_slow < 12) {
-        if (nn_capture(s->nn, s->in[buf].tex, s->in[buf].w, s->in[buf].h, 0, s->vbo) == 0 && (nn_aa(s, 0, ow), 1) && neural_frame(s, 0, o, k, ow, oh, sharpness, slot) == 0) return 0;
-        static int said_nn;
-        if (!said_nn++) fprintf(stderr, "[sharpen] the neural pass failed (gl error 0x%x): FSR 1 runs\n", glGetError());
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (neural) {
+        if (nn_capture(s->nn, s->in[buf].tex, iw, ih, 0, s->vbo) == 0 && (nn_aa(s, 0, ow), 1) && neural_frame(s, 0, o, k, ow, oh, sharpness, slot) == 0) return 0;
+        nn_failed(s);
+        if (!s->fast_prog) return -1;
     }
-    int aa = s->aa_off ? 0 : s->cmaa && !s->aa_smaa ? 2 : s->smaa ? 1 : 0;
-    static int said_aa, said_cmaa;
-    if (!s->aa_off && !s->cmaa && s->smaa && !said_cmaa++) fprintf(stderr, "[sharpen] CMAA2 needs OpenGL ES 3.1 compute, not available here: SMAA ultra runs\n");
-    if (!s->aa_off && !s->smaa && !said_aa++) fprintf(stderr, "[sharpen] SMAA unavailable on this GPU: no anti-aliasing\n");
-    GLuint dst = aa && shrink ? rt_ensure(&s->t0, ow, oh) : o->fbo;  /* t0: only a shrunk picture waits there for its anti-aliasing (an upscale is anti-aliased before EASU) */
-    if (!dst) { aa = 0; dst = o->fbo; }
-    if (shrink) {  /* the larger picture is shrunk with the Lanczos 2 area filter, one pass straight into dst */
+    if (shrink) {  /* the larger picture is shrunk with the Lanczos 2 area filter, then anti-aliased */
+        int aa = s->aa_off ? 0 : s->cmaa && !s->aa_smaa ? 2 : s->smaa ? 1 : 0;
+        static int said_aa, said_cmaa;
+        if (!s->aa_off && !s->cmaa && s->smaa && !said_cmaa++) fprintf(stderr, "[sharpen] CMAA2 needs OpenGL ES 3.1 compute, not available here: SMAA ultra runs\n");
+        if (!s->aa_off && !s->smaa && !said_aa++) fprintf(stderr, "[sharpen] SMAA unavailable on this GPU: no anti-aliasing\n");
+        GLuint dst = aa ? rt_ensure(&s->t0, ow, oh) : o->fbo;  /* t0: the shrunk picture waits there for its anti-aliasing */
+        if (!dst) { aa = 0; dst = o->fbo; }
         glBindFramebuffer(GL_FRAMEBUFFER, dst);
         glViewport(0, 0, ow, oh);
         glUseProgram(s->down_prog);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, s->in[buf].tex);
         glUniform1i(glGetUniformLocation(s->down_prog, "tex"), 0);
-        glUniform2f(glGetUniformLocation(s->down_prog, "src"), (float)s->in[buf].w, (float)s->in[buf].h);
-        glUniform2f(glGetUniformLocation(s->down_prog, "scl"), (float)ow / (float)s->in[buf].w, (float)oh / (float)s->in[buf].h);
+        glUniform2f(glGetUniformLocation(s->down_prog, "src"), (float)iw, (float)ih);
+        glUniform2f(glGetUniformLocation(s->down_prog, "scl"), (float)ow / (float)iw, (float)oh / (float)ih);
         glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
         draw();
-        if (aa) post_run(s, o->fbo, ow, oh, (float)ow / (float)s->in[buf].w, aa);
+        if (aa) post_run(s, o->fbo, ow, oh, (float)ow / (float)iw, aa);
         gpu_end(s);
-        o->busy = 1;
-        o->used = ++s->tick;
-        s->last = k;
-        *slot = k;
-        return 0;
-    }
-    /* CMAA2 / SMAA before FSR 1 (AMD: anti-alias the source, then upscale): on the app's buffer when it is smaller than the output (EASU then reads the result),
-     * else on the shrunk picture before RCAS */
-    gt_begin(&s->fsr_time);  /* the GPU time of the FSR passes, for the budget guard (fsr_timed) */
-    gm_mark(&s->passes, "start");
-    int inl = aa, aa4 = aa, pre = 0;
-    GLuint e_tex = s->in[buf].tex, e_prog = s->up_prog;
-    GLenum e_tgt = GL_TEXTURE_EXTERNAL_OES;
-    if (inl) {
-        aa = 0;
-        dst = o->fbo;
-        if (up && rt_ensure(&s->sm_src, s->in[buf].w, s->in[buf].h) && aa_run(s, 1, s->in[buf].tex, s->in[buf].w, s->in[buf].h, aa4, (float)ow / (float)s->in[buf].w, s->sm_src.fbo) == 0) {
-            e_tex = s->sm_src.tex; e_prog = s->up2d_prog; e_tgt = GL_TEXTURE_2D; inl = 0; pre = 1;
-        }
-    }
-    gm_mark(&s->passes, "aa");  /* APKLAYER_SHARPEN_PASSTIME: the passes one by one */
-    /* pass 1: the app's buffer, resampled to the output size */
-    glBindFramebuffer(GL_FRAMEBUFFER, s->mid_fbo);
-    glViewport(0, 0, ow, oh);
-    glUseProgram(e_prog);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(e_tgt, e_tex);
-    glUniform1i(glGetUniformLocation(e_prog, "tex"), 0);
-    glUniform2f(glGetUniformLocation(e_prog, "src"), (float)s->in[buf].w, (float)s->in[buf].h);
-    glUniform1f(glGetUniformLocation(e_prog, "down"), !pre && s->in[buf].w > ow ? (float)s->in[buf].w / (float)ow : 0.0f);
-    glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
-    gm_mark(&s->passes, "easu");
-    GLuint cas_in = s->mid_tex;
-    if (inl) {
-        glBindTexture(GL_TEXTURE_2D, s->mid_tex);  /* SMAA's blending reads with the bilinear filter */
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        if (rt_ensure(&s->sm_src, ow, oh) && aa_run(s, 0, s->mid_tex, ow, oh, aa4, 1.0f, s->sm_src.fbo) == 0) cas_in = s->sm_src.tex;
-        glBindTexture(GL_TEXTURE_2D, s->mid_tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    }
-    /* pass 2: sharpened into the output dmabuf, or (fused) inside the temporal pass's first pass, which writes the output itself */
-    float cs = sharpness < 0 ? 0 : sharpness > 1 ? 1 : sharpness;
-    int tmp = !s->fsr_notmp && s->in[buf].w <= ow && s->in[buf].h <= oh;  /* off under the budget guard's first step; no temporal pass on a downscale: the area filter is stable by itself and the history would only blur it (tests/vm/shimmer.py, 150 %) */
-    if (tmp && !aa && tmpl_run(s->tmpl, rt_ensure, s->vbo, o->tex, o->fbo, ow, oh, s->in[buf].tex, s->in[buf].w, s->in[buf].h, sharpness, cas_in, cs) == 0) {
-        gm_mark(&s->passes, "rcas+temporal");
-    } else {
-        glBindFramebuffer(GL_FRAMEBUFFER, dst);
+    } else {  /* SGSR 1 (sharpen_fast.h): one pass into the output, nothing else */
+        struct timespec ft0;
+        clock_gettime(CLOCK_MONOTONIC, &ft0);
+        gt_begin(&s->flt_time);
+        gm_mark(&s->passes, "start");  /* APKLAYER_SHARPEN_PASSTIME */
+        glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
         glViewport(0, 0, ow, oh);
-        glUseProgram(s->cas_prog);
+        sh_discard(s);
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, cas_in);
-        glUniform1i(glGetUniformLocation(s->cas_prog, "tex"), 0);
-        glUniform2f(glGetUniformLocation(s->cas_prog, "px"), 1.0f / (float)ow, 1.0f / (float)oh);
-        glUniform1f(glGetUniformLocation(s->cas_prog, "sharp"), cs);
-        draw();
-        gm_mark(&s->passes, "rcas");
-        if (aa) post_run(s, o->fbo, ow, oh, (float)ow / (float)s->in[buf].w, aa);
-        if (tmp) tmpl_run(s->tmpl, rt_ensure, s->vbo, o->tex, o->fbo, ow, oh, s->in[buf].tex, s->in[buf].w, s->in[buf].h, sharpness, 0, 0.0f);
-        gm_mark(&s->passes, "temporal");
+        GLuint fp = sh_fast_bind(s, buf);
+        glUseProgram(fp);
+        glUniform1i(glGetUniformLocation(fp, "tex"), 0);
+        glUniform2f(glGetUniformLocation(fp, "src"), (float)iw, (float)ih);
+        glUniform1f(glGetUniformLocation(fp, "sharp"), sh_sgsr_sharpness(sharpness));
+        glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        gm_mark(&s->passes, "sgsr1");
+        gt_end(&s->flt_time);
+        gm_frame(&s->passes);
+        gpu_end(s);  /* the compositor reads the dmabuf next: no explicit sync here (async: the window commits when the fence signals) */
+        if (s->fence >= 0) { s->pend_timed = 1; s->pend_t0 = ft0; s->pend_fresh = *fresh; s->pend_iw = iw; s->pend_ih = ih; s->pend_ow = ow; s->pend_oh = oh; }
+        else flt_timed(s, &ft0, *fresh, iw, ih, ow, oh);
     }
-    gt_end(&s->fsr_time);
-    gm_frame(&s->passes);
-    gpu_end(s);  /* the compositor reads the dmabuf next: no explicit sync here (async: the window commits when the fence signals) */
-    if (s->fence >= 0) { s->pend_timed = 1; s->pend_t0 = ft0; s->pend_fresh = *fresh; s->pend_iw = s->in[buf].w; s->pend_ih = s->in[buf].h; s->pend_ow = ow; s->pend_oh = oh; }
-    else fsr_timed(s, &ft0, *fresh, s->in[buf].w, s->in[buf].h, ow, oh);
     o->busy = 1;
     o->used = ++s->tick;
     s->last = k;
@@ -1029,8 +1029,9 @@ static int readback_impl(struct sharpen *s, int slot, void *rgba)
 /* the helpers sharpen_fg.c uses (sharpen_int.h) */
 GLuint sh_program(const char *fs) { return program(fs); }
 GLuint sh_program_2d(const char *fs) { return program_2d(fs); }
+GLuint sh_program_start(const char *fs) { return program_start(fs); }
+GLuint sh_program_start_2d(const char *fs) { return program_by(program_start, fs, 0, 1); }
 GLuint sh_rt_ensure(struct rt *r, int w, int h) { return rt_ensure(r, w, h); }
-GLuint sh_mid_ensure(struct sharpen *s, int ow, int oh) { return mid_ensure(s, ow, oh); }
 int sh_pick_slot(struct sharpen *s, int ow, int oh, int *fresh) { return pick_slot(s, ow, oh, fresh); }
 int sh_slot_make(struct sharpen *s, struct slot *o, int w, int h) { return slot_make(s, o, w, h); }
 void sh_slot_free(struct sharpen *s, struct slot *o) { slot_free(s, o); }
@@ -1081,9 +1082,9 @@ int sharpen_render_async(struct sharpen *s, int buf, int ow, int oh, float sharp
 
 void sharpen_render_done(struct sharpen *s)
 {
-    if (!s) return;
+    if (!s || !s->pend_timed) return;  /* nothing to measure: never wait for the neural pass here, which holds the lock for its whole run (pend_timed is this thread's) */
     pthread_mutex_lock(&s->lock);
-    if (s->pend_timed) { s->pend_timed = 0; fsr_timed(s, &s->pend_t0, s->pend_fresh, s->pend_iw, s->pend_ih, s->pend_ow, s->pend_oh); }
+    if (s->pend_timed) { s->pend_timed = 0; flt_timed(s, &s->pend_t0, s->pend_fresh, s->pend_iw, s->pend_ih, s->pend_ow, s->pend_oh); }
     pthread_mutex_unlock(&s->lock);
 }
 
@@ -1140,7 +1141,6 @@ void sharpen_close(struct sharpen *s)
     free(s->flow);  /* its GL objects went with the context */
     cmaa_free(s->cmaa);
     nn_free(s->nn);
-    tmpl_free(s->tmpl);
     tmpl_free(s->tmpl_nn);
     free(s);
 }
