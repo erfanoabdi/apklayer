@@ -62,7 +62,7 @@ Linux host SHA-256:
 
 ## aarch64 (Linux host and arm64 Android guest)
 
-Same revision and patches (`patches/apply angle <checkout>` applied all eight cleanly; the arm64 set in the prebuilts branch predates patch 0008 and must be rebuilt to carry the ReBAR change). Google ships no Linux arm64 clang or gn, so the build runs on an x86_64 Linux machine and cross-compiles with Chromium's clang and the Debian bullseye arm64 sysroot (`python3 build/linux/sysroot_scripts/install-sysroot.py --arch=arm64`); `gclient sync --no-history` with `target_os = ["android"]`. Use the checkout's own `third_party/ninja/ninja` (1.12; Ubuntu 22.04's 1.11 cannot read the generated files) and `buildtools/linux64/gn gen`.
+Same revision and patches (all eight; rebuilt 2026-12-24 with patch 0008, the ReBAR change. The arm64 set in the prebuilts branch is still the one before it: its `libGLESv2_angle.so` is `e3b49cf7...`, the other two are the same files). Google ships no Linux arm64 clang or gn, so the build runs on an x86_64 Linux machine and cross-compiles with Chromium's clang and the Debian bullseye arm64 sysroot (`python3 build/linux/sysroot_scripts/install-sysroot.py --arch=arm64`); `gclient sync --no-history` with `target_os = ["android"]`. Use the checkout's own `third_party/ninja/ninja` (1.12; Ubuntu 22.04's 1.11 cannot read the generated files) and `buildtools/linux64/gn gen`.
 
 | Output directory | Additional GN arguments (plus the common ones above) | Ninja targets |
 |---|---|---|
@@ -74,10 +74,12 @@ Build time on a 17-core x86_64 VM: LinuxHost 912 s (4139 steps), Android64 279 s
 | ABI | Library | SHA-256 |
 |---|---|---|
 | aarch64 host | `libEGL_angle.so` (493200 B) | `b5a33d48820b3751685c7f39914482a73828d580961e63f7b03f1533859692a5` |
-| aarch64 host | `libGLESv2_angle.so` (22287032 B) | `cdb095c33bb7ef6bc5686d588fce2ea6235f52d639a8f073c8eb3cd3a0cb76ec` |
+| aarch64 host | `libGLESv2_angle.so` (22287624 B) | `36c9f0d427f2b11b2a3a3341c1d5328f3f8b6272ec21ba5ca41c701041ac6b32` |
 | arm64 Android | `libEGL_angle.so` (311856 B) | `7308fc76e0aede088a884d5534f404a03b72007de9721c561498b56dcf74d9e7` |
 | arm64 Android | `libGLESv1_CM_angle.so` (299792 B) | `36250a5be21ba813f58438107542108a3df9b1e7dc4ebb1db4c4b4e0a8617646` |
-| arm64 Android | `libGLESv2_angle.so` (6587592 B) | `e3b49cf723ffb709d6116fb80e0eafded83e9e4656ace8135aae941343b3529f` |
+| arm64 Android | `libGLESv2_angle.so` (6588184 B) | `ac7b607354b5091eda7f7c9c4ee37f31b986bebd2f2cc6a952693889f19a3cac` |
+
+The 2026-12-24 `libGLESv2_angle.so` files have not run on a device yet; the checks below were made with the set before patch 0008.
 
 Verified 2026-11-21 (`APKLAYER_GLES_ANGLE=on`, JDK 25, prebuilts 99acf395): Parallels (virgl) and UTM (virgl, Venus present but not used for presentation): groups gpu, gpu-window, gles1, window-formats, vulkan pass on ANGLE's OpenGL ES backend (`GL_RENDERER "ANGLE (Mesa, virgl, ...)"`). On a Venus host (UTM) the apps' ANGLE runs on its Vulkan backend (swapchain memory allocated by Venus, Driver.cpp) while SurfaceFlinger and the buffer transfers stay on the native EGL: the Linux ANGLE compositor (Vulkan) aborts on the virgl buffers the allocator makes. Verified 2026-11-21 on UTM: gpu-smoke, gpu-window, window-formats, gles1, vulkan with `APKLAYER_GLES_ANGLE=on`. The Linux host ANGLE on Vulkan (compositor path) is still unverified on a real aarch64 desktop GPU.
 
