@@ -983,6 +983,10 @@ public final class Translator {
             locals = Locals.allocate(types, norm, code.registersSize(), argSlotCount());
             lastNorm = norm;
             allTries = tries;
+            // apklayer patch: translateOnce answers this by narrowing the catch-all too
+            if (catchAllWide && MethodSplitter.handlerReadsUnset(norm, types, tries, locals)) {
+                throw new TranslationException("a catch-all handler reads a reference its whole range leaves unset");
+            }
             if (ConstReadingElision.armed()) {
                 deadConstReadings = ConstReadingElision.plan(norm, types, tries,
                         branchTargets(tries), elisionBarriers(), decoded,
