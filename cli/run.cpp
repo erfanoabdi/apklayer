@@ -138,6 +138,8 @@ std::vector<std::string> packageJvmArgs(const Layout& l, const Instance& inst, c
     if (!sandboxOn()) { reclaim(data); reclaim(join(inst.dataDir, "system/users")); }  // the sandbox ran it as the app's own uid; without it the app runs as the user
     std::vector<std::string> a = {"-Dapklayer.data=" + data, "-Dapklayer.package=" + package, "-Dapklayer.uid=" + property(join(dir, "info.properties"), "uid"),
                                   "-Dapklayer.libdir=" + join(dir, "lib")};
+    // the display's density (cli/stack.cpp wrote it), which an app may read or copy before its window is configured (HostConfiguration.initialQualifiers)
+    if (std::string density = property(join(inst.root, "display.prop"), "ro.sf.lcd_density"); !density.empty()) a.push_back("-Dapklayer.density=" + density);
     if (property(join(dir, "info.properties"), "system") == "true") a.push_back("-Dapklayer.system=true");  // ApplicationInfo.FLAG_SYSTEM of its own package
     if (std::string route = property(join(dir, "info.properties"), "nativeRoute"); route.rfind("bridge-", 0) == 0)
         a.push_back("-Dapklayer.nativebridge=" + route.substr(7));  // its libraries load through the native bridge (NativeLoader)
