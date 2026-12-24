@@ -7,13 +7,22 @@
 
 struct zwp_linux_dmabuf_v1 *dmabuf_mgr;
 
+/* Buffer buf goes back to the app: once for each frame it sent. A size change gives every old buffer back, also those the app has already: it may have drawn the
+ * next frame into one and sent it, and took this release for that frame's (the buffer on screen was drawn into) */
+void window_dmabuf_release(struct window *w, int buf)
+{
+    if (buf < 0 || buf >= DBUF_MAX || !(w->dbuf_held & 1u << buf)) return;
+    w->dbuf_held &= ~(1u << buf);
+    send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+}
+
 static void dbuf_release(void *data, struct wl_buffer *b)
 {
     struct window *w = data;
     for (int i = 0; i < DBUF_MAX; i++)
         if (w->dbufs[i] == b) {
             if (w->plain_buf == i) w->plain_buf = -1;  /* no longer on screen as it is */
-            if (!fgwin_holds(w, i)) send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, i }, 2);
+            if (!fgwin_holds(w, i)) window_dmabuf_release(w, i);
         }
 }
 static const struct wl_buffer_listener dbuf_listener = { dbuf_release };
@@ -43,6 +52,7 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
                 buf, m[3], m[4], nfds, (uint32_t)m[7], (uint32_t)m[6]);
     }
     if (buf < 0 || buf >= DBUF_MAX) return;
+    w->dbuf_held |= 1u << buf;
     sharpen_win_new_frame(w, buf);  /* the render filter gives back the buffers it has drawn */
     if (nfds > 0) {
         if (!dmabuf_mgr) {  /* dmabuf_shm.c: the frames are copied */
@@ -69,7 +79,7 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
                 wl_buffer_destroy(w->dbufs[buf]);
                 w->dbufs[buf] = NULL;
             }
-            send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+            window_dmabuf_release(w, buf);
             return;
         }
         for (int i = 0; i < nfds; i++)
@@ -86,7 +96,7 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
                 fgwin_forget(w, i);
                 wl_buffer_destroy(w->dbufs[i]);
                 w->dbufs[i] = NULL;
-                send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, i }, 2);
+                window_dmabuf_release(w, i);
             }
             w->w = m[3]; w->h = m[4]; if (w->configured) window_layout(w);
         }
@@ -97,13 +107,13 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
     }
     if (!w->dbufs[buf] && !(w->dshm && !dmabuf_mgr)) {
         /* an index the shell cannot show (its import was refused, or it was given back at a resize): the producer still holds this frame until a release */
-        if (dmabuf_mgr) send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+        if (dmabuf_mgr) window_dmabuf_release(w, buf);
         return;
     }
 pending:
     if (!w->configured) {  // the first configure has not been acknowledged yet: show it from there
         if (w->pending_dbuf >= 0 && w->pending_dbuf != buf)
-            send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, w->pending_dbuf }, 2);
+            window_dmabuf_release(w, w->pending_dbuf);
         w->pending_dbuf = buf;
         memcpy(w->pending_ddamage, m + 16, sizeof w->pending_ddamage);
         return;

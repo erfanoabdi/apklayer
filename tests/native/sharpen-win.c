@@ -62,6 +62,7 @@ void perf_filter(double t0) { (void)t0; }
 int window_scale(const struct window *w) { (void)w; return 100; }
 void window_output_px(const struct window *w, int lw, int lh, int *ow, int *oh) { (void)w; (void)lw; (void)lh; *ow = out_w; *oh = out_h; }
 void vsync_buffer_commit(struct window *w) { (void)w; }
+void window_dmabuf_release(struct window *w, int buf) { (void)w; (void)buf; }
 void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage) { (void)w; (void)buf; (void)damage; }
 void window_dmabuf_show(struct window *w, int buf, const int32_t *damage) { (void)damage; sharpen_win_show(w, buf); }
 int fgwin_want(const struct window *w) { (void)w; return 0; }
