@@ -1,5 +1,5 @@
 ## 2026-12-24: current WhatsApp starts (UTM)
-- WhatsApp 2.27.1.71 crashed at start twice in converted code. dex2jvm: large fill-array-data tables go into helper methods (X/08m.A02 was 119 KB of element stores); a kept forwarding constructor whose parent's does real work no longer blocks the constructor repoint (X/ZPB, VerifyError). Welcome screen reached on UTM. Check: tests/tools/dex2jvm-fill.sh; group dex2jvm passes.
+- WhatsApp 2.27.1.71 crashed at start twice in converted code. dex2jvm: large fill-array-data tables go into helper methods (X/08m.A02 was 119 KB of element stores); a kept forwarding constructor whose parent's does real work no longer blocks the constructor repoint (X/ZPB, VerifyError). Welcome screen reached on UTM. Check: tests/tools/dex2jvm-fill.sh; group dex2jvm passes. kConverterAbi 13: installed apps are reconverted after the update.
 
 ## 2026-12-24: Apps open maximized on PCs and tablets (owner)
 - `window-open` has a new value and default, `auto`: maximized on an x86 PC and on a device with a touchscreen, the app's own size on other ARM computers. A phone's windows are in the mobile style, maximized as before; dialogs keep their size. A value set by the user stays. In the manager: Properties > Window, "Automatic".
