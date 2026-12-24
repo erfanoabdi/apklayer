@@ -9,7 +9,7 @@
 
 Columns, means over the seeds: holds and jumps a 10 s and judder (fgsim.c's head; with x2 a refresh without a new picture is a hold and the next step a jump, by design); uns = "unsteady", how far
 the content on screen lies off an even motion, rms ms (holds, jumps and too few pictures all raise it, so drawing less does not hide a stutter); latency p50 and p95, ms;
-new pictures a second; the game's fps. From the second simulator on, + or - after a figure: better or worse than the first one's, on the same seeds, by more than twice the
+new pictures a second; the game's fps; ready: refreshes a 10 s that showed an older picture although one due by then was drawn a ms before. From the second simulator on, + or - after a figure: better or worse than the first one's, on the same seeds, by more than twice the
 standard error of the difference and more than noise (NOISE below).
 
 A group's figure, lower is better: the geometric mean over its cases of
@@ -21,8 +21,8 @@ import argparse, concurrent.futures, glob, json, math, os, re, subprocess, sys, 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROTO = ["stable/xdg-shell/xdg-shell", "staging/cursor-shape/cursor-shape-v1", "stable/linux-dmabuf/linux-dmabuf-v1", "stable/viewporter/viewporter",
          "staging/fractional-scale/fractional-scale-v1"]
-COLS = ["holds", "jumps", "judder", "uns", "p50", "p95", "pics", "game"]
-NOISE = dict(holds=1, jumps=1, judder=0.01, uns=0.1, p50=0.5, p95=0.5, pics=0.3, game=0.2)
+COLS = ["holds", "jumps", "judder", "uns", "p50", "p95", "pics", "game", "ready"]
+NOISE = dict(holds=1, jumps=1, judder=0.01, uns=0.1, p50=0.5, p95=0.5, pics=0.3, game=0.2, ready=1)
 MORE = {"pics", "game"}  # more is better
 
 def cases():
@@ -72,9 +72,9 @@ def run(job):
     env.update(APKLAYER_FRAMEGEN_DEBUG="0", SIM_SEED=str(seed), SIM_SECS=str(secs), **dict(x.split("=", 1) for x in var.split() + extra))
     r = subprocess.run([exe], env=env, capture_output=True, text=True)
     m = re.search(r"holds ([\d.]+)/10s, jumps ([\d.]+)/10s, judder ([\d.]+), latency p50 ([\d.]+) ms p95 ([\d.]+)", r.stdout)
-    g = re.search(r"game: ([\d.]+) fps, new pictures ([\d.]+)/s, unsteady ([\d.]+)", r.stdout)
+    g = re.search(r"game: ([\d.]+) fps, new pictures ([\d.]+)/s, unsteady ([\d.]+).* held although ready ([\d.]+)", r.stdout)
     if r.returncode or not m or not g: return f"{var} SIM_SEED={seed}: exit {r.returncode}\n{r.stdout}{r.stderr}"
-    return dict(zip(COLS, map(float, (m[1], m[2], m[3], g[3], m[4], m[5], g[2], g[1]))))
+    return dict(zip(COLS, map(float, (m[1], m[2], m[3], g[3], m[4], m[5], g[2], g[1], g[4]))))
 
 def mean(v): return sum(v) / len(v)
 
