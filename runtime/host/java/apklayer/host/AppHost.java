@@ -102,7 +102,7 @@ public final class AppHost implements Runnable {
 
         Display display = app.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
         int width = display.getWidth(), height = display.getHeight();
-        float density = app.getResources().getDisplayMetrics().density;
+        float density = HostConfiguration.global().getDisplayMetrics().density;
         logicalW = Math.round(width / density);
         logicalH = Math.round(height / density);
         logicalScale = Math.round(density * 100);
@@ -495,7 +495,7 @@ public final class AppHost implements Runnable {
             if (c.get() != a) continue;
             ActivityController<? extends Activity> top = stack.peek();
             if (host.task.stopped.contains(a)) return;  // a stopped activity is relaunched at its restart: not modelled
-            android.content.res.Resources res = org.robolectric.RuntimeEnvironment.getApplication().getResources();
+            android.content.res.Resources res = HostConfiguration.global();
             c.configurationChange(new android.content.res.Configuration(res.getConfiguration()), res.getDisplayMetrics(), ~android.content.pm.ActivityInfo.CONFIG_WINDOW_CONFIGURATION);
             c.get().setRequestedOrientation(a.getRequestedOrientation());
             host.task.recreated(a, c.get());

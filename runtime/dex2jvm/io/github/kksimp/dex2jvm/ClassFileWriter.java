@@ -606,6 +606,10 @@ public final class ClassFileWriter {
         return f;
     }
 
+    boolean hasMethod(String name, String desc) {
+        return methods.stream().anyMatch(m -> m.name.equals(name) && m.desc.equals(desc));
+    }
+
     public MethodWriter addMethod(int methodAccess, String name, String desc) {
         MethodWriter m = new MethodWriter(this, methodAccess, name, desc);
         methods.add(m);

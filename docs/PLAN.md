@@ -18,11 +18,13 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Vendor codec service can deadlock and needs a reboot.
 - `APKLAYER_AOT=off` crashes in libjvm.
 - Stack start once failed: "cannot open the display".
+- Scrolling is still less smooth than UBports and Waydroid: a third of frames are late on 120 Hz, first response about 75 ms.
 
 ## Bugs
 - UTM: the `webview` test group fails.
 - Settings: App info's buttons untested.
 - A screen another app opens keeps its own window: Back does not return to the caller (Settings search results).
+- Converting a large app takes ~4 GB of memory (WhatsApp); the Droidian phone stopped responding doing it.
 - An instance's first start: an app can read device_provisioned as 0 (Settings writes it itself; cause unknown).
 - Droidian: with the screen off, the power saver freezes apklayer, so setup or an app install stalls until it wakes.
 - Drag and drop: no hover feedback, no app to desktop.

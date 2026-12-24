@@ -85,8 +85,14 @@ final class HostConfiguration {
         if (deviceLocked) users.add(android.os.UserHandle.myUserId()); else users.remove(android.os.UserHandle.myUserId());
     }
 
+    /**
+     * The process's configuration and metrics, ActivityThread's: never the application's Resources, which keep what the app overrode them with
+     * (a context made from a copy of the whole configuration, likely for a locale, keeps that size and density).
+     */
+    static android.content.res.Resources global() { return android.content.res.Resources.getSystem(); }
+
     private static int apply(Bundle next) {
-        Configuration before = new Configuration(RuntimeEnvironment.getApplication().getResources().getConfiguration());
+        Configuration before = new Configuration(global().getConfiguration());
         settings = next == null ? new Bundle() : next;
         apply();
         String tz = settings.getString("timezone");
@@ -126,7 +132,7 @@ final class HostConfiguration {
             } catch (ReflectiveOperationException | RuntimeException e) { System.out.println("[apklayer] UiModeManager contrast not set: " + e); }
         }
         if (modes != null) org.robolectric.Shadows.shadowOf(modes).setCurrentModeType(car() ? Configuration.UI_MODE_TYPE_CAR : Configuration.UI_MODE_TYPE_NORMAL);
-        int changes = before.diff(RuntimeEnvironment.getApplication().getResources().getConfiguration()) & SETTINGS_CHANGES;
+        int changes = before.diff(global().getConfiguration()) & SETTINGS_CHANGES;
         if (HostPalette.update(settings.containsKey("accent") ? settings.getInt("accent") : null, Boolean.TRUE.equals(night), settings.getFloat("contrast", 0f)))
             changes |= android.content.pm.ActivityInfo.CONFIG_ASSETS_PATHS;  // a new overlay on a device: no activity handles it itself
         System.out.println("[apklayer] host settings " + settings.keySet().stream().sorted().map(k -> k + "=" + settings.get(k)).toList() + (changes != 0 ? " changes=0x" + Integer.toHexString(changes) : ""));
@@ -180,20 +186,21 @@ final class HostConfiguration {
         RuntimeEnvironment.setQualifiers(extra.length() > 0 ? base + " +" + extra : base);
         // Qualifiers rebuild the display mode from the window size. Restore the host output's mode first.
         if (screen != null || refreshMhz != 0) updateDisplayMode();
+        Configuration c = new Configuration(global().getConfiguration());
+        // not a qualifier, and the qualifiers' configuration leaves it undefined (0), which keeps the last one: set every time, 1 included
+        c.fontScale = settings.getFloat("fontScale", 1f);
+        if (screen != null) c.windowConfiguration.setMaxBounds(screen);
+        c.seq = 0;  // unsequenced: always applied
+        android.app.ResourcesManager.getInstance().applyConfigurationToResources(c, null);
+        global().updateConfiguration(c, global().getDisplayMetrics());  // not ResourcesManager's: the metrics' scaledDensity follows
         if (screen != null) {
-            Configuration c = new Configuration(RuntimeEnvironment.getApplication().getResources().getConfiguration());
-            c.windowConfiguration.setMaxBounds(screen);
-            c.seq = 0;  // unsequenced: always applied
-            android.app.ResourcesManager.getInstance().applyConfigurationToResources(c, null);
             if (notifiedScreen != null && !screen.equals(notifiedScreen)) {  // the screen changed (another output, a hotplug): DisplayListener.onDisplayChanged now
                 try { android.hardware.display.DisplayManagerGlobal.getInstance().handleDisplayChangeFromWindowManager(android.view.Display.DEFAULT_DISPLAY); }
                 catch (RuntimeException e) { System.out.println("[apklayer] display change not announced: " + e); }
             }
             notifiedScreen = new android.graphics.Rect(screen);
         }
-        // not a qualifier, and the qualifiers' configuration leaves it undefined (0), which keeps the last one: set every time, 1 included
-        RuntimeEnvironment.setFontScale(settings.getFloat("fontScale", 1f));
-        if (locale != null && !locale.isEmpty()) android.os.LocaleList.setDefault(RuntimeEnvironment.getApplication().getResources().getConfiguration().getLocales());
+        if (locale != null && !locale.isEmpty()) android.os.LocaleList.setDefault(global().getConfiguration().getLocales());
     }
 
     /**
@@ -204,18 +211,18 @@ final class HostConfiguration {
     static void dispatch(List<ActivityController<? extends Activity>> controllers, java.util.function.Predicate<Activity> asleep, int changes,
                          java.util.function.BiConsumer<ActivityController<? extends Activity>, Activity> recreated) {
         android.app.Application app = RuntimeEnvironment.getApplication();
-        Configuration config = app.getResources().getConfiguration();
+        Configuration config = global().getConfiguration();
         app.onConfigurationChanged(new Configuration(config));  // its ComponentCallbacks too
         if (changes == 0) return;
         for (ActivityController<? extends Activity> c : controllers) {
             Activity old = c.get();
             try {
                 if (asleep.test(old)) {  // the new resources now, the relaunch at its restart (ActivityThread defers it until the activity is visible)
-                    old.getResources().updateConfiguration(config, app.getResources().getDisplayMetrics());
+                    old.getResources().updateConfiguration(config, global().getDisplayMetrics());
                     pending.merge(old, changes, (a, b) -> a | b);
                     continue;
                 }
-                c.configurationChange(new Configuration(config), app.getResources().getDisplayMetrics(), changes);
+                c.configurationChange(new Configuration(config), global().getDisplayMetrics(), changes);
                 if (c.get() != old) {
                     System.out.println("[apklayer] configuration change: recreated " + old.getClass().getName());
                     recreated.accept(c, old);
@@ -244,7 +251,7 @@ final class HostConfiguration {
         Activity old = c.get();
         Integer changes = pending.remove(old);
         if (changes == null) return null;
-        android.content.res.Resources res = RuntimeEnvironment.getApplication().getResources();
+        android.content.res.Resources res = global();
         try {
             c.configurationChange(new Configuration(res.getConfiguration()), res.getDisplayMetrics(), changes);
         } catch (Throwable e) {
@@ -258,9 +265,9 @@ final class HostConfiguration {
 
     /** A phone's turn (AppHost.hostResize): the new size; returns the configuration changes for {@link #dispatch}. */
     static int turn(String qualifiers) {
-        Configuration before = new Configuration(RuntimeEnvironment.getApplication().getResources().getConfiguration());
+        Configuration before = new Configuration(global().getConfiguration());
         setSize(qualifiers);
-        return before.diff(RuntimeEnvironment.getApplication().getResources().getConfiguration());
+        return before.diff(global().getConfiguration());
     }
 
     /** A new size from the shell (AppHost.hostResize): applied in place, like an activity that handles the change itself. */
@@ -268,12 +275,12 @@ final class HostConfiguration {
         setSize(qualifiers);
         // a resize of the same orientation in place (a turn recreates: AppHost.hostResize); Android would recreate those that don't declare it; the startup
         // scale is applied before any launch.
-        android.content.res.Resources appRes = RuntimeEnvironment.getApplication().getResources();
+        android.content.res.Resources res = global();
         for (ActivityController<? extends Activity> c : controllers) {
             try {
                 Activity a = c.get();
-                a.getResources().updateConfiguration(appRes.getConfiguration(), appRes.getDisplayMetrics());
-                a.onConfigurationChanged(appRes.getConfiguration());
+                a.getResources().updateConfiguration(res.getConfiguration(), res.getDisplayMetrics());
+                a.onConfigurationChanged(res.getConfiguration());
                 android.view.ViewRootImpl root = a.getWindow().getDecorView().getViewRootImpl();
                 if (root != null) root.updateConfiguration(Display.INVALID_DISPLAY);
             } catch (Throwable e) {

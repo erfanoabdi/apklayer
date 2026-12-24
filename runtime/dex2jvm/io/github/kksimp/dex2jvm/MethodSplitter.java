@@ -1444,6 +1444,57 @@ final class MethodSplitter {
         return null;
     }
 
+    /**
+     * apklayer patch: for ConstReadingElision. Instruction index -> the scalars of the register its const defines that some
+     * path still reads afterwards; null when liveness did not converge.
+     */
+    static java.util.function.IntUnaryOperator liveAfterConst(List<TypeInference.Insn> norm, TypeInference.Result types,
+                                                             List<TypeInference.TryBlock> tries, Translator.Locals locals) {
+        Map<Long, Integer> bitOf = new HashMap<>();
+        List<Translator.Locals.Entry> entries = locals.entries();
+        for (int i = 0; i < entries.size(); i++) bitOf.put(slotKey(entries.get(i).register, entries.get(i).scalar), i);
+        int[] off = new int[norm.size()];
+        for (int i = 0; i < off.length; i++) off[i] = norm.get(i).offset;
+        java.util.BitSet[] live = computeLiveness(norm, types, tries, new Resolver(off), bitOf, entries.size());
+        if (live == null) return null;
+        return idx -> {
+            if (idx + 1 >= live.length) return 0;
+            int reg = norm.get(idx).arg(0), mask = 0;
+            for (java.util.Map.Entry<Long, Integer> e : bitOf.entrySet()) {
+                if (e.getKey() >> 8 == reg && live[idx + 1].get(e.getValue())) mask |= (int) (e.getKey() & 0xff);
+            }
+            return mask;
+        };
+    }
+
+    /**
+     * apklayer patch: whether some handler reads a reference that its frame does not have. A monitor method's whole-range catch-all
+     * starts before the range's own first move (WhatsApp's X/OL1.A02: `move v1, v41; invoke` under try, the handler reads v1): that
+     * verifies on ART, not on the JVM, and nothing else in the translation notices.
+     */
+    static boolean handlerReadsUnset(List<TypeInference.Insn> norm, TypeInference.Result types,
+                                     List<TypeInference.TryBlock> tries, Translator.Locals locals) {
+        Map<Long, Integer> bitOf = new HashMap<>();
+        List<Translator.Locals.Entry> entries = locals.entries();
+        for (int i = 0; i < entries.size(); i++) bitOf.put(slotKey(entries.get(i).register, entries.get(i).scalar), i);
+        int[] off = new int[norm.size()];
+        for (int i = 0; i < off.length; i++) off[i] = norm.get(i).offset;
+        Resolver resolve = new Resolver(off);
+        java.util.BitSet[] live = computeLiveness(norm, types, tries, resolve, bitOf, entries.size());
+        if (live == null) return false;
+        for (TypeInference.TryBlock t : tries) {
+            for (TypeInference.Catch c : t.catches) {
+                int h = resolve.indexAtOrAfter(c.handlerOffset);
+                if (h < 0 || !types.isReachable(off[h])) continue;
+                for (int i = 0; i < entries.size(); i++) {
+                    Translator.Locals.Entry e = entries.get(i);
+                    if (e.scalar == DexType.OBJ && live[h].get(i) && (types.typeAt(off[h], e.register).scalar() & DexType.OBJ) == 0) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /** Same packing Translator.Locals uses, so the two agree on identity. */
     private static long slotKey(int register, int scalar) {
         return ((long) register << 8) | (scalar & 0xff);

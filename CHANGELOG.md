@@ -1,3 +1,16 @@
+## 2026-12-24: choppy scrolling on Droidian (phoc, 120 Hz)
+- Draw signals on phoc came mostly from the shell's fallback clock (60%, 16 ms sd): the frame callback asked with a commit without a buffer answered too late. The shell now takes the callback from the app's buffer commits on every compositor, as Mir already did (vsync.c; the detection is gone).
+- Droidian, F-Droid, scripted drags, 3 runs each: frame gap median 14 -> 10.5 ms, gaps over 12.5 ms about 60% -> 35%, about 25% more frames, first frame about 83 -> 75 ms. UBports unchanged (16.7 ms, none late, first frame 31 ms). UTM groups view, vdisplay, resize-frame, videoview pass.
+
+## 2026-12-24: Tor Browser drawn tiny on phones (issue #18; Droidian, Volla Quintus)
+- Tor Browser's first screen was laid out at density 1.0 (text 14 px on a 1080 px panel) although the window was configured at 400 dpi. Its Application's Resources keep an old size and density (likely a locale context made from a copy of the whole configuration); `HostConfiguration.apply` read the global configuration back from the application's Resources (max bounds, `setFontScale`) and so pushed that size and density over the whole process (night mode was lost with them).
+- The host now takes the global configuration from `Resources.getSystem()` everywhere (apply, resize, turn, dispatch, relaunch, recreate). The density passed at start (same day, below) alone hid the tiny text but left 480x800 dp and no night mode in a 432x904 dp window.
+- Checked on the phone with 0.5.26 and a replaced host-classes.jar (restored), Settings unchanged, font-scale 1.3 applies; UTM groups settings, view, recreate, fragment, orient-start, car-mode pass.
+
+## 2026-12-24: current WhatsApp starts (UTM)
+- After "Agree and continue" the login screen crashed: an app's own Resources got the JDK's system class loader, so framework drawables named by class (the Material spinner) were not found (ShadowHostDrawableInflater). Check in group dex2jvm (hello-stub).
+- WhatsApp 2.27.1.71 crashed at start twice in converted code. dex2jvm: large fill-array-data tables go into helper methods (X/08m.A02 was 119 KB of element stores); a kept forwarding constructor whose parent's does real work no longer blocks the constructor repoint (X/ZPB, VerifyError). Welcome screen reached on UTM. Check: tests/tools/dex2jvm-fill.sh; group dex2jvm passes. Its third oversize method (X/JAk.A04, was a stub) converts too: 2275 float copies of constants were stored, 128 loaded; the unread ones are dropped. X/OL1.A02 (message store backup) failed verification when loaded, on any version: a whole-range catch-all began before the move that sets the register its handler reads; narrow ranges now. kConverterAbi 15: installed apps are reconverted after the update.
+
 ## 2026-12-24: Apps open maximized on PCs and tablets (owner)
 - `window-open` has a new value and default, `auto`: maximized on an x86 PC and on a device with a touchscreen, the app's own size on other ARM computers. A phone's windows are in the mobile style, maximized as before; dialogs keep their size. A value set by the user stays. In the manager: Properties > Window, "Automatic".
 - The shell decides (it knows the seat); an older one that is still running opens windows at the app's own size until it is started again.

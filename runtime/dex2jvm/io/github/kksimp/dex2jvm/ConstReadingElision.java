@@ -129,7 +129,8 @@ final class ConstReadingElision {
                                       TypeInference.Result types,
                                       List<TypeInference.TryBlock> tries,
                                       Set<Integer> leaders, Set<Integer> barriers,
-                                      Instruction[] decoded) {
+                                      Instruction[] decoded,
+                                      java.util.function.IntUnaryOperator liveAfter) {
         Map<Integer, Integer> out = new HashMap<>();
         Map<Integer, Instruction> byOffset = new HashMap<>(decoded.length * 2);
         for (Instruction i : decoded) if (!i.isPayload()) byOffset.put(i.address(), i);
@@ -163,6 +164,9 @@ final class ConstReadingElision {
             if (readings == 0) continue;
             int dead = scan(norm, idx, reg, wide, readings, types, inTry, leaders, barriers,
                             rawAt);
+            // apklayer patch: also the readings no later path loads (liveness over the whole method, across branches the
+            // scan stops at). Numbers only: their locals keep one type in every frame, a reference local's null does not. WhatsApp's X/JAk.A04 stored 2275 float copies of constants and loaded 128
+            if (liveAfter != null) dead |= readings & ~liveAfter.applyAsInt(idx) & ~DexType.OBJ;
             // ...and never ALL of them, for the same reason from the other side:
             // the JVM wants frames at points the DEX does not call targets (the
             // fall-through of a switch is its default target, a widened if

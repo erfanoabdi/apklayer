@@ -23,6 +23,13 @@ public final class Main extends Activity {
         } catch (Throwable t) {
             System.out.println("[stub] proxy FAIL " + t);
         }
+        try {  // an app's own Resources: drawables the framework names by class load through it
+            new android.content.res.Resources(getAssets(), getResources().getDisplayMetrics(), getResources().getConfiguration())
+                    .getDrawable(getResources().getIdentifier("progress_medium_material", "drawable", "android"), null);  // not in the SDK
+            System.out.println("[stub] own resources drawable ok");
+        } catch (Throwable t) {
+            System.out.println("[stub] own resources FAIL " + t + " " + t.getCause());
+        }
         finish();
     }
 }
