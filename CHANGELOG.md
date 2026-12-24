@@ -1,3 +1,7 @@
+## 2026-12-24: tests for pull requests 20, 21 and 22
+- New group `nsc` (the default trust manager in a provider, in onCreate and in a component host has the app's CA, another private CA stays refused), native test `fortify-write`, and the `installer` group confirms by session id, for a result, and looks at EXTRA_PRE_APPROVAL. x86_64 PC: all pass; the first two fail without the changes.
+- `fault-chain` (native) aborts on this PC, with the library before 0096 too.
+
 ## 2026-12-24: The app's network security config before its first code
 - AndroidNSSP was installed after Application.onCreate. An HTTP client made in onCreate or in a content provider got Conscrypt's trust manager with the system's roots alone, and kept it: an app whose servers use a private CA from its own network_security_config failed every request ("Trust anchor for certification path not found"). It is installed before the providers and onCreate now, as Android's bindApplication does, also in component hosts.
 - NixOS phone (arm64, Mali): such an app loads its content.
