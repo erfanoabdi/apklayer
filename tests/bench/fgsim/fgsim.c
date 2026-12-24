@@ -2,7 +2,7 @@
  * a GPU (a pair's first picture SIM_FIRST ms, others SIM_OTHER ms), a game (SIM_MODE steady|combat) whose content moves with its own clock.
  * Per refresh: the content time on screen. Prints holds (stills: no motion), jumps (skips: more than 2 refreshes of motion), judder (mean |step - period| / period),
  * the latency (display - content), all outside the game's own hitches; and the main loop's wakeups (frame callbacks, app frames, watched fences, timeouts) and
- * the commits, a second. SIM_MODE=burst: a few frames, then an idle gap; prints how long each burst's last frame took to the screen instead. */
+ * the commits, a second. SIM_GAME (gpu.h): a game that shares the GPU instead, and a line of its figures. SIM_MODE=burst: a few frames, then an idle gap; prints how long each burst's last frame took to the screen instead. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +45,9 @@ int close(int fd) { if (fd >= 1000) return 0; return (int)syscall(SYS_close, fd)
 /* the work: pictures drawn, their GPU ms, those that were never committed (dropped or passed over), a pair's motion estimated, commits,
  * late pictures (not drawn at the callback before their refresh) and those that missed the refresh itself */
 static long nd, npairs, ncopies, nunshown, ncommit, nlate, nmissed; static double gpu_ms, waste_ms;
+
+static int app_free[16];
+#include "gpu.h"
 
 /* Wayland */
 struct cbk { const struct wl_callback_listener *l; void *data; int live, committed; };
@@ -94,9 +97,10 @@ static int draw(int a, int b, float t, int *slot, int *fresh, int *fence)
     int copy = a == b, first = !copy && !(a == last_a && b == last_b); if (!copy) { last_a = a; last_b = b; }  /* one frame alone: no motion estimated */
     double ms = copy ? copy_ms : first ? first_ms : other_ms, start = fmax(vt, gpu_free);
     if (vt >= 1e6 + load_at * 1e6 && vt < 1e6 + (load_at + load_s) * 1e6) ms *= load;
-    gpu_free = start + 1000 * ms;
+    if (!g_on) gpu_free = start + 1000 * ms;
     nd++; npairs += first; ncopies += copy; gpu_ms += ms; slot_ms[s] = ms; slot_new[s] = 1;
-    fdone[nfence] = gpu_free; *fence = 1000 + nfence++;
+    fdone[nfence] = g_on ? 1e18 : gpu_free; *fence = 1000 + nfence++;
+    if (g_on) { own_ms_last = ms; g_submit(1, ms, *fence, 0, -2); }
     return 0;
 }
 int framegen_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int *fence) { (void)s; (void)ow; (void)oh; return draw(a, b, t, slot, fresh, fence); }
@@ -105,12 +109,13 @@ void framegen_set_pair(struct sharpen *s, long long a, long long b) { (void)s; (
 int framegen_still_async(struct sharpen *s, int a, int b, int slots, int *fence)  /* the stillness probe: 0.2 ms behind the GPU's queue */
 {
     (void)s; (void)slots; n_probe++; still_diff = buf_pos[a] != buf_pos[b];
+    if (g_on) { fdone[nfence] = 1e18; *fence = 1000 + nfence++; g_submit(1, 0.2, *fence, 0, -1); return 0; }
     gpu_free = fmax(vt, gpu_free) + 200; fdone[nfence] = gpu_free; *fence = 1000 + nfence++;
     return 0;
 }
 double framegen_still_take(struct sharpen *s) { (void)s; return still_diff; }
 void framegen_set_timed(struct sharpen *s, int on) { (void)s; (void)on; }
-double framegen_gpu_us(struct sharpen *s) { (void)s; return 500; }
+double framegen_gpu_us(struct sharpen *s) { (void)s; return g_on ? 1000 * own_ms_last : 500; }
 void sharpen_render_done(struct sharpen *s) { (void)s; }
 void sharpen_slot_release(struct sharpen *s, int slot) { (void)s; if (slot >= 0 && slot != shown_slot) { slot_used[slot] = 0; if (slot_new[slot]) { nunshown++; waste_ms += slot_ms[slot]; slot_new[slot] = 0; } } }
 int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, float sh, int *slot, int *fresh, int *fence) { (void)s; (void)ow; (void)oh; (void)sh; return draw(a, b, t, slot, fresh, fence); }
@@ -139,7 +144,6 @@ void window_dmabuf_attach(struct window *w, int buf, const int32_t *d) { (void)w
 void window_output_px(const struct window *w, int lw, int lh, int *ow, int *oh) { (void)w; (void)lw; (void)lh; *ow = 1280; *oh = 720; }
 static int hz_mhz;
 int window_refresh_mhz(const struct window *w) { (void)w; return hz_mhz; }
-static int app_free[16];
 void window_dmabuf_release(struct window *w, int buf) { (void)w; app_free[buf] = 1; }
 
 static double rnd(void) { return (rand() + 0.5) / ((double)RAND_MAX + 1); }
@@ -193,7 +197,9 @@ int main(void)
     #define FIRE() do { int fire[64], nfi = 0; for (int i = 0; i < 4096 && nfi < 64; i++) if (cbs[i].live && cbs[i].l) fire[nfi++] = i; \
                 for (int k = 0; k < nfi; k++) { int i = fire[k]; if (!cbs[i].live) continue; cbs[i].live = 0; if (!k) wakes++; cbs[i].l->done(cbs[i].data, (struct wl_callback *)(long)(i + 1), 0); } } while (0)
     double cb_t = 1e18;
-    NEWFRAME();
+    g_init(secs);
+    static double lag_t[200000], lag[200000]; long nlag = 0, newp = 0, nref = 0;  /* SIM_GAME: refresh time, display - content; new pictures, refreshes */
+    if (g_on) next_arr = 1e18; else NEWFRAME();
     double shown_ct = 0, last_ct = -1, last_hitch = 0;
     long nbackw = 0; double backw = 0;  /* the content went back in time */
     int was_late = 0; long refreshes = 0, holds = 0, jumps = 0, nstep = 0; double jud = 0; double lats[200000]; int nl = 0;
@@ -205,6 +211,12 @@ int main(void)
         int to = fgwin_timeout ? fgwin_timeout(&win) : -1;  /* as sharpen_win_timeout hands it to poll */
         double wake_t = to < 0 ? 1e18 : vt + to * 1000.0;
         double t = fmin(fmin(fmin(next_vs, wake_t), fmin(next_arr, fence_t)), cb_t);
+        if (g_on) {  /* the GPU's and the game's events come first */
+            double gd = g_due(bufs), ge = fmin(run_end, gd);
+            if (go_n) next_arr = fmax(vt, next_arr < 1e18 ? next_arr : vt);
+            t = fmin(t, next_arr);
+            if (ge <= t && !go_n) { vt = ge; if (run_end <= gd) g_step(); else g_game(bufs); continue; }
+        }
         vt = t;
         if (t != next_vs && t != cb_t) wakes++;
         if (vt >= step_t) {  /* the next phase: the game's rate, the display's */
@@ -215,7 +227,9 @@ int main(void)
         if (nphs && win.fg && win.fg->stride_k != stride_was) { stride_was = win.fg->stride_k; step_chg = vt - (step_t - step_s); if (nstp >= nphs) ph->changes++; }
         if (t == cb_t) { FIRE(); cb_t = 1e18; }
         else if (t == next_arr) {
-            int b = -1; for (int k = 0; k < bufs; k++) { int j = (buf + k) % bufs; if (app_free[j]) { b = j; break; } }
+            int b = -1;
+            if (g_on) { b = g_out[go_h].buf; next_c = g_out[go_h].ct; go_h = (go_h + 1) % GJ; go_n--; }
+            else for (int k = 0; k < bufs; k++) { int j = (buf + k) % bufs; if (app_free[j]) { b = j; break; } }
             if (b < 0 && burst) { next_arr = vt + 500; goto polled; }  /* the app waits for a buffer */
             if (next_c - c > 150000) last_hitch = next_arr;
             c = next_c;
@@ -226,8 +240,8 @@ int main(void)
             if (!fgwin_frame(&win, b)) { app_free[b] = 1; commit_pending = 1; commit_t = vt; pend_ct = c; pend_pos = buf_pos[b]; }
             if (b_c >= 0) BURST_END();  /* not shown before the next burst */
             if (burst && bi == bn) { b_c = c; b_arr = vt; }
-            NEWFRAME();
-            next_arr = fmax(next_arr, vt);
+            if (g_on) next_arr = 1e18;
+            else { NEWFRAME(); next_arr = fmax(next_arr, vt); }
         } else if (t == next_vs) {
             grid += per; next_vs = grid;
             if (cj > 0) { cjn = 0.5 * cjn + 0.87 * cj * gauss(); next_vs = fmax(vt + 0.05 * per, grid + fmax(-0.9 * per, fmin(0.9 * per, cjn))); }
@@ -263,6 +277,7 @@ int main(void)
                 }
             }
             step_ct = shown_ct;
+            if (g_on && vt > 3e6 && last_ct >= 0 && nlag < 200000) { lag_t[nlag] = vt; lag[nlag++] = vt - shown_ct; nref++; newp += shown_ct != last_ct; }
             if (vt > 3e6 && last_ct >= 0 && vt - last_hitch >= 600000) {
                 if (shown_ct != last_ct) { if (iv_last > 0) { double d = (vt - iv_last) / 1000; iv_sum += d; iv_sq += d * d; iv_n++; } iv_last = vt; }
             } else iv_last = 0;
@@ -286,6 +301,17 @@ int main(void)
     printf("  new pictures: every %.2f ms, sd %.2f, backwards %.2f/10s (at most %.1f ms)\n", iv_sum / iv_n, sqrt(fmax(0, iv_sq / iv_n - iv_sum / iv_n * (iv_sum / iv_n))), nbackw * 10 / secs, backw);
     printf("  per 10 s: drawn %.1f (%.1f pairs estimated, %.1f copies), never shown %.1f, GPU %.1f ms (%.1f never shown), late %.1f (%.1f missed the refresh), commits %.1f, stillness probes %.1f\n",
            nd * 10 / secs, npairs * 10 / secs, ncopies * 10 / secs, nunshown * 10 / secs, gpu_ms * 10 / secs, waste_ms * 10 / secs, nlate * 10 / secs, nmissed * 10 / secs, ncommit * 10 / secs, n_probe * 10 / secs);
+    if (g_on) {  /* unsteady: how far the content on screen lies off an even motion, rms ms: its lag behind the display against the mean lag of the half second round it */
+        double sum = 0, sq = 0, s2 = secs - 2; long a = 0, b = 0;
+        for (long i = 0; i < nlag; i++) {
+            while (b < nlag && lag_t[b] < lag_t[i] + 2.5e5) sum += lag[b++];
+            while (lag_t[a] < lag_t[i] - 2.5e5) sum -= lag[a++];
+            double d = lag[i] - sum / (b - a); sq += d * d;
+        }
+        qsort(waits, nwait, sizeof(double), cmpd);
+        printf("  game: %.2f fps, new pictures %.2f/s, unsteady %.3f ms, GPU busy %.1f %% (ours %.1f %%), a draw waited p50 %.1f ms p95 %.1f ms\n", g_frames / s2, newp / s2, sqrt(sq / nlag) / 1000,
+               (busy[0] + busy[1]) / secs / 1e4, busy[1] / secs / 1e4, nwait ? waits[nwait / 2] / 1000 : 0, nwait ? waits[nwait * 95 / 100] / 1000 : 0);
+    }
     for (int i = 0; i < nphs; i++) {
         ph = &phs[i];
         printf("  %5.1f fps on %3.0f Hz: stride settled after %4.0f ms (at most %.0f), %.1f changes a phase;", ph->fps, ph->hz, ph->settle / ph->n, ph->settle_max, (double)ph->changes / ph->n);
