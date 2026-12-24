@@ -121,7 +121,7 @@ def run(name, a, rate, keep):
     client = burner = None
     busy = ''
     try:
-        env = dict(session.env, APKLAYER_WINDOW_OPEN='fullscreen', APKLAYER_NAVBAR='off', APKLAYER_RENDER_FILTER=a.filter)
+        env = dict(session.env, **{k: v for k, v in os.environ.items() if k.startswith('FG_')}, APKLAYER_WINDOW_OPEN='fullscreen', APKLAYER_NAVBAR='off', APKLAYER_RENDER_FILTER=a.filter)
         total = a.seconds + WARM + 1
         cmd = [str(CLIENT), 'fg.test', str(a.fps), str(total + 26), *map(str, size), '6', '8'] + ([str(int(burn[1] * rate)), str(burn[0])] if burn else [])
         with open(session.run / 'client.log', 'w') as out: client = subprocess.Popen(cmd, env=env, stdout=out, stderr=subprocess.STDOUT)

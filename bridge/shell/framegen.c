@@ -116,6 +116,7 @@ static void pic_done(struct fgwin *fg, struct fgpic *p)
     p->ready = 1;
     p->done = done;
     if (p->first) { fgc_lat_measure(fg, (double)(done - p->us)); fg->first_us += (fmin((double)(done - p->us), 1e5) - fg->first_us) * 0.2; }
+    if (p->us > 0) fgc_newest(fg, (double)(done - p->us), p->first);
     double cost = fg->s && p->timed ? framegen_gpu_us(fg->s) : -1;  /* the pictures' own GPU time; the fence time includes the wait behind the app (Endfield on mp100:
                                                           * 0.5 ms of work read as 4-26 ms) */
     p->cost = cost;
@@ -293,6 +294,7 @@ struct pick { int a, b, over, still; double t, pos; };
 static struct pick pick_at(const struct fgwin *fg, double disp, double margin)
 {
     struct pick p = { fg->cur, fg->cur, 0, 0, 1.0, 0 };
+    if (fg->newest && fg->cur >= 0) { p.pos = fg->arr_of[fg->cur & 15]; return p; }
     if (fg->prev >= 0 && fg->ia_n >= FG_MIN_SAMPLES && fg->app_us > 0) {
         /* the timeline runs one app frame and the margin behind the display; each pair spans its own frames' arrivals, so a long frame's motion is
          * shown over its own length (the median frame time for every pair played a 50 ms frame fast and a 25 ms one slow: fgsim, uneven 18-30 fps
@@ -371,7 +373,7 @@ static void plan(struct fgwin *fg, long long now)
     double per = fgc_period_us(fg), margin = fg->margin_s;
     long long idx0;
     double disp0 = fgc_next_display(fg, now, &idx0);
-    int depth = ahead_depth(fg, per), stride = fg->stride_k < 1 ? 1 : fg->stride_k;
+    int depth = fg->newest ? 3 : ahead_depth(fg, per), stride = fg->newest || fg->stride_k < 1 ? 1 : fg->stride_k;
     long long i = fg->nq ? fg->q[fg->nq - 1].idx + 1 : idx0;
     if (i < idx0) i = idx0;
     if (i <= fg->c_idx) i = fg->c_idx + 1;                 /* that refresh has its commit already (made at its callback): the first new one after it */
@@ -423,6 +425,7 @@ static int commit_due(struct fgwin *fg, long long T)
     flush_rel(fg, 0);
     fg->shown = 1; fg->shown_a = p.a; fg->shown_b = p.b; fg->shown_t = p.t;
     fg->c_idx = fg->pic_idx = T;
+    fg->commits++;
     fgc_stats_motion(fg, p.pos, T);
     fgc_stats_picture(fg, fg->vs_us > 0 ? (long long)(fg->vs_us + (double)(T - fg->vs_n) * fgc_period_us(fg)) : fgc_mono_us());  /* its refresh: a commit's own time says nothing of the pace */
     return 1;
@@ -438,7 +441,7 @@ static void step(struct fgwin *fg, long long now)
     long long T;
     double disp = fgc_next_display(fg, now, &T);
     if (fg->prev >= 0 && fg->ia_n >= FG_MIN_SAMPLES && fg->app_us > 0) {
-        fgc_backoff(fg, fg->app_us / per);
+        if (!fg->newest) fgc_backoff(fg, fg->app_us / per);
         for (long long k = fg->wait_us ? 0 : fg->asleep && !fg->waits && T - fg->c_idx < 32 ? T - fg->c_idx : 1; k > 0; k--) { fgc_margin_us(fg, per); fgc_pick_stride(fg, fg->app_us / per); }  /* once a refresh, those slept through too */
     }
     int waited = fg->wait_us != 0;

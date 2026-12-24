@@ -139,6 +139,7 @@ int main(int argc, char **argv)
 
     const double start = now(), end = start + secs;
     double due = start, longest = 0;
+    const double heavy_s = getenv("FG_HEAVY_S") ? atof(getenv("FG_HEAVY_S")) : 0;  /* the GPU-bound part ends after so long (0: never) */
     int f = 0, drawn = 0, slot = n - 1, last = -1;
     GLsync queued = 0;
     for (;;) {
@@ -161,7 +162,7 @@ int main(int argc, char **argv)
         if (s < 0) break;
         slot = s;
         if (passes > 0) {
-            burn_draw(&burn, iter, passes);
+            if (!heavy_s || from < start + heavy_s) burn_draw(&burn, iter, passes);
             glUseProgram(program); glBindVertexArray(vao); glViewport(0, 0, w, h);
         }
         glBindFramebuffer(GL_FRAMEBUFFER, fbo[s]);
