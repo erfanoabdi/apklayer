@@ -88,6 +88,7 @@ static int plain_next = -1, plain_on = -1;  /* the app buffer attached as it is:
 static int last_a = -9, last_b = -9;
 static double shown_slot = -1;
 static double slot_ms[64]; static int slot_new[64];
+static int timed_on, timed_f = -1; static double timed_ms, timed_us = -1;  /* the GL timer: the last timed picture's fence and cost, the result read */
 static double pass_ms, next_arr;  /* SIM_PASS: the neural pass on the coming frame holds the GPU context so long before it arrives: no draw then */
 static int draw(int a, int b, float t, int *slot, int *fresh, int *fence)
 {
@@ -105,7 +106,8 @@ static int draw(int a, int b, float t, int *slot, int *fresh, int *fence)
     if (!g_on) gpu_free = start + 1000 * ms;
     nd++; npairs += first; ncopies += copy; gpu_ms += ms; slot_ms[s] = ms; slot_new[s] = 1;
     fdone[nfence] = g_on ? 1e18 : gpu_free; *fence = 1000 + nfence++;
-    if (g_on) { own_ms_last = ms; g_submit(1, ms, *fence, 0, -2); }
+    if (timed_on) { if (timed_f >= 0 && vt >= fdone[timed_f]) timed_us = 1000 * timed_ms; timed_f = nfence - 1; timed_ms = ms; }  /* as gt_begin: the one before is read now */
+    if (g_on) { g_submit(1, ms, *fence, 0, -2); }
     return 0;
 }
 int framegen_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, int *slot, int *fresh, int *fence) { (void)s; (void)ow; (void)oh; return draw(a, b, t, slot, fresh, fence); }
@@ -120,10 +122,10 @@ int framegen_still_async(struct sharpen *s, int a, int b, int slots, int *fence)
 }
 double framegen_still_take(struct sharpen *s) { (void)s; return still_diff; }
 int framegen_trace_ends(struct sharpen *s, long long *submitted, long long *ended) { (void)s; (void)submitted; (void)ended; return 0; }
-void framegen_set_timed(struct sharpen *s, int on) { (void)s; (void)on; }
+void framegen_set_timed(struct sharpen *s, int on) { (void)s; timed_on = on; }
 void framegen_set_window_only(struct sharpen *s, int on) { (void)s; (void)on; }
 int framegen_set_light(struct sharpen *s, int on) { (void)s; lit = on && light_x > 0; return light_x > 0; }
-double framegen_gpu_us(struct sharpen *s) { (void)s; return g_on ? 1000 * own_ms_last : 500; }
+double framegen_gpu_us(struct sharpen *s) { (void)s; double us = timed_us; timed_us = -1; return us; }
 void sharpen_render_done(struct sharpen *s) { (void)s; }
 void sharpen_slot_release(struct sharpen *s, int slot) { (void)s; if (slot >= 0 && slot != shown_slot) { slot_used[slot] = 0; if (slot_new[slot]) { nunshown++; waste_ms += slot_ms[slot]; slot_new[slot] = 0; } } }
 int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, float sh, int *slot, int *fresh, int *fence) { (void)s; (void)ow; (void)oh; (void)sh; return draw(a, b, t, slot, fresh, fence); }
@@ -193,6 +195,7 @@ int main(void)
     double alt = env("SIM_ALT", 0) * 1e6;  /* SIM_FPS2 for so long after SIM_FPS for as long, in turn */
     double b_c = -1, b_arr = 0, b_max = 0; long nburst = 0, nslow = 0;  /* the last burst's last frame until it is on screen */
     #define BURST_END() do { double d = (vt - b_arr) / 1000; nburst++; nslow += d > 100; b_max = fmax(b_max, d); b_c = -1; } while (0)
+    long nrefr_l = 0, nlight = 0; int nlsw = 0, was_light = 0;  /* SIM_LIGHT: refreshes with the cheap pictures on */
     int nback = 0, was_back = 0, nfast = 0, was_fast = 0;
     vt = 1e6;
     #define NEWFRAME() do { double dt; \
@@ -253,6 +256,7 @@ int main(void)
         } else if (t == next_vs) {
             grid += per; next_vs = grid;
             if (cj > 0) { cjn = 0.5 * cjn + 0.87 * cj * gauss(); next_vs = fmax(vt + 0.05 * per, grid + fmax(-0.9 * per, fmin(0.9 * per, cjn))); }
+            if (win.fg) { nrefr_l++; nlight += win.fg->light; nlsw += win.fg->light != was_light; was_light = win.fg->light; }
             if (pj > 0 && vt >= next_pj) { grid += per / 2; next_vs += per / 2; next_pj += pj; }  /* the display's phase jumps */
             /* held although ready: a picture due by this refresh was drawn a ms before it, and an older one is on screen */
             if (win.fg && vt > 3e6 && win.fg->vs_us > 0) for (int i = 0; i < win.fg->nq; i++) {
@@ -329,6 +333,7 @@ int main(void)
                (busy[0] + busy[1]) / secs / 1e4, busy[1] / secs / 1e4, nwait ? waits[nwait / 2] / 1000 : 0, nwait ? waits[nwait * 95 / 100] / 1000 : 0,
                nready * 10 / secs, win.fg ? fgc_period_us(win.fg) / 1000 : 0);
     }
+    if (light_x > 0 && nrefr_l) printf("  cheap %.1f %% of the time (%d switches, last %s)\n", nlight * 100.0 / nrefr_l, nlsw, was_light ? "on" : "off");
     for (int i = 0; i < nphs; i++) {
         ph = &phs[i];
         printf("  %5.1f fps on %3.0f Hz: stride settled after %4.0f ms (at most %.0f), %.1f changes a phase;", ph->fps, ph->hz, ph->settle / ph->n, ph->settle_max, (double)ph->changes / ph->n);

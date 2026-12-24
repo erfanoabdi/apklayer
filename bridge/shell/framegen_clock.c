@@ -304,6 +304,14 @@ void fgc_lat_measure(struct fgwin *fg, double us)
     fg->lat_us = 0.9 * fg->lat_us + 0.1 * us;
 }
 
+/* the cheap pictures, for 10 s at least; four times as long each time the full ones lasted less than the wait before them (a GPU they just do not fit on: 19 switches in 170 s, fgsim) */
+static void light_on(struct fgwin *fg, long long t)
+{
+    if (!fg->light) fg->light_s = fg->light_try && t - fg->light_try < fg->light_s * 1000LL ? (int)fmin(fg->light_s * 4, FG_LIGHT_MAX_S) : 10;
+    fg->light = 1;
+    fg->light_until = t + fg->light_s * 1000LL;
+}
+
 /* A game that fills the GPU lets others in once a frame (RTX 5060 Ti: at its end, for whatever was queued by then; the desktop compositor too), so there is one
  * picture a game frame however many are drawn, and one between two frames is only older than the newest frame itself: 101 ms on screen, two turns and the frame
  * held back. So meanwhile that frame, filtered as ever, is the picture: one turn. No pause: the scheduler runs on, each picture's wait (us) says whether it still
@@ -332,7 +340,7 @@ void fgc_newest(struct fgwin *fg, double us, int first)
         fg->due_ms = 0; fg->first_us = fg->newest_us;
         fg->back = 0;  /* fewer pictures were for the full GPU: 72 a second instead of 144 for 10 s after a heavy scene */
         if (fg->can_light && fg->newest_us >= fmax(FG_LIGHT_FREE_US, fgc_period_us(fg) / 3)) {  /* another load still fills the GPU: one turn a picture is enough there, the hybrid's two brought us here */
-            fg->light = 1; fg->light_s = 10; fg->light_until = now_ms() + 10000;
+            light_on(fg, now_ms());
         }
     }
     if (fgc_debug()) fprintf(stderr, "[shell] %s: framegen: a picture waits %.1f ms for the GPU, a game frame is %.1f: %s\n", fg->w->title, fg->newest_us / 1000, fg->app_us / 1000, fg->newest ? "the newest frame alone" : "generating pictures");
@@ -372,7 +380,7 @@ int fgc_pick_stride(struct fgwin *fg, double r)
  * the game in for another turn (RTX 5060 Ti, passes of 8 ms: 34 to 65 ms a picture for 0.7 ms of work). Our half alone is one GL submission (16 ms, 0.6 of the work; a little less right, a little sharper).
  * On once more than FG_LIGHT_LATE % of a second's pictures were late and a pair's first one waits (not for an uneven game or a compositor that skips: fgsim, 17 switches
  * a run at 40 uneven fps on 60 Hz with GPU to spare), but not for two game frames: then the game fills the GPU itself, there is one picture a frame of it either way, and the
- * switch left a gap of 82 ms (RTX 5060 Ti); off after 10 s without, twice as long each time that fails within 3 s (at most 60 s), and only while the
+ * switch left a gap of 82 ms (RTX 5060 Ti); off after 10 s without or longer (light_on), and only while the
  * light pictures wait for next to nothing: on a GPU still full the hybrid's would be late again. 1: it was switched on just now. APKLAYER_FRAMEGEN_LIGHT=0: never, 1: always */
 static int fgc_light(struct fgwin *fg, long long t, int n, int late)
 {
@@ -383,12 +391,10 @@ static int fgc_light(struct fgwin *fg, long long t, int n, int late)
     int was = fg->light, bad = (late * 100 > n * FG_LIGHT_LATE || fg->first_us > 0.9 * fg->app_us) && fg->first_us >= room && (was || fg->first_us < FG_LIGHT_BOUND * fg->app_us);
     if (env >= 0 || !fg->can_light) fg->light = env == 1;
     else if (bad) {
-        if (!was) fg->light_s = fg->light_try && t - fg->light_try < 3000 ? (fg->light_s * 2 > 60 ? 60 : fg->light_s * 2) : 10;
-        fg->light = 1;
-        fg->light_until = t + fg->light_s * 1000LL;
-    } else if (was && t >= fg->light_until && fg->first_us < room + fmax(0, fg->gpu_us)) { fg->light = 0; fg->light_try = t; }  /* their own GPU time is no wait: a slow GPU never came back */
+        light_on(fg, t);
+    } else if (was && t >= fg->light_until && fg->first_us < room + fmax(0, fg->own_us > 0 ? fg->own_us : fg->gpu_us)) { fg->light = 0; fg->light_try = t; }  /* its own GPU time is no wait: a slow GPU never came back. That of a pair's first, which finds the motion: the mean of all is a quarter of it */
     if (fg->light != was && fgc_debug())
-        fprintf(stderr, "[shell] %s: framegen: %d of %d pictures late or missed: %s pictures\n", fg->w->title, late, n, fg->light ? "cheaper" : "full");
+        fprintf(stderr, "[shell] %s: framegen: %d of %d pictures late or missed, a pair's first done in %.1f ms (a cheap one's own %.1f): %s pictures\n", fg->w->title, late, n, fg->first_us / 1000, fg->own_us / 1000, fg->light ? "cheaper" : "full");
     return fg->light > was;
 }
 

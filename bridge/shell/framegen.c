@@ -120,7 +120,10 @@ static void pic_done(struct fgwin *fg, struct fgpic *p)
     double cost = fg->s && p->timed ? framegen_gpu_us(fg->s) : -1;  /* the pictures' own GPU time; the fence time includes the wait behind the app (Endfield on mp100:
                                                           * 0.5 ms of work read as 4-26 ms) */
     p->cost = cost;
-    if (cost >= 0) { fgc_gpu_measure(fg, cost); fg->gpu_none = 0; }
+    if (cost >= 0) {
+        fgc_gpu_measure(fg, cost); fg->gpu_none = 0;
+        if (p->of_own && fg->light_pair && cost > 0 && cost < 1e5) fg->own_us = fg->own_us <= 0 ? cost : fg->own_us + (cost - fg->own_us) * 0.3;
+    }
     else if (!fg->s || fg->gpu_fence_only) fgc_gpu_measure(fg, (double)(done - p->us));
     else if (p->timed && ++fg->gpu_none > 30) fg->gpu_fence_only = 1;  /* no timer results at all: the fence time it is */
     if (fg->s) sharpen_render_done(fg->s);
@@ -325,9 +328,20 @@ static int draw_one(struct fgwin *fg, const struct pick *p, long long idx)
     int slot = -1, fresh = 0, fence = -1;
     if (p->a != p->b && p->a >= 0 && p->a < 16 && p->b >= 0 && p->b < 16) framegen_set_pair(s, fg->seqof[p->a], fg->seqof[p->b]); else framegen_set_pair(s, -1, -1);
     float t = p->a == p->b ? 1.0f : (float)p->t;
-    int timed = fgc_debug() && !fg->gpu_fence_only && (fg->gpu_us <= 0 || fg->tick % FG_TIMED == 0 || fgc_tracing());  /* all until the first result */
+    int first = p->a != p->b && !(p->a == fg->dpa && p->b == fg->dpb);
+    if (first) {
+        if (fg->light_pair != fg->light) fg->own_us = 0;
+        fg->light_pair = fg->light; fg->busy_pair = fg->busy;
+    }
+    int own = first && fg->light_pair && (fg->own_us <= 0 || ++fg->own_n >= FG_TIMED / 4);  /* fgc_light goes by it, so also without the pacing line */
+    int timed = !fg->gpu_fence_only && (own || (fgc_debug() && (fg->gpu_us <= 0 || fg->tick % FG_TIMED == 0)));
+    for (int i = 0; i < fg->nq + fg->nz; i++) {  /* one at a time: a timer's result is read when the next timed picture begins, the newest alone */
+        const struct fgpic *o = i < fg->nq ? &fg->q[i] : &fg->zq[i - fg->nq];
+        if (o->timed && !o->ready) timed = 0;
+    }
+    if (timed && own) fg->own_n = 0;
+    timed |= fgc_tracing() && !fg->gpu_fence_only;
     framegen_set_timed(s, timed);
-    if (p->a != p->b && !(p->a == fg->dpa && p->b == fg->dpb)) { fg->light_pair = fg->light; fg->busy_pair = fg->busy; }
     framegen_set_window_only(s, fg->busy_pair);
     fg->can_light = framegen_set_light(s, fg->light_pair);
     int rc = fg->slots ? framegen_slots_render_async(s, p->a, p->b, t, fg->ow, fg->oh, &slot, &fresh, &fence)
@@ -346,7 +360,8 @@ static int draw_one(struct fgwin *fg, const struct pick *p, long long idx)
     fg->slot_misses = 0;
     if (fresh) sharpen_win_slot_unbind(fg->w, slot);       /* now, not when it is shown: a picture dropped unshown would take the flag with it, and the slot's next one show the old buffer */
     struct fgpic *q = &fg->q[fg->nq++];
-    *q = (struct fgpic){ slot, fresh, fence, p->a, p->b, fence < 0, p->t, idx, now_ms(), fgc_mono_us(), timed, 0, p->a != p->b && !(p->a == fg->dpa && p->b == fg->dpb), p->pos, 0, 0, -1 };
+    *q = (struct fgpic){ slot, fresh, fence, p->a, p->b, fence < 0, p->t, idx, now_ms(), fgc_mono_us(), timed, 0, first, 0, p->pos, 0, 0, -1 };
+    if (timed) { q->of_own = fg->timed_own; fg->timed_own = own; }
     fg->dpa = p->a; fg->dpb = p->b;
     fg->tick++;
     if (fence >= 0) { struct pollfd pf = { fence, POLLIN, 0 }; (void)poll(&pf, 1, 0); }  /* a driver that signals lazily (i915) does so on time once polled */
