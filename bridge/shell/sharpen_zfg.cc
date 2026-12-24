@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 
 #include "zerofg/zerofg.h"
 #include "zcas.h"
@@ -80,6 +81,17 @@ struct zfg {
     ino_t gone[64]; int ngone;  // buffers forgotten meanwhile: freed after it (our import keeps the inode from being used again)
 };
 
+// One instance and device for every window's framegen, ended with the last of them: NVIDIA's vkCreateDevice and vkDestroyDevice hold each other GL and Vulkan call of
+// the process for about 100 ms, so opening or closing one window stopped the pictures of another. A second GPU's window has a device of its own
+static struct { std::mutex m; VkInstance inst; VkPhysicalDevice pd; VkDevice dev; int inst_refs, dev_refs; } common;  // m: all of it
+static std::mutex queue_mu;  // a queue takes one thread at a time (the worker sets up or ends one window while another draws)
+
+static void queue_idle(zfg *z)
+{
+    std::lock_guard<std::mutex> l(queue_mu);
+    z->vkQueueWaitIdle(z->q);
+}
+
 static VkFormat vkfmt(uint32_t fourcc)
 {
     switch (fourcc) {
@@ -119,7 +131,7 @@ static Ent *get(zfg *z, const zfg_buf *b, int out)
         if (!e.img) { if (!free_e) free_e = &e; }
         else if (!lru || e.used < lru->used) lru = &e;
     }
-    if (!free_e) { z->vkQueueWaitIdle(z->q); ent_free(z, lru); free_e = lru; }
+    if (!free_e) { queue_idle(z); ent_free(z, lru); free_e = lru; }
     Ent *e = free_e;
     VkSubresourceLayout pl = {};
     pl.offset = b->offset; pl.rowPitch = b->stride;
@@ -219,10 +231,10 @@ static int cas_make(zfg *z)
     return 0;
 }
 
-static void device_free(zfg *z)
+static void device_free(zfg *z)  // common.m held
 {
     if (!z->dev) return;
-    z->vkQueueWaitIdle(z->q);
+    queue_idle(z);
     for (Ctx &c : z->c) {
         if (c.fd >= 0) close(c.fd);
         if (c.fence) z->vkDestroyFence(z->dev, c.fence, nullptr);
@@ -239,7 +251,8 @@ static void device_free(zfg *z)
     z->midview = VK_NULL_HANDLE; z->mid = VK_NULL_HANDLE; z->midmem = VK_NULL_HANDLE;
     if (z->cp) z->vkDestroyCommandPool(z->dev, z->cp, nullptr);
     z->cp = VK_NULL_HANDLE;
-    z->vkDestroyDevice(z->dev, nullptr);
+    if (z->dev != common.dev) z->vkDestroyDevice(z->dev, nullptr);
+    else if (--common.dev_refs == 0) { z->vkDestroyDevice(z->dev, nullptr); common.dev = VK_NULL_HANDLE; }
     z->dev = VK_NULL_HANDLE;
 }
 
@@ -289,7 +302,10 @@ static int device_make(zfg *z, VkPhysicalDevice pd, const zfg_buf *probe)
     z->store = hf.features.shaderStorageImageWriteWithoutFormat == VK_TRUE;
     VkDeviceCreateInfo di = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     di.pNext = &f2; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi; di.enabledExtensionCount = (uint32_t)nw; di.ppEnabledExtensionNames = want;
-    if (z->vkCreateDevice(pd, &di, nullptr, &z->dev) != VK_SUCCESS) { z->dev = VK_NULL_HANDLE; NO("vkCreateDevice failed"); }
+    if (common.dev && common.pd == pd) z->dev = common.dev;
+    else if (z->vkCreateDevice(pd, &di, nullptr, &z->dev) != VK_SUCCESS) { z->dev = VK_NULL_HANDLE; NO("vkCreateDevice failed"); }
+    if (!common.dev) { common.dev = z->dev; common.pd = pd; }
+    if (z->dev == common.dev) common.dev_refs++;
     z->pd = pd; z->qf = qf; z->ts_period = pr.limits.timestampPeriod; z->discrete = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
 #define X(f) z->f = (PFN_##f)z->vkGetDeviceProcAddr(z->dev, #f);
     DEV_FNS(X)
@@ -387,6 +403,7 @@ static zfg *zfg_new(void)
 // the instance and the first device that takes the probe buffer: 0, or -1
 static int open_device(zfg *z, const zfg_buf *probe)
 {
+    std::lock_guard<std::mutex> l(common.m);
     z->lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     z->gipa = z->lib ? (PFN_vkGetInstanceProcAddr)dlsym(z->lib, "vkGetInstanceProcAddr") : nullptr;
     PFN_vkCreateInstance create = z->gipa ? (PFN_vkCreateInstance)z->gipa(nullptr, "vkCreateInstance") : nullptr;
@@ -394,7 +411,9 @@ static int open_device(zfg *z, const zfg_buf *probe)
     app.pApplicationName = "apklayer-shell framegen"; app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ic = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     ic.pApplicationInfo = &app;
-    if (!create || create(&ic, nullptr, &z->inst) != VK_SUCCESS) { z->inst = VK_NULL_HANDLE; return -1; }
+    if (!common.inst && (!create || create(&ic, nullptr, &common.inst) != VK_SUCCESS)) { common.inst = VK_NULL_HANDLE; return -1; }
+    z->inst = common.inst;
+    common.inst_refs++;
 #define X(f) z->f = (PFN_##f)z->gipa(z->inst, #f);
     INST_FNS(X)
 #undef X
@@ -422,8 +441,9 @@ extern "C" void zfg_close(struct zfg *z)
 {
     if (!z) return;
     job_end(z);
+    std::lock_guard<std::mutex> l(common.m);
     device_free(z);
-    if (z->inst) z->vkDestroyInstance(z->inst, nullptr);
+    if (z->inst && --common.inst_refs == 0) { z->vkDestroyInstance(z->inst, nullptr); common.inst = VK_NULL_HANDLE; }
     if (z->lib) dlclose(z->lib);
     delete z;
 }
@@ -442,7 +462,7 @@ extern "C" int zfg_sharpens(struct zfg *z, const struct zfg_buf *out)
     int ok = !(e && !strcmp(e, "0")) && fmt != VK_FORMAT_UNDEFINED && z->vkGetPhysicalDeviceImageFormatProperties2(z->pd, &fi, &fp) == VK_SUCCESS &&
              (z->cas_pipe || cas_make(z) == 0) && get(z, out, 2);
     if (ok) { z->cas_state = 1; return 1; }
-    z->vkQueueWaitIdle(z->q);
+    queue_idle(z);
     cas_free(z);
     z->cas_state = -1;
     fprintf(stderr, "[sharpen] ZeroFG: output modifier 0x%llx not written by compute: sharpened by GL\n", (unsigned long long)out->modifier);
@@ -465,7 +485,7 @@ static void forget_ino(zfg *z, ino_t ino)
     int waited = 0;
     for (Ent &e : z->e)
         if (e.img && e.ino == ino) {
-            if (!waited) { z->vkQueueWaitIdle(z->q); waited = 1; }
+            if (!waited) { queue_idle(z); waited = 1; }
             ent_free(z, &e);
         }
 }
@@ -494,7 +514,7 @@ extern "C" void zfg_release(struct zfg *z)
     job_end(z);
     if (!z->zi || !z->mid) return;
     z->jw = z->jh = 0;  // zfg_ready sizes the engine again
-    z->vkQueueWaitIdle(z->q);
+    queue_idle(z);
     for (Ctx &c : z->c) ctx_wait(z, &c);
     mid_free(z);
     z->zi->Release();
@@ -503,7 +523,7 @@ extern "C" void zfg_release(struct zfg *z)
 static int size_engine(zfg *z, int w, int h, VkFormat fmt)
 {
     if (z->zi && z->zw == w && z->zh == h && z->zfmt == fmt && z->mid) return 0;
-    z->vkQueueWaitIdle(z->q);
+    queue_idle(z);
     for (Ctx &c : z->c) ctx_wait(z, &c);
     mid_free(z);
     if (z->zi->Resize((uint32_t)w, (uint32_t)h, fmt, VK_FORMAT_A2B10G10R10_UNORM_PACK32) != zerofg::Status::kSuccess) return -1;
@@ -682,7 +702,10 @@ extern "C" int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg
         else { struct pollfd p = { wait_fd, POLLIN, 0 }; poll(&p, 1, -1); close(wait_fd); }
     }
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-    if (z->vkQueueSubmit(z->q, 1, &si, c->fence) != VK_SUCCESS) return -1;
+    {
+        std::lock_guard<std::mutex> l(queue_mu);
+        if (z->vkQueueSubmit(z->q, 1, &si, c->fence) != VK_SUCCESS) return -1;
+    }
     c->pending = 1; c->timed = 1;
     if (z->vkGetFenceFdKHR) {
         VkFenceGetFdInfoKHR gi = { VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, nullptr, c->fence, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
