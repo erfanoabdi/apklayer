@@ -131,7 +131,7 @@ void fgc_measure_refresh(struct fgwin *fg, long long now)
 static double slack_long(double per) { return fmin(per, fmax(per / 2, FG_SLACK_US)); }
 
 /* While nothing comes late, less: at 60 Hz half a refresh is 8 ms, all of it latency, and a commit 2 to 4 ms before the callback still made it (hidden KWin 6.3,
- * all of 60). Twice the unevenness of the game's frames, the draws and the callbacks on top, which the long slack covered unseen; so an uneven game or a shared GPU keeps the long one */
+ * all of 36). Twice the unevenness of the game's frames, the draws and the callbacks on top, which the long slack covered unseen; so an uneven game or a shared GPU keeps the long one */
 double fgc_slack_us(const struct fgwin *fg, double per)
 {
     double l = slack_long(per);
