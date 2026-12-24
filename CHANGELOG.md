@@ -1,3 +1,7 @@
+## 2026-12-24: The app's network security config before its first code
+- AndroidNSSP was installed after Application.onCreate. An HTTP client made in onCreate or in a content provider got Conscrypt's trust manager with the system's roots alone, and kept it: an app whose servers use a private CA from its own network_security_config failed every request ("Trust anchor for certification path not found"). It is installed before the providers and onCreate now, as Android's bindApplication does, also in component hosts.
+- NixOS phone (arm64, Mali): such an app loads its content.
+
 ## 2026-12-24: Install confirmations by session id
 - An installer's answers to requestUserPreapproval carry EXTRA_PRE_APPROVAL, as on Android: some tell them from the install's own by it.
 - ACTION_CONFIRM_INSTALL and ACTION_CONFIRM_PRE_APPROVAL with EXTRA_SESSION_ID alone reach the installer: an app store may start the confirmation with an intent of its own (the action of the one it was given). Only for a session of the caller that waits for it.
