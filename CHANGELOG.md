@@ -1,3 +1,9 @@
+## 2026-12-24: Install confirmations by session id
+- An installer's answers to requestUserPreapproval carry EXTRA_PRE_APPROVAL, as on Android: some tell them from the install's own by it.
+- ACTION_CONFIRM_INSTALL and ACTION_CONFIRM_PRE_APPROVAL with EXTRA_SESSION_ID alone reach the installer: an app store may start the confirmation with an intent of its own (the action of the one it was given). Only for a session of the caller that waits for it.
+- The activity that started a confirmation for a result gets one (RESULT_OK or RESULT_CANCELED).
+- NixOS phone: a store that does all of this downloads and installs an app; its downloads stayed queued before.
+
 ## 2026-12-24: bionic_translation 0096: the stream of __fwrite_chk
 - __fwrite_chk passed bionic's FILE* (stderr is &__sF[2]) to glibc, which crashed; 0022 maps the other fortified stdio functions. Abseil's logging writes its first line to stderr through it: a map app with a recent Abseil in its native library died at its start, and runs now (NixOS phone, arm64).
 
