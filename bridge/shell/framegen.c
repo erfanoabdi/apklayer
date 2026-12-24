@@ -503,7 +503,7 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
     int next = fg->cb_last != 0;                           /* no idle or slept refresh between */
     fgc_measure_refresh(fg, now);
     fgc_lock_grid(fg, now, next);
-    fgc_calm(fg, now, fg->due_c >= 0 && fg->vs_n > fg->due_c ? 2 : 0);  /* committed shortly before its refresh, called back after it: the compositor had closed already */
+    fgc_calm(fg, now, fg->due_c < 0 || fg->vs_n <= fg->due_c ? 0 : fg->vs_n == fg->due_c + 1 ? 2 : 1);  /* committed shortly before its refresh, called back one later: the compositor had closed already (more: it stood still, a hidden window) */
     fg->due_c = -1;
     harvest(fg);
     if (!fg->late && fgc_rate_changed(fg)) drop_from(fg, 0);
