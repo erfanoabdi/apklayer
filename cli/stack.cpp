@@ -718,6 +718,11 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
                 if (!s.names.empty() && WIFEXITED(st) && WEXITSTATUS(st) == 0) { fds[i].fd = -1; s.pid = 0; continue; }  // a lazy one without clients: the next lookup starts it
                 if (!essential(s.name) && s.restarts < kMaxRestarts) {
                     s.restarts++;
+                    // exit 1: the sensors backend cannot start here (a sensorfwd that never answers). The fake one instead, else SensorService,
+                    // and with it the stack's readiness, waits for the HAL for ever
+                    if (s.name == "sensors" && WIFEXITED(st) && WEXITSTATUS(st) == 1)
+                        for (const ProviderService& p : providers)
+                            if (p.name == s.name) s.spec = spec(p.name, p.front, {}, join(dirName(p.backend), "libapklayer-sensors-fake.so"));
                     s.pid = spawn(s.spec);
                     s.pidfd = pidfdOpen(s.pid);
                     fds[i].fd = s.pidfd;

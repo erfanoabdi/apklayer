@@ -1,3 +1,4 @@
+- 2026-12-25: setup hung for ever on a Droidian phone whose sensorfwd does not answer: the sensors HAL exited, was given up on, and SensorService (the stack's readiness) waited for it. A backend that exits 1 is now restarted as the fake one (cli/stack.cpp; checked on UTM with sensorfw, not on that phone).
 ## 2026-12-24: Frame generation on a full GPU, small moving things (branch sgsr-only)
 
 - 2026-12-24: v0.5.26's Sailfish RPMs failed to build (`std::atomic` wait/notify, sharpen_zfg.cc); replaced with a 1 ms sleep loop, not yet built for Sailfish.
