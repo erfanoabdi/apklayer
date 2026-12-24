@@ -32,6 +32,7 @@ struct slot {
 };
 
 
+#define MIDS 2  /* pictures between ZeroFG and GL (zmid, gmid): with one, every ZeroFG picture waited for GL's end of the picture before (mid_next) */
 struct sharpen {
     pthread_mutex_t lock;                         /* recursive: the neural window renders on its own thread (sharpen_win.c) while the main thread imports and forgets buffers; the context is bound only inside a locked call */
     int drm_fd;
@@ -51,9 +52,9 @@ struct sharpen {
     struct zfg_buf zin[BUFS];                     /* the app buffers as ZeroFG imports them (one plane; fd -1: none) */
     struct zfg *zfg; int zfg_tried, zfg_fail;     /* frame generation by ZeroFG (sharpen_zfg.h); NULL: our motion pass; zfg_fail: failures in a row, 3 or more: given up (zfg_impl) */
     double zfg_until, zfg_s, zfg_busy_t;          /* then: when it is started again and the wait in use (s); since when its next context has been busy (s, 0: not) */
-    struct slot zmid;                             /* ZeroFG's picture at its own size, before FS_ZCAS sharpens it into the output slot */
-    int zmid_new;                                 /* zmid made since its last draw: one glFinish before FS_ZCAS reads it (sharpen_fg.c) */
-    int zrd;                                      /* the end of GL's last read of zmid / gmid (a sync fd; -1: over), which ZeroFG's next picture waits for */
+    struct slot zmid[MIDS];                       /* ZeroFG's picture at its own size, before FS_ZCAS sharpens it into the output slot */
+    int zmid_new[MIDS];                           /* zmid made since its last draw: one glFinish before FS_ZCAS reads it (sharpen_fg.c) */
+    int zrd[MIDS];                                /* the end of GL's last read of each zmid / gmid (a sync fd; -1: over), which ZeroFG's next picture in it waits for */
     struct slot omid;                             /* the hybrid's other half: our motion pass's picture at the output size (APKLAYER_FRAMEGEN_HYBRID) */
     int zfg_hyb;                                  /* the hybrid ran: fg_time holds our pass's GL time (framegen_gpu_us adds it) */
     float zfg_hybw;                               /* the hybrid's weight (-1: not read yet; zfg_impl) */
@@ -104,7 +105,8 @@ struct sharpen {
     struct timespec pend_t0;                      /* the submitted frame's start and sizes, for the budget guard when its fence signals (sharpen_render_done) */
     int pend_timed, pend_fresh, pend_iw, pend_ih, pend_ow, pend_oh;
     /* frame generation at the game's size (sharpen_fg.c, framegen_up_render_async; apklayer patch) */
-    struct slot gmid;                             /* the picture at the app buffers' size, before the filter upscales it into the output slot */
+    int mid;                                      /* the zmid / gmid in use (mid_next) */
+    struct slot gmid[MIDS];                       /* the picture at the app buffers' size, before the filter upscales it into the output slot */
     GLuint fast31_prog;                           /* FS_FAST31: the same with textureGather (ES 3.1, a GL_TEXTURE_2D); 0: the two above and below */
     void (*discard)(GLenum, GLsizei, const GLenum *);  /* glDiscardFramebufferEXT / glInvalidateFramebuffer, or NULL (sh_discard) */
     GLuint fast2d_prog;                           /* FS_FAST reading a GL_TEXTURE_2D (gmid) */
