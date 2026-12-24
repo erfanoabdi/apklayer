@@ -1,4 +1,6 @@
 ## 2026-12-24: Frame generation on a full GPU, small moving things (branch sgsr-only)
+
+- 2026-12-24: v0.5.26's Sailfish RPMs failed to build (`std::atomic` wait/notify, sharpen_zfg.cc); replaced with a 1 ms sleep loop, not yet built for Sailfish.
 PC: RTX 5060 Ti, hidden KWin, 1280x720 game (`tests/vm/framegen-load.py`, new; `--hz 144|180`), 5 s a run. Old: 2 to 5 runs; new: one run each on the merged code (the combined overload branch had 5 a case).
 - Behind another load of 8 ms passes: 30 fps x2 on 60 Hz 49-54 -> 60 pictures/s, interval sd 5.3-7.4 -> 0.5 ms, picture age 87-92 -> 65 ms; 36 fps x4 on 144 Hz 36-48 -> 60, sd 10-14 -> 0.5, age 81-96 -> 66; 30 fps x6 on 180 Hz 44-50 -> 60, sd 10-12 -> 0.6, age 88-109 -> 65.
 - With a GPU-bound game (24 fps): one even picture a game frame, sd 18-28 -> 0.3 ms, longest gap 123 -> 43 ms (one gap of 80 to 82 ms, sd 3.6, in 4 of 6 runs on the merged code). The price: pictures 30 to 40 ms older at 60 Hz (62-70 -> 101 ms), 41 to 49 ms at 144 and 180 Hz; with a second load beside it at 144 Hz 135-148 -> 155-173 ms and twice the waits for a free buffer.

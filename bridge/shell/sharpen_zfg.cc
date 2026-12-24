@@ -566,7 +566,6 @@ static void *job(void *arg)
         z->probe.fd = -1;
     }
     z->device.store(z->failed ? 3 : z->discrete ? 1 : 2, std::memory_order_release);
-    z->device.notify_all();
     if (!z->failed) size_engine(z, z->jw, z->jh, vkfmt(z->jfourcc));  // a failure shows in zfg_draw, which tries again
     const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_SHARP");  // zcas.comp's pipeline with the rest (zfg_sharpens), where its sharpening is asked for
     if (e && atof(e) > 0 && !z->failed && !z->discrete && z->store && !z->cas_pipe && z->cas_state == 0 && cas_make(z) < 0) cas_free(z);
@@ -606,8 +605,8 @@ extern "C" struct zfg *zfg_start(const struct zfg_buf *probe, int w, int h, uint
 extern "C" int zfg_device(struct zfg *z)
 {
     if (!z) return -1;
-    z->device.wait(0, std::memory_order_acquire);
-    int d = z->device.load(std::memory_order_acquire);
+    int d;
+    while (!(d = z->device.load(std::memory_order_acquire))) usleep(1000);  // no std::atomic wait in Sailfish's libstdc++
     return d == 3 ? -1 : d == 1;
 }
 
