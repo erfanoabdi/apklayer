@@ -5,6 +5,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define BURN_SIZE 512
@@ -57,5 +58,17 @@ static void burn_draw(const struct burn *b, int n, int draws)
     glViewport(0, 0, BURN_SIZE, BURN_SIZE);
     glUniform1i(b->n, n);
     for (int i = 0; i < draws; i++) glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+/* a frame's passes, all one submission; FG_FLUSH=n: n passes each. NVIDIA lets other processes in between submissions only, and its driver starts a new one
+ * wherever the render target changes (GL and Vulkan, measured 2026-12-24): a game's frame is many, this load's was one, the worst case */
+static void burn_pieces(const struct burn *b, int n, int draws)
+{
+    const char *e = getenv("FG_FLUSH");
+    int piece = e && atoi(e) > 0 ? atoi(e) : draws;
+    for (int i = 0; i < draws; i += piece) {
+        burn_draw(b, n, draws - i < piece ? draws - i : piece);
+        if (piece < draws) glFlush();
+    }
 }
 #endif

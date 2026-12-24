@@ -3,7 +3,9 @@
 no pass or fail (that is framegen-window.py, whose hidden KWin and test game this uses; the desktop is not touched, no Android). The load is real GPU work:
 of a process of its own (tests/hals/gpu-load.c: a share of the time, in long or short passes) and / or of the test game itself (framegen-client.c). Both ask for
 the low priority an app's GL context has (aosp/hals/graphics/GpuPriority.h). At most 45 s of load for one command.
-  BUILD=<meson build dir> framegen-load.py [--runs N] [--seconds S] [--fg N] [--fps N] [--filter F] [--size WxH] [--normal] [--no-trace] [--raw DIR] [case ...]
+  BUILD=<meson build dir> framegen-load.py [--runs N] [--seconds S] [--fg N] [--fps N] [--filter F] [--size WxH] [--normal] [--no-trace] [--raw DIR] [--flush N] [case ...]
+    --flush N: both loads submit every N passes; else a frame of theirs is one submission, and on NVIDIA nobody else gets the GPU before its end (a real game's
+      frame is a submission a render target or finer)
     --no-trace: only the shell's own statistics (12 s or more), to see what the trace itself costs
     --normal: the load process at the normal priority     --raw DIR: keep the traces and logs there     APKLAYER_* of the environment reach the shell
   --hz 144: the virtual display's rate (tests/native/kwin-nvidia.c)
@@ -155,9 +157,10 @@ def run(name, a, rate, keep):
 ap = argparse.ArgumentParser()
 ap.add_argument('--runs', type=int, default=1); ap.add_argument('--seconds', type=float, default=8); ap.add_argument('--fg', type=int, default=2)
 ap.add_argument('--fps', type=float, default=30); ap.add_argument('--filter', default='sgsr1'); ap.add_argument('--size', default='1280x720')
-ap.add_argument('--hz', type=int, default=60); ap.add_argument('--normal', action='store_true'); ap.add_argument('--no-trace', action='store_true'); ap.add_argument('--raw'); ap.add_argument('case', nargs='*')
+ap.add_argument('--hz', type=int, default=60); ap.add_argument('--normal', action='store_true'); ap.add_argument('--no-trace', action='store_true'); ap.add_argument('--raw'); ap.add_argument('--flush', type=int, default=0); ap.add_argument('case', nargs='*')
 a = ap.parse_args()
 HZ = a.hz
+if a.flush: os.environ['FG_FLUSH'] = str(a.flush)
 wanted = a.case or list(CASES)
 if set(wanted) - set(CASES): sys.exit('no case %s; there are %s' % (', '.join(sorted(set(wanted) - set(CASES))), ', '.join(CASES)))
 loaded = sum(any(CASES[c]) for c in wanted) * a.runs * (a.seconds + WARM + 1 + START)
