@@ -395,14 +395,16 @@ int main(int argc, char **argv)
         fprintf(stderr, " (the last: a frame with itself); %.3f ms a probe\n", n ? ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / n : 0.0);
     }
     if (getenv("SHARPEN_FG_UP") && nseq == 2 && !fge && !fgr) { int rc = fg_up(s, w, h, ow, oh, sharp, &out, &nseq); if (rc) return rc; }
-    const char *fgs = getenv("SHARPEN_FG_SEQ");  /* SHARPEN_FG_SEQ=t with SHARPEN_SEQ=N (<= 8): out.raw gets the N - 1 pictures at t between consecutive app buffers, in order (an engine's history acts) */
+    const char *fgs = getenv("SHARPEN_FG_SEQ");  /* SHARPEN_FG_SEQ=t with SHARPEN_SEQ=N (<= 8): out.raw gets the N - 1 pictures at t between consecutive app buffers, in order (an engine's history acts); SHARPEN_FG_WARM=n: the frames are first played round for n or more pictures (a HUD that has been there for a while) */
     if (fgs && !fge && !fgr) {
-        for (int i = 0; i + 1 < nseq; i++) {
-            framegen_set_pair(s, 1 + i, 2 + i);
+        int warm = getenv("SHARPEN_FG_WARM") ? (atoi(getenv("SHARPEN_FG_WARM")) + nseq - 1) / nseq * nseq : 0;
+        for (int j = 0; j + 1 < nseq + warm; j++) {
+            int i = j % nseq;
+            framegen_set_pair(s, 1 + j, 2 + j);
             int sl = -1, f2 = 0, fence = -1;
-            if (framegen_render_async(s, i % 8, (i + 1) % 8, (float)atof(fgs), ow, oh, &sl, &f2, &fence) != 0) { fprintf(stderr, "framegen blend failed\n"); return 8; }
+            if (framegen_render_async(s, i % 8, (i + 1) % nseq, (float)atof(fgs), ow, oh, &sl, &f2, &fence) != 0) { fprintf(stderr, "framegen blend failed\n"); return 8; }
             if (fence >= 0) { struct pollfd pf = { fence, POLLIN, 0 }; poll(&pf, 1, 1000); close(fence); sharpen_render_done(s); }
-            if (sharpen_readback(s, sl, out + (size_t)i * ow * oh * 4) < 0) { fprintf(stderr, "readback failed\n"); return 6; }
+            if (j >= warm && sharpen_readback(s, sl, out + (size_t)i * ow * oh * 4) < 0) { fprintf(stderr, "readback failed\n"); return 6; }
             sharpen_slot_release(s, sl);
         }
         nseq--;
