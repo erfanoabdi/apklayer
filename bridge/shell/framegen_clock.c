@@ -308,8 +308,8 @@ void fgc_lat_measure(struct fgwin *fg, double us)
  * picture a game frame however many are drawn, and one between two frames is only older than the newest frame itself: 101 ms on screen, two turns and the frame
  * held back. So meanwhile that frame, filtered as ever, is the picture: one turn. No pause: the scheduler runs on, each picture's wait (us) says whether it still
  * holds, and the first ones that wait for less end it. Where the GPU lets our work pass (AMD, Intel, Adreno) it never begins. In: a pair's first picture waited
- * 1.5 game frames (our half alone, one turn: 0.9), FG_NEWEST_N pairs in a row (three times that), and
- * no more than one picture a game frame came on screen meanwhile. APKLAYER_FRAMEGEN_NEWEST=0: never */
+ * 1.5 game frames (our half alone, one turn: 0.9), FG_NEWEST_N pairs in a row (three times that), and in those
+ * no more than one picture a game frame came on screen; or FG_NEWEST_FAR frames, FG_NEWEST_FAR_N in a row. APKLAYER_FRAMEGEN_NEWEST=0: never */
 void fgc_newest(struct fgwin *fg, double us, int first)
 {
     static int on = -1;
@@ -317,8 +317,9 @@ void fgc_newest(struct fgwin *fg, double us, int first)
     if (!on || fg->app_us <= 0) return;
     if (!fg->newest) {
         if (!first) return;
-        fg->newest_n = us >= (fg->light_pair ? 0.9 : 1.5) * fg->app_us ? fg->newest_n + 1 : 0;
-        fg->newest_far = us >= FG_NEWEST_FAR * fg->app_us ? fg->newest_far + 1 : 0;
+        const double frame = fmax(fg->app_us, fg->ia_n ? (double)fg->ia[(fg->ia_head + FG_WIN - 1) % FG_WIN] : 0);  /* or its last one: the median knows a slower game only some frames later (9 ms to 26 after a light scene: one turn read as three, and it stayed on) */
+        fg->newest_n = us >= (fg->light_pair ? 0.9 : 1.5) * frame ? fg->newest_n + 1 : 0;
+        fg->newest_far = us >= FG_NEWEST_FAR * frame ? fg->newest_far + 1 : 0;
         if (!fg->newest_n) return;
         const int n = (fg->light_pair ? 3 : 1) * FG_NEWEST_N, k = fg->newest_n - 1;  /* the last n pairs, not n from the first one on: what was queued before the GPU was full still comes on screen, and began the count anew (144 Hz: 1 s more) */
         fg->newest_c[k % 32] = fg->commits;
