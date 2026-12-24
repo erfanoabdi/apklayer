@@ -53,6 +53,8 @@ static int out_w, out_h;
 struct window windows[MAX_WINDOWS];
 struct zwp_linux_dmabuf_v1 *dmabuf_mgr = (void *)&mgr_obj;
 uint64_t dmabuf_xrgb_mods[DMABUF_MODS_MAX] = { 0x300000000e08014, 0x300000000606010, 0 };
+dev_t dmabuf_main_device;
+int dmabuf_have_main_device;
 int dmabuf_xrgb_n = 3, dmabuf_linear_n = 0;
 uint32_t dmabuf_linear[DMABUF_LINEAR_MAX];
 int send_msg(struct client *c, uint32_t type, const int32_t *v, int n) { (void)c; (void)type; (void)v; (void)n; return 0; }
@@ -62,6 +64,7 @@ void perf_filter(double t0) { (void)t0; }
 int window_scale(const struct window *w) { (void)w; return 100; }
 void window_output_px(const struct window *w, int lw, int lh, int *ow, int *oh) { (void)w; (void)lw; (void)lh; *ow = out_w; *oh = out_h; }
 void vsync_buffer_commit(struct window *w) { (void)w; }
+void window_dmabuf_release(struct window *w, int buf) { (void)w; (void)buf; }
 void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage) { (void)w; (void)buf; (void)damage; }
 void window_dmabuf_show(struct window *w, int buf, const int32_t *damage) { (void)damage; sharpen_win_show(w, buf); }
 int fgwin_want(const struct window *w) { (void)w; return 0; }
@@ -144,5 +147,7 @@ int main(void)
     setenv("APKLAYER_NN_WEIGHTS", "/nonexistent", 1);  /* the render thread runs SGSR 1 then: the same hand-over, no weights needed */
     int a = run(0);
     if (a < 0) { puts("SKIP: no GPU here takes the buffers"); return 77; }
-    return a | (run(1) != 0);
+    a |= run(1) != 0;
+    for (int i = 0; sharpen_jobs() && i < 3000; i++) usleep(10000);  /* the teardown on the worker thread: exit() must not run beside it */
+    return a;
 }

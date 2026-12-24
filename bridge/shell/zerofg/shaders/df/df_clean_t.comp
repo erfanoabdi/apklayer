@@ -56,6 +56,7 @@ void main() {
   ivec2 p = base + ivec2(lx, ly);
   if (p.x >= W || p.y >= H) return;
   vec3 c = dec(tile[ly + 4][lx + 4]);
+  if ((DF_PRODUCT_OPTS & 2048) != 0 && (tile[ly + 4][lx + 4] >> 31) != 0u) return;  // apklayer patch: a held HUD pixel is right as it is (the final pass stored it)
   if (pc.a.z != 0) {
     int n = 0;
     for (int j = 0; j < 9; ++j) n += bitCount(bits[ly + j] & (0x1ffu << lx));

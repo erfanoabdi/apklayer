@@ -51,15 +51,18 @@ int steamShortcut(const std::string& package) {
 }
 
 // Tells the shell (also one that started before this launch) whether windows are fullscreen from now on: `gamemode` on, a plain `run` off.
-void shellGameMode(const std::string& path, bool on) {
+static void shellMessage(const std::string& path, uint32_t type, uint32_t value) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof addr.sun_path, "%s", path.c_str());
-    uint32_t msg[3] = {22 /* MSG_GAMEMODE, bridge/shell/shell.h */, 4, on ? 1u : 0u};
+    uint32_t msg[3] = {type, 4, value};
     if (fd >= 0 && connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0) (void)!write(fd, msg, sizeof msg);
     if (fd >= 0) close(fd);
 }
+
+void shellGameMode(const std::string& path, bool on) { shellMessage(path, 22 /* MSG_GAMEMODE, bridge/shell/shell.h */, on); }
+void shellPrepare(const std::string& path, bool neural) { shellMessage(path, 23 /* MSG_PREPARE */, neural); }
 
 // The manager is the Flatpak's command, `apklayer-manager` beside the CLI otherwise.
 int gamemodeManager() {

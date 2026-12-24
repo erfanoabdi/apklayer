@@ -141,6 +141,21 @@ public class Main extends Activity {
             installer.uninstall(PAYLOAD, senderOf(0x7ffc));
             status = await();
             check("content removed", status == 0 && broadcast(Intent.ACTION_PACKAGE_REMOVED), "status " + status);
+            // a store's own confirmation intent: the action and the session id of the one it was given, nothing else; an activity that starts it for a result gets it
+            int byId = installer.createSession(params());
+            try (PackageInstaller.Session s = installer.openSession(byId)) { write(s, "hello-payload2.apk"); s.commit(sender(byId).getIntentSender()); }
+            Intent asked = statuses.poll(150, TimeUnit.SECONDS);
+            Intent given = asked == null ? null : asked.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class);
+            result = given == null ? null : forResult(new Intent(given.getAction()).putExtra(PackageInstaller.EXTRA_SESSION_ID, byId));
+            status = await();
+            check("confirm by session id", status == PackageInstaller.STATUS_SUCCESS && result != null && result.getIntExtra("code", 0) == RESULT_OK
+                    && broadcast(Intent.ACTION_PACKAGE_ADDED), "status " + status + " result " + (result == null ? null : result.getExtras()));
+            check("no preapproval extra", !asked.getBooleanExtra(PackageInstaller.EXTRA_PRE_APPROVAL, false) && !lastPreapproval, "an install's status says it answers a preapproval");
+            result = forResult(new Intent(given.getAction()).putExtra(PackageInstaller.EXTRA_SESSION_ID, byId));  // used: no question, no install
+            check("used session id", result != null && result.getIntExtra("code", 0) == RESULT_CANCELED, "result " + (result == null ? null : result.getExtras()));
+            installer.uninstall(PAYLOAD, senderOf(0x7ffb));
+            await();
+            broadcast(Intent.ACTION_PACKAGE_REMOVED);
             // a session left for the next start, preapproved: the hub keeps both across the installer's and its own restart
             int kept = installer.createSession(params());
             try (PackageInstaller.Session s = installer.openSession(kept)) {
@@ -149,6 +164,7 @@ public class Main extends Activity {
             }
             status = await();
             check("preapproved", status == PackageInstaller.STATUS_SUCCESS && installer.getSessionInfo(kept) != null, "status " + status);
+            check("preapproval extra", lastPreapproval, "the answer to requestUserPreapproval has no EXTRA_PRE_APPROVAL");
             check("committed visible", committedSeen, "a session waiting for the person was not in getSessionInfo as committed");
             // another, committed and left waiting for the person (its confirmation not started): the next start finds it committed
             int waiting = installer.createSession(params());
@@ -207,7 +223,7 @@ public class Main extends Activity {
 
     private android.content.IntentSender senderOf(int code) { return sender(code).getIntentSender(); }
 
-    private boolean committedSeen;
+    private boolean committedSeen, lastPreapproval;
 
     private int await() throws InterruptedException {
         for (;;) {
@@ -215,6 +231,7 @@ public class Main extends Activity {
             if (result == null) return Integer.MIN_VALUE;
             int status = result.getIntExtra(PackageInstaller.EXTRA_STATUS, Integer.MIN_VALUE);
             System.out.println("[inst] status " + status + " " + result.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+            lastPreapproval = result.getBooleanExtra(PackageInstaller.EXTRA_PRE_APPROVAL, false);
             if (status != PackageInstaller.STATUS_PENDING_USER_ACTION) return status;
             PackageInstaller.SessionInfo waiting = getPackageManager().getPackageInstaller().getSessionInfo(result.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1));
             if (waiting != null && waiting.isCommitted()) committedSeen = true;  // Android keeps a committed session until its end

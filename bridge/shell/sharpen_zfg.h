@@ -20,6 +20,8 @@ struct zfg *zfg_start(const struct zfg_buf *probe, int w, int h, uint32_t fourcc
 /* 1: the engine is ready for w x h of fourcc; 0: not yet (another size is made on the thread too; wait: done here before it returns); -1: no engine
  * (zfg_close it). The other calls here may be made at any time, zfg_draw only after a 1. */
 int zfg_ready(struct zfg *z, int w, int h, uint32_t fourcc, int wait);
+/* waits until the device is there (its engine may still be in the making): 1 a dedicated GPU, 0 not, -1 no device */
+int zfg_device(struct zfg *z);
 void zfg_close(struct zfg *z);
 /* a dmabuf is gone (a forgotten app buffer, a freed output slot): its images are dropped (by the fd's inode) */
 void zfg_forget(struct zfg *z, int fd);
@@ -36,7 +38,6 @@ void zfg_release(struct zfg *z);
 /* the GPU time of a recent picture in us (timestamps), then forgotten; -1 none */
 double zfg_gpu_us(struct zfg *z);
 const char *zfg_name(struct zfg *z);
-int zfg_discrete(struct zfg *z);  /* ZeroFG runs on a dedicated GPU */
 
 #ifdef __cplusplus
 }

@@ -22,7 +22,6 @@ enum { APP, SHELL };
 static struct { struct gbm_bo *bo[4]; int st[4], sent[4], w, h, frames, resizes, starved; long long next, close_at, last; } A[NW];
 static struct client cl[NW];
 static int errs_twice, errs_shown, errs_gone;
-static int resizing;  /* the first frame of a new size: the shell gives every other buffer back, held or not */
 static long total_frames, total_commits, live_objs;
 
 uint32_t wl_proxy_get_version(struct wl_proxy *p) { (void)p; return 4; }
@@ -80,6 +79,8 @@ static void refresh(int stop)
 /* the rest of the shell, as far as these files call it */
 struct window windows[MAX_WINDOWS];
 uint64_t dmabuf_xrgb_mods[DMABUF_MODS_MAX] = { 0x300000000e08014, 0x300000000606010, 0 };
+dev_t dmabuf_main_device;
+int dmabuf_have_main_device;
 int dmabuf_xrgb_n = 3, dmabuf_linear_n, dmabuf_pairs_n, hz;
 uint32_t dmabuf_linear[DMABUF_LINEAR_MAX];
 int dmabuf_tracked_format(uint32_t f) { (void)f; return 0; }
@@ -100,7 +101,7 @@ int send_msg(struct client *c, uint32_t type, const int32_t *v, int n)
 {
     int i = (int)(c - cl), b = n > 1 ? v[1] : -1;
     if (type != MSG_DMABUF_RELEASE || b < 0 || b >= 4) return 0;
-    if (A[i].st[b] == APP && !resizing) { errs_twice++; if (getenv("LIFE_V")) fprintf(stderr, "window %d buffer %d frame %d: back twice\n", i, b, A[i].frames); }
+    if (A[i].st[b] == APP) { errs_twice++; if (getenv("LIFE_V")) fprintf(stderr, "window %d buffer %d frame %d: back twice\n", i, b, A[i].frames); }
     if (S[i].shown && S[i].shown == (struct obj *)windows[i].dbufs[b]) { errs_shown++; if (getenv("LIFE_V")) fprintf(stderr, "window %d buffer %d frame %d: back while it is on screen\n", i, b, A[i].frames); }
     A[i].st[b] = APP;
     return 0;
@@ -168,9 +169,7 @@ static void app_frame(int i)
     m[12] = (int32_t)gbm_bo_get_offset(bo, 0); m[18] = m[19] = INT32_MAX;
     int fd = A[i].sent[b] ? -1 : gbm_bo_get_fd(bo);
     A[i].st[b] = SHELL; A[i].sent[b] = 1; A[i].last = us(); A[i].frames++; total_frames++;
-    resizing = fd >= 0 && (windows[i].w != A[i].w || windows[i].h != A[i].h);
     window_dmabuf_frame(&windows[i], m, &fd, fd >= 0);
-    resizing = 0;
     if (fd >= 0) close(fd);
 }
 
@@ -218,8 +217,8 @@ int main(int argc, char **argv)
         }
         for (int i = 0; i < n; i++) starved += A[i].starved;
         for (int i = 0; i < n; i++) win_close(i);
-        /* a window closed during its setup is not waited for: its helper thread ends by itself, and exit() must not run the GL driver's end beside it */
-        for (int i = 0; threads() > 1 && i < 3000; i++) usleep(10000);
+        /* the teardown is not waited for: it ends on the filter's worker thread, and exit() must not run the GL driver's end beside it */
+        for (int i = 0; sharpen_jobs() && i < 3000; i++) usleep(10000);
         printf("round %d: %d fds, %ld kB, %d threads, longest pass of the main loop %.0f ms, %.0f ms in passes over 16 ms\n", r, fds(), rss(), threads(), slow / 1000.0, held / 1000.0);
         if (r == 0) fd0 = fds();
         fd1 = fds();

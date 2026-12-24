@@ -433,10 +433,12 @@ static void loadProperties(const Layout& l, const Instance& inst, const NativeEn
     }
     std::string deviceRest;
     if (deviceGraphics(l, inst)) propFiles.insert(propFiles.begin() + (propFiles.size() > 3), deviceGraphicsProperties(inst, &deviceRest));  // after the overrides' first copy
+    std::string displayProp = join(inst.root, "display.prop");
     if (int density = displayDensity(l); density > 0 && density != 160) {  // ro.sf.lcd_density: this display's, before apklayer.prop's 160 (write-once)
-        std::string file = join(inst.root, "display.prop");
-        writeFile(file, "ro.sf.lcd_density=" + std::to_string(density) + "\n");
-        propFiles.insert(propFiles.begin() + (exists(inst.propOverrides()) ? 1 : 0), file);
+        writeFile(displayProp, "ro.sf.lcd_density=" + std::to_string(density) + "\n");
+        propFiles.insert(propFiles.begin() + (exists(inst.propOverrides()) ? 1 : 0), displayProp);
+    } else {
+        unlink(displayProp.c_str());  // an earlier display's: launches read it (addDensity, cli/run.cpp)
     }
     if (deviceDomain(l, inst, "media")) {
         // the device's Codec2 is HIDL (a Halium 12 vendor): libcodec2's client takes the HAL media.c2.hal.selection names, which apklayer.prop

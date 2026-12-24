@@ -168,7 +168,7 @@ public:
         std::string windowOpen;
         appOpen_.clear();  // window-open.<package>
         for (const auto& r : s.settings) {
-            if (field(r, 0) == "window-open" && field(r, 1) != "normal") windowOpen = field(r, 1);
+            if (field(r, 0) == "window-open" && field(r, 1) != "auto") windowOpen = field(r, 1);
             if (field(r, 0).rfind("window-open.", 0) == 0) appOpen_[field(r, 0).substr(12)] = field(r, 1);
         }
         b.set_window_open_setting(slint::SharedString(windowOpen));

@@ -218,7 +218,7 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
         c->window_mode = v[1] + 1;
         int pref = len >= 12 && v[2] >= NB_AUTO && v[2] <= NB_OFF ? v[2] : NB_AUTO, pref_changed = pref != c->navbar_pref;
         c->navbar_pref = pref;
-        if (len >= 16 && v[3] >= WO_NORMAL && v[3] <= WO_FULLSCREEN) c->window_open = v[3];
+        if (len >= 16 && v[3] >= WO_NORMAL && v[3] <= WO_AUTO) c->window_open = v[3];
         struct window *w = window_find_input(c, v[0]);
         if (w) w->navbar_pref = pref;
         if (w && (w->mode != v[1] || pref_changed)) window_set_mode(w, v[1]);
@@ -249,6 +249,9 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
         break;
     case MSG_GAMEMODE:
         if (len >= 4) window_gamemode(v[0]);
+        break;
+    case MSG_PREPARE:
+        if (len >= 4) sharpen_win_ahead(v[0]);
         break;
     case MSG_ACTIVATE:
         activate_message(c, p, len);

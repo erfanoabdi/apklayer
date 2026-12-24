@@ -1,3 +1,59 @@
+## 2026-12-24: Apps open maximized on PCs and tablets (owner)
+- `window-open` has a new value and default, `auto`: maximized on an x86 PC and on a device with a touchscreen, the app's own size on other ARM computers. A phone's windows are in the mobile style, maximized as before; dialogs keep their size. A value set by the user stays. In the manager: Properties > Window, "Automatic".
+- The shell decides (it knows the seat); an older one that is still running opens windows at the app's own size until it is started again.
+
+## 2026-12-24: Frame generation, what was still open: GPU overload, the first start, a fixed HUD on integrated GPUs (branch sgsr-only)
+PC: RTX 5060 Ti. Numbers marked * were measured again on the merged code, the others are the branches' own.
+- Lasting GPU overload: while pictures miss their refresh, the margin grows back towards a whole refresh, at most to one app frame. fgsim, holds per 10 s, combat on 60 Hz: GPU 6x slower 26.6 -> 19.4 (18.3 before the margin was halved), 4x 21.3 -> 18.2; * other seeds, 6x: 25.4 -> 18.0. The price there: up to 7 ms of latency. x2 follows a slowdown after 1 s of frames 20 % longer (was 0.5 s, 14 %): uneven 40 fps on 165 Hz 199 -> 176 holds; 60 -> 30 fps on 144 Hz has its new pace after 2.2 s (1.7 before). Tried and left out: 5 ms of slack at 60 Hz.
+- A size change gives each app buffer back once (16 to 49 double releases in 3 s -> 0; new test `framegen-life-resize`).
+- The first start: the CLI tells the shell at an app's launch that frame generation is on (`MSG_PREPARE`, 23), and a worker thread (`bridge/shell/sharpen_ahead.c`) prepares an instance that the window takes over; freed after 60 s unused. First filtered picture with an empty shader cache 3.2 to 3.6 s -> 40 to 65 ms if the app needs 3 s to open its window (2.7 to 3.2 s if it opens at once), with a filled one 0.43 to 0.55 s -> 40 to 90 ms. The hitch when it takes over 94 to 250 -> 8 to 38 ms.
+- All windows share one Vulkan device: opening a second window with frame generation holds the first 14 to 69 ms (51 to 323 before), closing one 4 to 39 ms (27 to 174). No crash when the compositor ends during the preparation. The price: 313 MB resident in the shell with frame generation (513 MB after building all programs), one stall of 17 to 97 ms at a shell's first launch with it.
+- Integrated GPUs (ZeroFG alone): a fixed HUD no longer leaves copies of itself in the moving world, and its own pixels are no longer blurred. ZeroFG's HUD hold also answers for the two moving samples, the cleanup leaves held pixels alone, the hold begins after 3 pairs, not 6. HUD pixels off by more than 24: crosshairs 16.5 -> 1.2 %, bars 3.1 -> 1.2 %, text 8.7 -> 5.0 %. Up to 5 % more GPU time a picture on this PC. The hybrid is byte-identical. Not measured on a real integrated GPU; translucent HUDs still smear. New test `tests/vm/fg-hud.py` *.
+
+## 2026-12-24: the arm64 packages carry the Linux ANGLE
+- Meson installs `angle/host` on aarch64 from the prebuilts branch (`arm64/angle/host`, 22 MB), so `gles-angle=on` works on an arm64 desktop; prebuilts also has the Android `libGLESv2_angle.so` with patch 0008. nix/prebuilts.nix pins that commit.
+- `gles-angle` auto (ANGLE on NVIDIA only, as before) no longer stops where the package has no Linux ANGLE library: native GLES, with a line on stderr (`on` still stops).
+- ANGLE as the default on Adreno was tried and left out (owner): no faster than Mesa there (glbench fill 16.4 against 16.9 fps), and frame generation is the shell's, the same with either (58.6-59.3 against 58.7-58.8 pictures/s at 30 fps x2, one run each).
+- Not built: an arm64 package.
+
+## 2026-12-24: tests for pull requests 20, 21 and 22
+- New group `nsc` (the default trust manager in a provider, in onCreate and in a component host has the app's CA, another private CA stays refused), native test `fortify-write`, and the `installer` group confirms by session id, for a result, and looks at EXTRA_PRE_APPROVAL. x86_64 PC: all pass; the first two fail without the changes.
+- `fault-chain` (native) aborts on this PC, with the library before 0096 too.
+
+## 2026-12-24: The app's network security config before its first code
+- AndroidNSSP was installed after Application.onCreate. An HTTP client made in onCreate or in a content provider got Conscrypt's trust manager with the system's roots alone, and kept it: an app whose servers use a private CA from its own network_security_config failed every request ("Trust anchor for certification path not found"). It is installed before the providers and onCreate now, as Android's bindApplication does, also in component hosts.
+- NixOS phone (arm64, Mali): such an app loads its content.
+
+## 2026-12-24: Install confirmations by session id
+- An installer's answers to requestUserPreapproval carry EXTRA_PRE_APPROVAL, as on Android: some tell them from the install's own by it.
+- ACTION_CONFIRM_INSTALL and ACTION_CONFIRM_PRE_APPROVAL with EXTRA_SESSION_ID alone reach the installer: an app store may start the confirmation with an intent of its own (the action of the one it was given). Only for a session of the caller that waits for it.
+- The activity that started a confirmation for a result gets one (RESULT_OK or RESULT_CANCELED).
+- NixOS phone: a store that does all of this downloads and installs an app; its downloads stayed queued before.
+
+## 2026-12-24: bionic_translation 0096: the stream of __fwrite_chk
+- __fwrite_chk passed bionic's FILE* (stderr is &__sF[2]) to glibc, which crashed; 0022 maps the other fortified stdio functions. Abseil's logging writes its first line to stderr through it: a map app with a recent Abseil in its native library died at its start, and runs now (NixOS phone, arm64).
+
+## 2026-12-24: The display's density before the app's first code
+- Until the window's first configure an app process had density 1.0, also in Application.attachBaseContext and onCreate. The CLI passes the density the stack found (display.prop) as -Dapklayer.density, and the process's first configuration has it, component hosts included.
+- An app that copies the configuration in attachBaseContext to set its locale kept 1.0: its interface was tiny on a 480 dpi phone. A map library reads the density once in onCreate: its labels were a third of their size.
+- NixOS phone (480 dpi): both have the size they have on Android, and panning the same place on the map went from 75-81 to 108-111 fps, with far fewer labels to draw.
+- The stack removes display.prop on a 160 dpi display (an earlier display's density stayed in it), and a launch reads it after the stack has written it: an instance's first launch had none. New test group `density`.
+
+## 2026-12-24: ANGLE for arm64 rebuilt with the ReBAR patch (0008)
+- Linux aarch64 host and arm64 Android libraries, cross-compiled on the x86_64 PC (revision f0d596b6, all eight patches; runtime/angle/README.md): 1911 s and 954 s side by side on 12 cores. Only `libGLESv2_angle.so` changed in each set; EGL and GLESv1 are the same bytes as before.
+- They lie in `runtime/angle/aarch64/` on that PC (not in git). The prebuilts branch has them since the same day (entry above).
+- Checked: architecture, dependencies, exported names against the x86_64 set; and run on a POCO Pad X1 (Adreno 732, Turnip): UiBench, GLES 1, hardware bitmaps and glbench, the same pictures and speed as with the set before (runtime/angle/README.md). Not run: a game, a phone with graphics = device.
+- Found there: an arm64 package has no `angle/host`, so `gles-angle=on` stops on an arm64 desktop with Vulkan ("ANGLE GLES buffer transfers need the Linux ANGLE library").
+
+## 2026-12-24: hardware video decoding: VA-API, NVDEC and V4L2 (Qualcomm Iris) found where they were missed
+- Cause of "software although the GPU can": GStreamer's registry remembers a plugin scanned before its driver worked as one without decoders, for good (this PC: no nvcodec decoder listed, HEVC and AV1 not offered at all). `codec.c` loads such a plugin (va, nvcodec, video4linux2) itself.
+- AV1 in hardware was never offered: va's and nvcodec's decoders take frames, the check asked for temporal units. The time av1parse drops after hidden frames is put back.
+- NVIDIA uses nvcodec, other GPUs va; the instance's GPU decides on a PC with both. VA drivers other than Mesa's and Intel's are allowed except on NVIDIA (a V4L2 one on Iris: libva-v4l2); V4L2 decoders themselves come first there.
+- V4L2 decoders gave no picture at all on Iris (GStreamer 1.28: dmabuf caps chosen before decodebin's output is linked, refused by videoconvert): the caps query is answered with system memory.
+- Pictures smaller than the hardware takes are decoded in software (HEVC and AV1 failed). The input is live: nvcodec held four pictures back.
+- The log names the decoder (`[codec] decoder vah264dec (hardware)`) and says when /dev/video* is not accessible.
+- Tests (RTX 5060 Ti): new `codec-hw-test` compares every picture with software decoding: 1080p H.264, HEVC, VP8, VP9, AV1 through nvcodec, H.264, HEVC, VP9, AV1 through va (NVIDIA's VA driver); test script `codec2.sh` passes in an instance of its own. On Qualcomm Iris (Poco Pad X1, SM7675, GStreamer 1.28.10): 1080p H.264, HEVC, VP9 through v4l2 and through va (the tablet's Iris VA driver), each picture equal to software; the installed 0.5.25.1 Codec2 service with the new library decodes H.264 on Iris. Not run: AMD, Intel, an app, 10-bit. Encoding is still software (no VA, NVENC or Iris encoder).
+
 ## 2026-12-23: Frame generation, a night of fixes: no freeze at the start, less latency, steadier pictures, cuts and HUDs (branch sgsr-only)
 Thirteen branches merged (fg-freeze, leaks, harness, latency, late, rates, native-rate, failures, resize, sgsr, hud, cuts, cost), each reviewed by a second agent. Numbers marked * were measured again on the merged build; the others are the branches' own. PC: RTX 5060 Ti, KWin 6.3.6 on a virtual 60 Hz output ("hidden KWin").
 - No freeze at the start. The first generated picture built our motion pass's 35 GL programs on the shell's main thread: about 2 s on NVIDIA with an empty shader cache, in which the app got no buffer back. The helper thread that prepares the render filter now makes ZeroFG and the motion pass too and draws one unseen picture. * 1920x1080, x2, 30 fps, empty cache: longest wait for a buffer 1802 -> under 50 ms, longest picture interval 1938 -> 34 ms (native size 1794 -> under 50, 1933 -> 33). The price: the app's own frames, unfiltered, for the first 3 to 5 s with an empty cache, 0.4 to 0.6 s after that, and one hitch when the filter takes over (the app once waited 173 ms on a busy PC).

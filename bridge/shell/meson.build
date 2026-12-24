@@ -43,7 +43,7 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
   sharpen_deps = []
   sharpen_args = []
   if egl_dep.found() and gbm_dep.found() and gles_dep.found()
-    sharpen_src = ['sharpen.c', 'sharpen_fg.c', 'sharpen_smaa.c', 'sharpen_cmaa.c', 'sharpen_temporal.c', 'sharpen_nn.c', 'sharpen_flow.c', 'sharpen_obj.c', 'sharpen_gputime.c', 'sharpen_still.c']
+    sharpen_src = ['sharpen.c', 'sharpen_fg.c', 'sharpen_smaa.c', 'sharpen_cmaa.c', 'sharpen_temporal.c', 'sharpen_nn.c', 'sharpen_flow.c', 'sharpen_obj.c', 'sharpen_gputime.c', 'sharpen_still.c', 'sharpen_ahead.c']
     sharpen_deps = [egl_dep, gbm_dep, gles_dep]
     sharpen_args = ['-DHAVE_SHARPEN']
   endif
@@ -69,7 +69,7 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
       suite: 'shell', timeout: 30)  # the filter's window side over a fake Wayland: a resize never shows a slot's old wl_buffer
     framegen_life = executable('framegen-life-test', ['../../tests/native/framegen-life.c', 'dmabuf.c', 'sharpen_win.c', 'framegen.c', 'framegen_clock.c', generated], objects: sharpen_test.extract_objects(sharpen_src),
         include_directories: include_directories('.'), dependencies: sharpen_deps + [cairo_dep, wl_client_dep, xkb_dep, dependency('threads'), meson.get_compiler('c').find_library('m')], c_args: sharpen_args, link_language: 'cpp')
-    foreach n, args : {'filter': ['LIFE_FILTER=1', 'LIFE_RESIZE=20'], 'native': ['LIFE_FILTER=0'], 'close': ['LIFE_FILTER=0', 'LIFE_CLOSE=400']}
+    foreach n, args : {'filter': ['LIFE_FILTER=1', 'LIFE_RESIZE=20'], 'native': ['LIFE_FILTER=0'], 'resize': ['LIFE_FILTER=0', 'LIFE_RESIZE=20'], 'close': ['LIFE_FILTER=0', 'LIFE_CLOSE=400']}
       test('framegen-life-' + n, framegen_life, args: args, suite: 'shell', timeout: 60, is_parallel: false)  # frame generation over a fake compositor: every app buffer goes back once, nothing is left after the windows
     endforeach
   endif

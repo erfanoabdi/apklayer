@@ -891,6 +891,16 @@ run = ["python3 -u tests/vm/progressbar.py"]
 apps = ["hello-input"]
 run = ["python3 -u tests/vm/fkeys.py"]
 
+[nsc]
+# the app's network_security_config in the default trust manager a content provider and Application.onCreate take, component hosts too; another private CA stays refused
+apps = ["hello-nsc"]
+run = ["tests/vm/nsc.sh"]
+
+[density]
+# the display's density before an app's window is configured: attachBaseContext, a configuration copied there, onCreate, a process without a window
+apps = ["hello-density"]
+run = ["tests/vm/density.sh"]
+
 [cipher]
 # a Cipher works again after a failed decrypt (Conscrypt overlay OpenSSLEvpCipher; Gameloft's licence check)
 apps = ["hello-cipher"]

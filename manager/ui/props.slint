@@ -116,8 +116,8 @@ Overlay {
                         }
                         if root.view == "Window" && root.card(1) : TextCard {
                             tight: root.tight;
-                            text: "How the windows of instance " + Backend.instance + " open: at the app's own size, maximized, or fullscreen without a title bar (F11 leaves it). From an app's next start; an app's Display tab can set its own.";
-                            ChoiceRow { labels: ["Normal","Maximized","Fullscreen"]; values: ["","maximized","fullscreen"]; current: Backend.window-open-setting; cap: Metrics.col-width; min-cell: root.tight ? 88px : 104px; chosen(v) => { Backend.set-setting("window-open", v); } }
+                            text: "How the windows of instance " + Backend.instance + " open: at the app's own size, maximized (automatic on a PC and a tablet), or fullscreen without a title bar (F11 leaves it). From an app's next start; an app's Display tab can set its own.";
+                            ChoiceRow { labels: [root.tight ? "Auto" : "Automatic","Normal","Maximized","Fullscreen"]; values: ["","normal","maximized","fullscreen"]; current: Backend.window-open-setting; cap: Metrics.col-width; min-cell: root.tight ? 88px : 104px; chosen(v) => { Backend.set-setting("window-open", v); } }
                         }
                         if root.view == "Window" && root.card(2) : TextCard {
                             tight: root.tight;

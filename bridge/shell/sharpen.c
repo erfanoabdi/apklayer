@@ -149,9 +149,40 @@ static GLuint program_vs(const char *vs, const char *fs)
 
 static GLuint program(const char *fs) { return program_vs(VS, fs); }
 
+/* A program whose build is only started, and the wait for it: a driver with compiler threads builds what was started side by side as long as nobody asks for a
+ * result (NVIDIA, the motion pass's 34 programs with an empty shader cache: 2.6 -> 1.4 s) */
+static GLuint program_start(const char *fs)
+{
+    const char *src[2] = { VS, fs };
+    GLuint p = glCreateProgram();
+    for (int i = 0; i < 2; i++) {
+        GLuint o = glCreateShader(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+        glShaderSource(o, 1, &src[i], NULL);
+        glCompileShader(o);
+        glAttachShader(p, o);
+        glDeleteShader(o);  /* gone with the program */
+    }
+    glBindAttribLocation(p, 0, "p");
+    glLinkProgram(p);
+    return p;
+}
+
+GLuint sh_program_built(GLuint p)
+{
+    GLint ok = 0;
+    if (!p) return 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (ok) return p;
+    char log[512] = "";
+    glGetProgramInfoLog(p, sizeof log, NULL, log);
+    fprintf(stderr, "[sharpen] program: %s\n", log);
+    glDeleteProgram(p);
+    return 0;
+}
+
 /* a fragment shader changed before it is built: hp, its 16 bit math (mediump) in highp (RCAS, APKLAYER_SHARPEN_FP16=0); 2d: reading a plain 2D texture (the
  * external-image extension line dropped and the sampler type changed) */
-static GLuint program_as(const char *fs, int hp, int is2d)
+static GLuint program_by(GLuint (*build)(const char *), const char *fs, int hp, int is2d)
 {
     static const char ext[] = "#extension GL_OES_EGL_image_external : require\n", mp[] = "precision mediump float;", hpl[] = "precision highp float;  ";
     char *t = strdup(fs), *q;
@@ -161,10 +192,12 @@ static GLuint program_as(const char *fs, int hp, int is2d)
         if ((q = strstr(t, ext))) memmove(q, q + sizeof ext - 1, strlen(q + sizeof ext - 1) + 1);
         while ((q = strstr(t, "samplerExternalOES"))) { memcpy(q, "sampler2D", 9); memmove(q + 9, q + 18, strlen(q + 18) + 1); }
     }
-    GLuint g = program(t);
+    GLuint g = build(t);
     free(t);
     return g;
 }
+
+static GLuint program_as(const char *fs, int hp, int is2d) { return program_by(program, fs, hp, is2d); }
 
 static GLuint program_2d(const char *fs) { return program_as(fs, 0, 1); }
 
@@ -205,6 +238,8 @@ static int device_open(struct sharpen *s, const char *node)
     const char *gl = (const char *)glGetString(GL_EXTENSIONS);
     if (!gl || !strstr(gl, "GL_OES_EGL_image_external") || !strstr(gl, "GL_OES_EGL_image")) { eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); eglDestroyContext(dpy, ctx); goto fail_term; }
     s->drm_fd = fd; s->gbm = gbm; s->dpy = dpy; s->ctx = ctx;
+    void (*threads)(GLuint) = strstr(gl, "GL_KHR_parallel_shader_compile") ? (void *)eglGetProcAddress("glMaxShaderCompilerThreadsKHR") : NULL;
+    if (threads) threads(4);  /* for programs started together (sh_program_start) */
     s->create_image = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
     s->destroy_image = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
     s->image_target = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
@@ -215,6 +250,7 @@ static int device_open(struct sharpen *s, const char *node)
         s->dup_fence = (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID");
         s->wait_sync = (PFNEGLWAITSYNCKHRPROC)eglGetProcAddress("eglWaitSyncKHR");
     }
+    sh_context_new(s);
     return 1;
 fail_term:
     eglTerminate(dpy);
@@ -993,6 +1029,8 @@ static int readback_impl(struct sharpen *s, int slot, void *rgba)
 /* the helpers sharpen_fg.c uses (sharpen_int.h) */
 GLuint sh_program(const char *fs) { return program(fs); }
 GLuint sh_program_2d(const char *fs) { return program_2d(fs); }
+GLuint sh_program_start(const char *fs) { return program_start(fs); }
+GLuint sh_program_start_2d(const char *fs) { return program_by(program_start, fs, 0, 1); }
 GLuint sh_rt_ensure(struct rt *r, int w, int h) { return rt_ensure(r, w, h); }
 int sh_pick_slot(struct sharpen *s, int ow, int oh, int *fresh) { return pick_slot(s, ow, oh, fresh); }
 int sh_slot_make(struct sharpen *s, struct slot *o, int w, int h) { return slot_make(s, o, w, h); }
