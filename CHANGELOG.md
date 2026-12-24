@@ -1,3 +1,6 @@
+## 2026-12-24: bionic_translation 0096: the stream of __fwrite_chk
+- __fwrite_chk passed bionic's FILE* (stderr is &__sF[2]) to glibc, which crashed; 0022 maps the other fortified stdio functions. Abseil's logging writes its first line to stderr through it: a map app with a recent Abseil in its native library died at its start, and runs now (NixOS phone, arm64).
+
 ## 2026-12-24: The display's density before the app's first code
 - Until the window's first configure an app process had density 1.0, also in Application.attachBaseContext and onCreate. The CLI passes the density the stack found (display.prop) as -Dapklayer.density, and the process's first configuration has it, component hosts included.
 - An app that copies the configuration in attachBaseContext to set its locale kept 1.0: its interface was tiny on a 480 dpi phone. A map library reads the density once in onCreate: its labels were a third of their size.
