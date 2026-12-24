@@ -520,6 +520,8 @@ static void revalidate(struct fgwin *fg, long long now)
         /* by place: the end of one pair is the start of the next. Never more than a quarter refresh: a sixteenth of a long pair is about a whole one (10 fps
          * on 144 Hz), and the kept picture then stood still for a refresh (fgsim: 2.3 stills a 10 s -> 0.04) */
         int fits = fabs(p.pos - q->pos) <= fmin(per / 4, 0.0625 * (fg->arr_of[p.b & 15] - fg->arr_of[p.a & 15]));
+        /* nor is one still being drawn dropped when a new one could not be ready by its refresh: a picture a little off its place instead of none */
+        if (!q->ready && disp0 + (double)(q->idx - idx0) * per - (double)now < fgc_draw_us(fg)) continue;
         if (!fits && !(near && p.a == q->a && p.b == q->b)) { if (fgc_debug()) fg->st_redraw += fg->nq - i; drop_from(fg, i); return; }
     }
 }
