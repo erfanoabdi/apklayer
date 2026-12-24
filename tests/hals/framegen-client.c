@@ -3,6 +3,7 @@
  *   framegen-client <name> <fps> <seconds> <width> <height> <buffers> <pixels a frame> [<iterations a pass> <passes a frame>]
  * With the last two it is a GPU-bound game (tests/vm/framegen-load.py): so much more GPU work a frame (gpu-burn.h), at an app's low priority, and the next
  * frame is queued before the last one is done, so the GPU never waits for it.
+ * FG_FLUSH=n: every n of those passes are a submission of their own, as a real game's render passes are.
  * The pattern: cells of 16 x 16 pixels, their colours from cell() below, moved left by <pixels a frame> each frame, and a still block of 96 x 48 in the top
  * left corner (a HUD). The test computes the same picture to tell which frame is on screen. Output, times in seconds of CLOCK_MONOTONIC:
  *   frame <n> <time>        presented
@@ -183,7 +184,7 @@ int main(int argc, char **argv)
         if (s < 0) break;
         slot = s;
         if (passes > 0) {
-            if (from >= start + heavy_from && (!heavy_s || from < start + heavy_s)) burn_draw(&burn, iter, passes);
+            if (from >= start + heavy_from && (!heavy_s || from < start + heavy_s)) burn_pieces(&burn, iter, passes);
             glUseProgram(program); glBindVertexArray(vao); glViewport(0, 0, w, h);
         }
         glBindFramebuffer(GL_FRAMEBUFFER, fbo[s]);
