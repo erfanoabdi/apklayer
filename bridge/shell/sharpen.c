@@ -47,12 +47,12 @@
  * Where our motion does not hold (ct, sflow_cut: our picture is b whole there), all of it is ZeroFG's but the HUD's pixels: b has the HUD where it belongs */
 static const char *FS_ZCAS =
     "precision highp float;\n"
-    "uniform sampler2D tex; uniform sampler2D tex2; uniform sampler2D sm; uniform sampler2D sp; uniform sampler2D mv; uniform sampler2D gmv; uniform sampler2D ct; uniform float hist; uniform float t;\n"
+    "uniform sampler2D tex; uniform sampler2D tex2; uniform sampler2D sm; uniform sampler2D sp; uniform sampler2D mv; uniform sampler2D gmv; uniform sampler2D ct; uniform float hist; uniform float t; uniform sampler2D hc; uniform vec2 hs;\n"
     "uniform vec2 px; uniform vec2 px2; uniform float amt; uniform float w2; varying vec2 uv; float w0;\n"
     ENC GLOB
     "vec3 T(float x, float y) { vec3 z = texture2D(tex, uv + vec2(x, y) * px).rgb; return w0 > 0.0 ? mix(z, texture2D(tex2, uv + vec2(x, y) * px2).rgb, w0) : z; }\n"
     "float both(vec2 p) { return min(texture2D(sm, p).r, texture2D(sp, p).r); }\n"
-    "float hud(vec2 p) { vec2 o = 1.5 * px2; return max(max(both(p), max(both(p + o), both(p - o))), max(both(p + vec2(o.x, -o.y)), both(p + vec2(-o.x, o.y)))); }\n"  /* and 1.5 pixels round p: its soft edge */
+    "float hud(vec2 p) { if (texture2D(hc, p * hs).r == 0.0) return 0.0; vec2 o = 1.5 * px2; return max(max(both(p), max(both(p + o), both(p - o))), max(both(p + vec2(o.x, -o.y)), both(p + vec2(-o.x, o.y)))); }\n"  /* and 1.5 pixels round p: its soft edge */
     "float from(vec2 d) { return max(hud(uv - t * d), hud(uv + (1.0 - t) * d)); }\n"
     "void main() {\n"
     "  w0 = w2;\n"

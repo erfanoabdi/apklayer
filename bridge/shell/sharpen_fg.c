@@ -178,7 +178,15 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
     int direct = cas && hyb <= 0 && zfg_sharpens(s->zfg, &zo);  /* apklayer patch: ZeroFG sharpens into the slot itself: no zmid, no blit, no GL pass */
     if (direct) cas = 0;
     if (cas && (!s->zmid.bo || s->zmid.w != za.w || s->zmid.h != za.h)) {
-        if (sh_slot_make(s, &s->zmid, za.w, za.h) < 0) { sh_slot_free(s, &s->zmid); cas = 0; }
+        /* one of the modifiers ZeroFG's compute writes, where there is one (NVIDIA's compressed ones are not): no copy into zmid */
+        uint64_t all[64], can[64];
+        int n = s->accept_n, m = 0;
+        memcpy(all, s->accept, sizeof all);
+        for (int i = 0; i < n; i++) if (zfg_writes(s->zfg, DRM_FORMAT_XRGB8888, all[i])) can[m++] = all[i];
+        if (m > 0) { memcpy(s->accept, can, (size_t)m * sizeof can[0]); s->accept_n = m; }
+        int made = sh_slot_make(s, &s->zmid, za.w, za.h);
+        memcpy(s->accept, all, sizeof all); s->accept_n = n;
+        if (made < 0) { sh_slot_free(s, &s->zmid); cas = 0; }
         else s->zmid_new = 1;
     }
     struct zfg_buf zk = zo;  /* where ZeroFG's picture goes: zmid, then FS_ZCAS into slot k */
@@ -252,6 +260,11 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
         glActiveTexture(GL_TEXTURE6);
         glBindTexture(GL_TEXTURE_2D, ours ? sflow_cut(s->flow, s->fg_ida, s->fg_idb) : 0);
         glUniform1i(glGetUniformLocation(s->zcas_prog, "ct"), 6);
+        float hs[2] = { 1, 1 };
+        glActiveTexture(GL_TEXTURE7);
+        glBindTexture(GL_TEXTURE_2D, ht[0] ? sflow_hud_cells(s->flow, s->fg_ida, s->fg_idb, &hs[0], &hs[1]) : 0);
+        glUniform1i(glGetUniformLocation(s->zcas_prog, "hc"), 7);
+        glUniform2f(glGetUniformLocation(s->zcas_prog, "hs"), hs[0], hs[1]);
         glUniform2f(glGetUniformLocation(s->zcas_prog, "px2"), 1.0f / (float)o->w, 1.0f / (float)o->h);
         glUniform1f(glGetUniformLocation(s->zcas_prog, "w2"), ours ? hyb : 0.0f);
         glActiveTexture(GL_TEXTURE0);

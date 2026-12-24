@@ -65,6 +65,7 @@ struct zfg {
     int mode;  // 0 Zero, 1 ReallyZero
     int zw, zh; VkFormat zfmt;
     VkImage mid; VkDeviceMemory midmem; VkImageView midview; int mid_new;  // ZeroFG's output at the input size, blitted or sharpened into the slot
+    uint64_t st_mod; VkFormat st_fmt; int st_ok;  // the last output's modifier and format, and whether compute can write them (zfg_draw)
     int store;  // the device writes storage images of no declared format (BGRA8 slots)
     int cas_state;  // zcas.comp's pipeline: 0 not made yet, 1 there, -1 not possible
     VkSampler cas_smp; VkDescriptorSetLayout cas_dl; VkPipelineLayout cas_pl; VkPipeline cas_pipe; VkDescriptorPool cas_dp;
@@ -300,6 +301,7 @@ static int device_make(zfg *z, VkPhysicalDevice pd, const zfg_buf *probe)
     f2.features.shaderStorageImageExtendedFormats = VK_TRUE;
     f2.features.shaderStorageImageWriteWithoutFormat = hf.features.shaderStorageImageWriteWithoutFormat;
     z->store = hf.features.shaderStorageImageWriteWithoutFormat == VK_TRUE;
+    if (!z->store && z->mode) NO("no writes to storage images without a format");  // apklayer patch: ReallyZero's output (df_common.glsl)
     VkDeviceCreateInfo di = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     di.pNext = &f2; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi; di.enabledExtensionCount = (uint32_t)nw; di.ppEnabledExtensionNames = want;
     if (common.dev && common.pd == pd) z->dev = common.dev;
@@ -448,6 +450,16 @@ extern "C" void zfg_close(struct zfg *z)
     delete z;
 }
 
+// compute can write a buffer of this format and modifier
+static int storable(zfg *z, VkFormat fmt, uint64_t modifier)
+{
+    VkPhysicalDeviceExternalImageFormatInfo xi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+    VkPhysicalDeviceImageDrmFormatModifierInfoEXT mi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT, &xi, modifier, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr };
+    VkPhysicalDeviceImageFormatInfo2 fi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &mi, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, VK_IMAGE_USAGE_STORAGE_BIT, 0 };
+    VkImageFormatProperties2 fp = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
+    return z->store && fmt != VK_FORMAT_UNDEFINED && z->vkGetPhysicalDeviceImageFormatProperties2(z->pd, &fi, &fp) == VK_SUCCESS;
+}
+
 // out as a storage image: its modifier must allow that usage. -1 is remembered: the slots of a window share one modifier (apklayer patch)
 extern "C" int zfg_sharpens(struct zfg *z, const struct zfg_buf *out)
 {
@@ -455,11 +467,7 @@ extern "C" int zfg_sharpens(struct zfg *z, const struct zfg_buf *out)
     if (z->cas_state > 0 && get(z, out, 2)) return 1;
     const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_DIRECT");  // 0: zmid and the GL pass as before (a test knob)
     VkFormat fmt = vkfmt(out->fourcc);
-    VkPhysicalDeviceExternalImageFormatInfo xi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
-    VkPhysicalDeviceImageDrmFormatModifierInfoEXT mi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT, &xi, out->modifier, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr };
-    VkPhysicalDeviceImageFormatInfo2 fi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &mi, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, VK_IMAGE_USAGE_STORAGE_BIT, 0 };
-    VkImageFormatProperties2 fp = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
-    int ok = !(e && !strcmp(e, "0")) && fmt != VK_FORMAT_UNDEFINED && z->vkGetPhysicalDeviceImageFormatProperties2(z->pd, &fi, &fp) == VK_SUCCESS &&
+    int ok = !(e && !strcmp(e, "0")) && storable(z, fmt, out->modifier) &&
              (z->cas_pipe || cas_make(z) == 0) && get(z, out, 2);
     if (ok) { z->cas_state = 1; return 1; }
     queue_idle(z);
@@ -468,6 +476,9 @@ extern "C" int zfg_sharpens(struct zfg *z, const struct zfg_buf *out)
     fprintf(stderr, "[sharpen] ZeroFG: output modifier 0x%llx not written by compute: sharpened by GL\n", (unsigned long long)out->modifier);
     return 0;
 }
+
+// ReallyZero can write a buffer of ours with this modifier itself (zfg_draw): only pictures it draws unsharpened (apklayer patch)
+extern "C" int zfg_writes(struct zfg *z, uint32_t fourcc, uint64_t modifier) { return z && z->dev && z->mode && storable(z, vkfmt(fourcc), modifier); }
 
 static void forget_ino(zfg *z, ino_t ino);
 
@@ -636,7 +647,14 @@ extern "C" int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg
 {
     *fence = -1;
     if (!z || !z->zi || !(t > 0.0f && t < 1.0f) || a->w != b->w || a->h != b->h || a->fourcc != b->fourcc) { if (wait_fd >= 0) close(wait_fd); return -1; }
-    Ent *ea = get(z, a, 0), *eb = get(z, b, 0), *eo = get(z, out, amt > 0 ? 2 : 1);
+    // apklayer patch: at the pictures' own size ReallyZero (its shaders name no output format) writes into out itself where compute can: the copy from mid cost 11 us of a 1280x720 picture on an RTX 5060 Ti
+    static int no_direct = -1;
+    if (no_direct < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_DIRECT"); no_direct = e && !strcmp(e, "0"); }  // 0: always through mid (a test knob)
+    if (z->st_mod != out->modifier || z->st_fmt != vkfmt(out->fourcc)) { z->st_mod = out->modifier; z->st_fmt = vkfmt(out->fourcc); z->st_ok = storable(z, z->st_fmt, z->st_mod); }
+    Ent *ea = get(z, a, 0), *eb = get(z, b, 0), *eo = nullptr;
+    int into = z->mode && amt <= 0 && !no_direct && z->st_ok && out->w == a->w && out->h == a->h;
+    if (into && !(eo = get(z, out, 2))) into = z->st_ok = 0;
+    if (!eo) eo = get(z, out, amt > 0 ? 2 : 1);
     if (!ea || !eb || !eo || size_engine(z, a->w, a->h, ea->fmt) < 0) { if (wait_fd >= 0) close(wait_fd); return -1; }
     int ci = z->next;
     z->next = (z->next + 1) % CTXS;
@@ -653,14 +671,15 @@ extern "C" int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg
         barrier(z, cb, e->img, e->seen ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, fq, oq, 0, VK_ACCESS_SHADER_READ_BIT);
         e->seen = 1;
     }
-    barrier(z, cb, z->mid, z->mid_new ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+    if (into) barrier(z, cb, eo->img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, 0, VK_ACCESS_SHADER_WRITE_BIT);
+    else barrier(z, cb, z->mid, z->mid_new ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
             VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-    z->mid_new = 0;
+    if (!into) z->mid_new = 0;
     auto wrap = [&](VkImage im, VkImageView v, VkFormat f, VkImageLayout l, VkImageUsageFlags u, uint64_t seq) {
         zerofg::Image r; r.image = im; r.view = v; r.layout = l; r.format = f; r.width = (uint32_t)a->w; r.height = (uint32_t)a->h; r.usage = u; r.sequence = seq; return r; };
     zerofg::Status st = z->zi->Interpolate(cb, (uint32_t)ci, wrap(ea->img, ea->view, ea->fmt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, seqa),
         wrap(eb->img, eb->view, eb->fmt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, seqb), t,
-        wrap(z->mid, z->midview, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0));
+        wrap(into ? eo->img : z->mid, into ? eo->view : z->midview, VK_FORMAT_A2B10G10R10_UNORM_PACK32 /* what the engine was sized for; its shaders write any */, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0));
     if (st != zerofg::Status::kSuccess) {
         static int said;
         if (!said++) fprintf(stderr, "[sharpen] ZeroFG: Interpolate failed (status %d)\n", (int)st);
@@ -669,7 +688,8 @@ extern "C" int zfg_draw(struct zfg *z, const struct zfg_buf *a, const struct zfg
         return -1;
     }
     // ZeroFG's picture (the input size) into the output slot (the window's size), released to its consumer (the compositor)
-    if (amt > 0) {  // apklayer patch: sharpened by zcas.comp in one step (no blit into a dmabuf of 8 bits, no GL pass, no fence between the two APIs)
+    if (into) barrier(z, cb, eo->img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, z->foreign ? z->qf : VK_QUEUE_FAMILY_IGNORED, fq, VK_ACCESS_SHADER_WRITE_BIT, 0);
+    else if (amt > 0) {  // apklayer patch: sharpened by zcas.comp in one step (no blit into a dmabuf of 8 bits, no GL pass, no fence between the two APIs)
         barrier(z, cb, z->mid, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         barrier(z, cb, eo->img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, 0, VK_ACCESS_SHADER_WRITE_BIT);
         VkDescriptorImageInfo in = { VK_NULL_HANDLE, z->midview, VK_IMAGE_LAYOUT_GENERAL }, oi = { VK_NULL_HANDLE, eo->view, VK_IMAGE_LAYOUT_GENERAL };

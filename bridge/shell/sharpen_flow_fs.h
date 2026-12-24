@@ -52,23 +52,28 @@ static const char *FS_SEARCH =
     "  gl_FragColor = vec4(enc(best.x), enc(best.y)); }\n";
 
 /* the global motion: a candidate tested at every level, exact to a fraction of an output pixel, so a camera pan, zoom or
- * roll is not quantized to the field's texel steps. gmode: the most common 1/32 vector (8x8 samples); gcost(T): the robust forward cost over a
+ * roll is not quantized to the field's texel steps. gvote, gmode: the most common 1/32 vector (8x8 samples); gcost(T): the robust forward cost over a
  * sparse grid (16x12) of the 1/4 level of 33x33 translations round it, GS output pixels apart; gcost(A): then 17x17 zoom s / roll r (AS apart)
  * about the centre on top of that translation; gcol / gmin: the least cost of a grid, refined by a parabola, as a position in grid steps;
  * gfin: the model as 3 texels (translation; s, r H/W; r W/H) for glob(). */
 #define GS "2.0"
 #define AS "0.0075"
-static const char *FS_GMODE =
+#define GMP "vec2 gp8(float x, float y) { vec2 p = 0.08 + 0.84 * (vec2(x, y) + 0.5) / 8.0; return (floor(p / cpx) + 0.5) * cpx; }\n"
+static const char *FS_GVOTE =  /* 8x8: how many of the 64 vectors lie within 1.5 texels of this pixel's (gmode counted all 64 in its one pixel: 23 us on an RTX 5060 Ti) */
     "precision highp float;\n"
     "uniform sampler2D cmv; uniform vec2 cpx; varying vec2 uv;\n"
-    ENC
-    "void main() { vec2 v[64];\n"
-    "  for (int i = 0; i < 64; i++) { int r = i / 8; vec2 p = 0.08 + 0.84 * (vec2(float(i - r * 8), float(r)) + 0.5) / 8.0; p = (floor(p / cpx) + 0.5) * cpx;\n"
-    "    vec4 e = texture2D(cmv, p); v[i] = vec2(dec(e.xy), dec(e.zw)); }\n"
-    "  vec2 best = vec2(0.0); float bn = 0.0;\n"
-    "  for (int i = 0; i < 64; i++) { float n = 0.0; for (int j = 0; j < 64; j++) { vec2 q = abs(v[i] - v[j]) / cpx; n += max(q.x, q.y) < 1.5 ? 1.0 : 0.0; }\n"
-    "    if (n > bn) { bn = n; best = v[i]; } }\n"
-    "  gl_FragColor = vec4(enc(best.x), enc(best.y)); }\n";
+    ENC GMP
+    "vec2 v(float x, float y) { vec4 e = texture2D(cmv, gp8(x, y)); return vec2(dec(e.xy), dec(e.zw)); }\n"
+    "void main() { vec2 c = floor(uv * 8.0), o = v(c.x, c.y); float n = 0.0;\n"
+    "  for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) { vec2 q = abs(o - v(float(x), float(y))) / cpx; n += max(q.x, q.y) < 1.5 ? 1.0 : 0.0; }\n"
+    "  gl_FragColor = vec4(n / 255.0); }\n";
+static const char *FS_GMODE =
+    "precision highp float;\n"
+    "uniform sampler2D cmv; uniform sampler2D gv; uniform vec2 cpx;\n"
+    ENC GMP
+    "void main() { vec2 b = vec2(0.0); float bn = 0.0;\n"
+    "  for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) { vec2 c = vec2(float(x), float(y)); float n = texture2D(gv, (c + 0.5) / 8.0).r; if (n > bn) { bn = n; b = c; } }\n"
+    "  vec4 e = texture2D(cmv, gp8(b.x, b.y)); gl_FragColor = vec4(enc(dec(e.xy)), enc(dec(e.zw))); }\n";
 #define GCOST(N, H, D) \
     "precision highp float;\n" \
     "uniform sampler2D la; uniform sampler2D lb; uniform sampler2D gm; uniform sampler2D gp; uniform vec2 opx; varying vec2 uv;\n" \
@@ -330,6 +335,14 @@ static const char *FS_SCELL =
     "void main() { vec2 o = floor(gl_FragCoord.xy) * 4.0 * d + 0.5 * d; float m = 0.0;\n"
     "  for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) m = max(m, texture2D(sm, (o + d * vec2(float(x), float(y))) * spx).r);\n"
     "  gl_FragColor = vec4(step(0.02, m)); }\n";
+/* where a pair and the one before both have marks (FS_ZCAS's HUD), once per pair: 1 for a cell of 8 x 8 pixels with a mark over 0.1 in both. Read bilinearly it is over
+ * 0 wherever such a mark lies within 4 pixels: elsewhere (most of a moving world, whose lone marks do not stay) the mix reads neither mask */
+static const char *FS_HCELL =
+    "precision highp float;\n"
+    "uniform sampler2D sm; uniform sampler2D sp; uniform vec2 spx;\n"
+    "void main() { vec2 o = floor(gl_FragCoord.xy) * 8.0 + 1.0; float m = 0.0;\n"
+    "  for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) { vec2 p = (o + 2.0 * vec2(float(x), float(y))) * spx; m = max(m, min(texture2D(sm, p).r, texture2D(sp, p).r)); }\n"
+    "  gl_FragColor = vec4(step(0.02, m)); }\n";
 #define NEAR "uniform sampler2D cm; uniform vec2 cs;\nbool near() { return texture2D(cm, uv * cs).r > 0.02; }\n"
 
 /* the static mask's holes filled, once per pair at the output size: a pixel about the same in a and b (a flat bar, a glyph's inside, a stroke over
@@ -383,18 +396,21 @@ static const char *FS_OCC =
 /* FS_INTERP's two samples: bilinear, or (the sharp variant, the GPU budget permitting) Catmull-Rom in 5 bilinear taps, clamped to the 2 x 2 texels
  * round the sample (no ringing) and bilinear where those span a hard edge (a box-filtered 1-pixel line moves exactly under bilinear; the cubic
  * overshoots it). Bilinear at a fractional position blurs by up to half a pixel: the in-between pictures were softer than the app's own frames
- * (a pulse in sharpness while the camera moves). Taken from the source's texel grid (opx: the source is at the output size) */
+ * (a pulse in sharpness while the camera moves). Taken from the source's texel grid (opx: the source is at the output size). The five taps are left out where the sample
+ * falls on a texel (what stands still: the texel is the answer), where the four texels differ by one level at most, and where the bilinear one counts alone */
 #define SAMPLES_BILINEAR "vec3 ca(vec2 p) { return texture2D(texA, p).rgb; }\nvec3 cb(vec2 p) { return texture2D(texB, p).rgb; }\n"
 #define CR(N, S) \
-    "vec3 " N "(vec2 p) { vec2 sp = p / opx, tp = floor(sp - 0.5) + 0.5, f = sp - tp;\n" \
+    "vec3 " N "(vec2 p) { vec2 sp = p / opx, tp = floor(sp - 0.5) + 0.5, f = sp - tp, z = min(f, 1.0 - f);\n" \
+    "  if (max(z.x, z.y) < 0.00390625) return texture2D(" S ", p).rgb;\n" \
+    "  vec3 c00 = texture2D(" S ", tp * opx).rgb, c10 = texture2D(" S ", (tp + vec2(1.0, 0.0)) * opx).rgb, c01 = texture2D(" S ", (tp + vec2(0.0, 1.0)) * opx).rgb, c11 = texture2D(" S ", (tp + 1.0) * opx).rgb;\n" \
+    "  vec3 lo = min(min(c00, c10), min(c01, c11)), hi = max(max(c00, c10), max(c01, c11)), bl = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y), e = hi - lo; float h = dot(e, vec3(0.299, 0.587, 0.114));\n" \
+    "  if (max(e.x, max(e.y, e.z)) < 0.006 || h >= 0.5) return bl;\n" \
     "  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);\n" \
     "  vec2 w12 = w1 + w2, t0 = (tp - 1.0) * opx, t3 = (tp + 2.0) * opx, t12 = (tp + w2 / w12) * opx;\n" \
     "  vec3 r = texture2D(" S ", vec2(t12.x, t0.y)).rgb * (w12.x * w0.y) + texture2D(" S ", vec2(t0.x, t12.y)).rgb * (w0.x * w12.y) + texture2D(" S ", t12).rgb * (w12.x * w12.y)\n" \
     "    + texture2D(" S ", vec2(t3.x, t12.y)).rgb * (w3.x * w12.y) + texture2D(" S ", vec2(t12.x, t3.y)).rgb * (w12.x * w3.y);\n" \
-    "  vec3 c00 = texture2D(" S ", tp * opx).rgb, c10 = texture2D(" S ", (tp + vec2(1.0, 0.0)) * opx).rgb, c01 = texture2D(" S ", (tp + vec2(0.0, 1.0)) * opx).rgb, c11 = texture2D(" S ", (tp + 1.0) * opx).rgb;\n" \
-    "  vec3 lo = min(min(c00, c10), min(c01, c11)), hi = max(max(c00, c10), max(c01, c11)), bl = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);\n" \
     "  r = clamp(r / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y), lo, hi);\n" \
-    "  return mix(r, bl, smoothstep(0.25, 0.5, dot(hi - lo, vec3(0.299, 0.587, 0.114)))); }\n"
+    "  return mix(r, bl, smoothstep(0.25, 0.5, h)); }\n"
 #define SAMPLES_SHARP CR("ca", "texA") CR("cb", "texB")
 
 /* A cut (a scene change, a menu, a turn past the search's reach): the finished field carries little of a into b. As zerofg/shaders/df/df_cut.comp, on this field.
