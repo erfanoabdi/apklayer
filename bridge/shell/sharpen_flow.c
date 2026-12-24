@@ -286,7 +286,7 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
     return k;
 }
 
-/* pair k's light field made finer (FS_LK, two steps) for pictures shown alone, once a pair: the field to draw with. Beside the pair's own: the hybrid may draw the pair again */
+/* pair k's light field made finer (FS_LK) for pictures shown alone, once a pair: the field to draw with. Beside the pair's own: the hybrid may draw the pair again */
 static struct rt *fine(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, int k, int ow, int oh)
 {
     struct rt *mv = &f->c[k].mv, *fv = &f->c[k].fv;
@@ -294,15 +294,12 @@ static struct rt *fine(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, in
     if (f->c[k].fine) return fv;
     w[0] = (ow + 3) / 4; h[0] = (oh + 3) / 4;
     for (int i = 1; i < 4; i++) { w[i] = (w[i - 1] + 1) / 2; h[i] = (h[i - 1] + 1) / 2; }
-    int pa = f->lk && rt_ensure(fv, mv->w, mv->h) && rt_ensure(&f->tmv, mv->w, mv->h) ? pyramid(f, rt_ensure, ext, a, f->c[k].a, w, h, -1) : -1;
+    int pa = f->lk && rt_ensure(fv, mv->w, mv->h) ? pyramid(f, rt_ensure, ext, a, f->c[k].a, w, h, -1) : -1;
     int pb = pa < 0 ? -1 : pyramid(f, rt_ensure, ext, b, f->c[k].b, w, h, pa);
     if (pb < 0) return mv;
-    for (int i = 0; i < 2; i++) {
-        struct rt *dst = i ? fv : &f->tmv;
-        pass(f->lk, dst->fbo, dst->w, dst->h);
-        bind(f->lk, "la0", 0, GL_TEXTURE_2D, f->py[pa].l[0].tex); bind(f->lk, "lb0", 1, GL_TEXTURE_2D, f->py[pb].l[0].tex);
-        bind(f->lk, "mv", 2, GL_TEXTURE_2D, i ? f->tmv.tex : mv->tex); bind(f->lk, "gk", 3, GL_TEXTURE_2D, f->c[k].gk.tex); tri();
-    }
+    pass(f->lk, fv->fbo, fv->w, fv->h);
+    bind(f->lk, "la0", 0, GL_TEXTURE_2D, f->py[pa].l[0].tex); bind(f->lk, "lb0", 1, GL_TEXTURE_2D, f->py[pb].l[0].tex);
+    bind(f->lk, "mv", 2, GL_TEXTURE_2D, mv->tex); bind(f->lk, "gk", 3, GL_TEXTURE_2D, f->c[k].gk.tex); tri();
     f->c[k].fine = 1;
     return fv;
 }

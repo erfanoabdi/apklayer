@@ -278,23 +278,25 @@ static const char *FS_VERIFY =
     "    if (fc(u) < c) v = u; }\n"
     "  gl_FragColor = vec4(enc(v.x), enc(v.y)); }\n";
 
-/* the light field made finer where the light picture is shown alone (fine() in sharpen_flow.c), twice: a least-squares (Lucas-Kanade) step of each vector on 5 x 5 texels of
- * the 1/4 level, from the brightness gradients there. The V-shaped fits before it are a fraction of a pixel off, which the average with ZeroFG's picture hides. A zero
- * vector (a HUD, a still) stays, and a flat window hardly moves its vector (lam) */
+/* the light field made finer where the light picture is shown alone (fine() in sharpen_flow.c): two least-squares (Lucas-Kanade) steps of each vector on 5 x 5 texels of the
+ * 1/4 level, from the brightness gradients there. The V-shaped fits before it are a fraction of a pixel off, which the average with ZeroFG's picture hides. A zero
+ * vector (a HUD, a still) stays, and a flat window hardly moves its vector (LAM). One read of 7 x 7 serves the differences and the gradients, the second step
+ * keeps the gradients: 146 reads (two passes that read each gradient took 500: 0.05 ms a pair at 1080p on an RTX 5060 Ti) */
 static const char *FS_LK =
     "precision highp float;\n"
     "uniform sampler2D mv; uniform sampler2D la0; uniform sampler2D lb0; uniform sampler2D gk; uniform vec2 px; varying vec2 uv;\n"
     ENC
-    "const float lam = 0.002;\n"
-    "void main() { vec4 o = texture2D(mv, uv); vec2 v = vec2(dec(o.xy), dec(o.zw)), h = 0.5 * v, q = 0.5 * px, ex = vec2(q.x, 0.0), ey = vec2(0.0, q.y), r = vec2(0.0);\n"
+    "const float LAM = 0.002;\n"
+    "void main() { vec4 o = texture2D(mv, uv); vec2 v = vec2(dec(o.xy), dec(o.zw)), q = 0.5 * px, g[25]; float S[49], E[49];\n"
     "  if (v == vec2(0.0)) { gl_FragColor = o; return; }\n"
-    "  float kg = 1.0 + 8.0 * dec(texture2D(gk, vec2(0.5)).xy), xx = lam, yy = lam, xy = 0.0;\n"
-    "  for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec2 p = uv + vec2(float(x), float(y)) * q, pa = p - h, pb = p + h;\n"
-    "    float e = texture2D(lb0, pb).r - kg * texture2D(la0, pa).r;\n"
-    "    vec2 g = 0.25 * vec2(kg * (texture2D(la0, pa + ex).r - texture2D(la0, pa - ex).r) + texture2D(lb0, pb + ex).r - texture2D(lb0, pb - ex).r,\n"
-    "      kg * (texture2D(la0, pa + ey).r - texture2D(la0, pa - ey).r) + texture2D(lb0, pb + ey).r - texture2D(lb0, pb - ey).r);\n"  /* the mean gradient of both frames, a texel */
-    "    float w = 0.05 / (abs(e) + 0.05); xx += w * g.x * g.x; yy += w * g.y * g.y; xy += w * g.x * g.y; r -= w * e * g; }\n"  /* w: what does not match (an occlusion) counts less */
-    "  v += clamp(vec2(yy * r.x - xy * r.y, xx * r.y - xy * r.x) / max(xx * yy - xy * xy, 1e-9), -1.0, 1.0) * q;\n"
+    "  float kg = 1.0 + 8.0 * dec(texture2D(gk, vec2(0.5)).xy);\n"
+    "  for (int y = 0; y < 7; y++) for (int x = 0; x < 7; x++) { vec2 p = uv + (vec2(float(x), float(y)) - 3.0) * q; float a = kg * texture2D(la0, p - 0.5 * v).r, b = texture2D(lb0, p + 0.5 * v).r; S[y * 7 + x] = a + b; E[y * 7 + x] = b - a; }\n"
+    "  for (int n = 0; n < 2; n++) { float xx = LAM, yy = LAM, xy = 0.0; vec2 r = vec2(0.0);\n"
+    "    for (int y = 0; y < 5; y++) for (int x = 0; x < 5; x++) { int i = y * 5 + x, c = y * 7 + x + 8; float e;\n"
+    "      if (n == 0) { g[i] = 0.25 * vec2(S[c + 1] - S[c - 1], S[c + 7] - S[c - 7]); e = E[c]; }\n"  /* the mean gradient of both frames, a texel */
+    "      else { vec2 p = uv + (vec2(float(x), float(y)) - 2.0) * q; e = texture2D(lb0, p + 0.5 * v).r - kg * texture2D(la0, p - 0.5 * v).r; }\n"
+    "      float w = 0.05 / (abs(e) + 0.05); vec2 h = g[i]; xx += w * h.x * h.x; yy += w * h.y * h.y; xy += w * h.x * h.y; r -= w * e * h; }\n"  /* w: what does not match (an occlusion) counts less */
+    "    v += clamp(vec2(yy * r.x - xy * r.y, xx * r.y - xy * r.x) / max(xx * yy - xy * xy, 1e-9), -1.0, 1.0) * q; }\n"
     "  gl_FragColor = vec4(enc(v.x), enc(v.y)); }\n";
 
 /* the brightness gain from a to b (a flash, a fade), 1x1 per pair from the 1/32 lumas, as enc((k - 1) / 8): FS_INTERP measures its misses
