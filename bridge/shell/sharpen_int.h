@@ -121,6 +121,7 @@ float sh_sgsr_sharpness(float v);
 GLuint sh_program_2d(const char *fs);                              /* the same, its samplerExternalOES made sampler2D */
 GLuint sh_program_start(const char *fs);                           /* sh_program and _2d without waiting: sh_program_built */
 GLuint sh_program_start_2d(const char *fs);
+void sh_context_new(struct sharpen *s);                             /* sharpen_ahead.c: its context was made and is current */
 GLuint sh_program_built(GLuint prog);                              /* waits for a started program; 0 if it does not build */
 GLuint sh_rt_ensure(struct rt *r, int w, int h);                   /* a w x h RGBA8 render target (0: failed) */
 int sh_pick_slot(struct sharpen *s, int ow, int oh, int *fresh);   /* a free output slot made at ow x oh; -2 all held, -1 no buffer */

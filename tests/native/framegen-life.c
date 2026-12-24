@@ -80,6 +80,8 @@ static void refresh(int stop)
 /* the rest of the shell, as far as these files call it */
 struct window windows[MAX_WINDOWS];
 uint64_t dmabuf_xrgb_mods[DMABUF_MODS_MAX] = { 0x300000000e08014, 0x300000000606010, 0 };
+dev_t dmabuf_main_device;
+int dmabuf_have_main_device;
 int dmabuf_xrgb_n = 3, dmabuf_linear_n, dmabuf_pairs_n, hz;
 uint32_t dmabuf_linear[DMABUF_LINEAR_MAX];
 int dmabuf_tracked_format(uint32_t f) { (void)f; return 0; }

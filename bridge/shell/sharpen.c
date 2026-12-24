@@ -250,6 +250,7 @@ static int device_open(struct sharpen *s, const char *node)
         s->dup_fence = (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID");
         s->wait_sync = (PFNEGLWAITSYNCKHRPROC)eglGetProcAddress("eglWaitSyncKHR");
     }
+    sh_context_new(s);
     return 1;
 fail_term:
     eglTerminate(dpy);

@@ -6,6 +6,7 @@
 #ifndef APKLAYER_SHARPEN_H
 #define APKLAYER_SHARPEN_H
 #include <stdint.h>
+#include <sys/types.h>
 
 struct sharpen;
 
@@ -93,6 +94,19 @@ int sharpen_slot_info(struct sharpen *s, int slot, struct sharpen_out *out);
 void sharpen_slot_release(struct sharpen *s, int slot);   /* the compositor is done with it */
 uint32_t sharpen_trimmed(struct sharpen *s);              /* the output slots (bits) whose buffers were freed or made again since the last call: drop their wl_buffers */
 int sharpen_slots_free(struct sharpen *s);                 /* output slots not held (made or not yet): framegen leaves the filter some */
+
+/* sharpen_ahead.c: work that must not hold the main thread. fn(arg) on the one worker thread, after the jobs before it; sharpen_jobs: those not done yet. */
+void sharpen_job(void (*fn)(void *), void *arg);
+int sharpen_jobs(void);
+void sharpen_close_later(struct sharpen *s);               /* sharpen_close as a job (40 to 500 ms on NVIDIA) */
+/* An app with frame generation is being launched: an instance is prepared on the worker (gpu: the compositor's, NULL unknown; mods as sharpen_accept), with an empty
+ * shader cache 2 s of the driver's compiler that a window would have waited for. One at a time; not taken for a minute, it goes. */
+void sharpen_ahead(const dev_t *gpu, const uint64_t *mods, int n, int neural);
+void sharpen_main_wake(void (*fn)(void));                  /* how the worker wakes the main loop, which then calls sharpen_ahead_tick */
+int sharpen_ahead_busy(void);                              /* 1: it is being made */
+struct sharpen *sharpen_ahead_take(void);                  /* the instance (the caller's now), or NULL */
+/* The main loop's part, at every turn: its thread's first use of GL, and an instance nobody took. ms until it wants to be called again, or -1 */
+int sharpen_ahead_tick(void);
 /* test aid: the pixels of the last rendered slot (out_w * out_h * 4, XRGB little endian) */
 int sharpen_readback(struct sharpen *s, int slot, void *rgba);
 #endif

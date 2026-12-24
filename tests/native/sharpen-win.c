@@ -53,6 +53,8 @@ static int out_w, out_h;
 struct window windows[MAX_WINDOWS];
 struct zwp_linux_dmabuf_v1 *dmabuf_mgr = (void *)&mgr_obj;
 uint64_t dmabuf_xrgb_mods[DMABUF_MODS_MAX] = { 0x300000000e08014, 0x300000000606010, 0 };
+dev_t dmabuf_main_device;
+int dmabuf_have_main_device;
 int dmabuf_xrgb_n = 3, dmabuf_linear_n = 0;
 uint32_t dmabuf_linear[DMABUF_LINEAR_MAX];
 int send_msg(struct client *c, uint32_t type, const int32_t *v, int n) { (void)c; (void)type; (void)v; (void)n; return 0; }

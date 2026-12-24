@@ -149,6 +149,7 @@ int main(int argc, char **argv)
         }
     }
     fprintf(stderr, "[shell] Wayland connection lost\n");
-    return 1;
+    fflush(NULL);
+    _exit(1);  /* no exit handlers: the GL driver's crashed beside a filter being prepared on its thread */
 }
 
