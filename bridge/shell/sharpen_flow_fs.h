@@ -278,6 +278,25 @@ static const char *FS_VERIFY =
     "    if (fc(u) < c) v = u; }\n"
     "  gl_FragColor = vec4(enc(v.x), enc(v.y)); }\n";
 
+/* the light field made finer where the light picture is shown alone (fine() in sharpen_flow.c), twice: a least-squares (Lucas-Kanade) step of each vector on 5 x 5 texels of
+ * the 1/4 level, from the brightness gradients there. The V-shaped fits before it are a fraction of a pixel off, which the average with ZeroFG's picture hides. A zero
+ * vector (a HUD, a still) stays, and a flat window hardly moves its vector (lam) */
+static const char *FS_LK =
+    "precision highp float;\n"
+    "uniform sampler2D mv; uniform sampler2D la0; uniform sampler2D lb0; uniform sampler2D gk; uniform vec2 px; varying vec2 uv;\n"
+    ENC
+    "const float lam = 0.002;\n"
+    "void main() { vec4 o = texture2D(mv, uv); vec2 v = vec2(dec(o.xy), dec(o.zw)), h = 0.5 * v, q = 0.5 * px, ex = vec2(q.x, 0.0), ey = vec2(0.0, q.y), r = vec2(0.0);\n"
+    "  if (v == vec2(0.0)) { gl_FragColor = o; return; }\n"
+    "  float kg = 1.0 + 8.0 * dec(texture2D(gk, vec2(0.5)).xy), xx = lam, yy = lam, xy = 0.0;\n"
+    "  for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec2 p = uv + vec2(float(x), float(y)) * q, pa = p - h, pb = p + h;\n"
+    "    float e = texture2D(lb0, pb).r - kg * texture2D(la0, pa).r;\n"
+    "    vec2 g = 0.25 * vec2(kg * (texture2D(la0, pa + ex).r - texture2D(la0, pa - ex).r) + texture2D(lb0, pb + ex).r - texture2D(lb0, pb - ex).r,\n"
+    "      kg * (texture2D(la0, pa + ey).r - texture2D(la0, pa - ey).r) + texture2D(lb0, pb + ey).r - texture2D(lb0, pb - ey).r);\n"  /* the mean gradient of both frames, a texel */
+    "    float w = 0.05 / (abs(e) + 0.05); xx += w * g.x * g.x; yy += w * g.y * g.y; xy += w * g.x * g.y; r -= w * e * g; }\n"  /* w: what does not match (an occlusion) counts less */
+    "  v += clamp(vec2(yy * r.x - xy * r.y, xx * r.y - xy * r.x) / max(xx * yy - xy * xy, 1e-9), -1.0, 1.0) * q;\n"
+    "  gl_FragColor = vec4(enc(v.x), enc(v.y)); }\n";
+
 /* the brightness gain from a to b (a flash, a fade), 1x1 per pair from the 1/32 lumas, as enc((k - 1) / 8): FS_INTERP measures its misses
  * against a * k, so a flash does not read as a miss everywhere */
 static const char *FS_GAIN =
@@ -440,7 +459,7 @@ static const char *FS_CUT =
 static const char *FS_INTERP =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
-    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D mv; uniform vec2 msz; uniform float t; uniform float ag; uniform sampler2D sm; uniform sampler2D gk; uniform sampler2D gmv; uniform sampler2D oc; uniform vec2 opx; varying vec2 uv; float kg;\n"
+    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D mv; uniform vec2 msz; uniform float t; uniform float ag; uniform sampler2D sm; uniform sampler2D gk; uniform sampler2D gmv; uniform sampler2D oc; uniform vec2 opx; uniform float al; varying vec2 uv; float kg;\n"  /* al: 1 where the light picture is shown alone */
     ENC GLOB NEAR
     "const float LO = 0.06; const float HI = 0.25; const float EM = 20.0; const float SS = 0.3; const float LQ = 0.0025;\n"  /* SS: a sample on the mask (translucent text is marked only partly) */
     "vec2 at(vec2 c) { vec4 e = texture2D(mv, (c + 0.5) / msz); return vec2(dec(e.xy), dec(e.zw)); }\n"
@@ -472,8 +491,15 @@ static const char *FS_INTERP =
     "  }\n"
     "  vec2 n = (0.5 * abs(d) / opx + EM) * msz * opx, ci = clamp(tc, n, msz - 1.0 - n);\n"  /* the field's match there reached off the picture (border texels: */
     "  if (ci != tc && dot(d, d) > 0.0) d = fat((ci + 0.5) / msz) + glob() - globat((ci + 0.5) / msz);\n"  /* corrupt): the vector inside plus the camera model's change (zoom, roll); a zero vector (a HUD) stays */
-    "  if (dot(d, d) > 0.0) { vec2 g = glob(); d = mix(g, d, smoothstep(0.75, 1.5, length((d - g) / opx))); }\n"  /* within a pixel or so of the camera's model: the model (the field's noise off) */
-    "  vec3 a = ca(uv - t * d), b = cb(uv + (1.0 - t) * d);\n"
+    "  if (dot(d, d) > 0.0) { vec2 g = glob(); d = mix(g, d, smoothstep(0.75 - 0.5 * al, 1.5 - 0.75 * al, length((d - g) / opx))); }\n"  /* within a pixel or so of the camera's model: the model (the field's noise off; FS_LK's field has less) */
+    "  vec3 a, b;\n"
+    "  if (al > 0.5 && max((hi.x - lo.x) / opx.x, (hi.y - lo.y) / opx.y) > 3.0) {\n"  /* alone, the four vectors differ by over 3 pixels: a pixel's own miss often cannot tell which one is right, and
+                           * the choice changed from pixel to pixel. All four pictures, each by its distance and its miss (overlapped blocks): a clear miss leaves next to nothing of a wrong one */
+    "    float s = 1.0 - t; vec4 q = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);\n"
+    "    q = (q + 0.05) * exp(-20.0 * vec4(miss2(v00), miss2(v10), miss2(v01), miss2(v11))); q /= dot(q, vec4(1.0));\n"
+    "    a = q.x * texture2D(texA, uv - t * v00).rgb + q.y * texture2D(texA, uv - t * v10).rgb + q.z * texture2D(texA, uv - t * v01).rgb + q.w * texture2D(texA, uv - t * v11).rgb;\n"
+    "    b = q.x * texture2D(texB, uv + s * v00).rgb + q.y * texture2D(texB, uv + s * v10).rgb + q.z * texture2D(texB, uv + s * v01).rgb + q.w * texture2D(texB, uv + s * v11).rgb;\n"
+    "  } else { a = ca(uv - t * d); b = cb(uv + (1.0 - t) * d); }\n"
     "  vec3 w = mix(a, b, t);\n"
     "  float dw = dot(abs(b - kg * a), vec3(0.299, 0.587, 0.114));\n"
     "  float sa = texture2D(sm, uv - t * d).r, sb = texture2D(sm, uv + (1.0 - t) * d).r, hide = 0.0;\n"  /* a sample on static content (a HUD) the moving world passes under */
