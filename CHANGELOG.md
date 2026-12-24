@@ -1,7 +1,7 @@
 ## 2026-12-24: Frame generation on a full GPU, small moving things (branch sgsr-only)
 PC: RTX 5060 Ti, hidden KWin, 1280x720 game (`tests/vm/framegen-load.py`, new; `--hz 144|180`), 5 s a run. Old: 2 to 5 runs; new: one run each on the merged code (the combined overload branch had 5 a case).
 - Behind another load of 8 ms passes: 30 fps x2 on 60 Hz 49-54 -> 60 pictures/s, interval sd 5.3-7.4 -> 0.5 ms, picture age 87-92 -> 65 ms; 36 fps x4 on 144 Hz 36-48 -> 60, sd 10-14 -> 0.5, age 81-96 -> 66; 30 fps x6 on 180 Hz 44-50 -> 60, sd 10-12 -> 0.6, age 88-109 -> 65.
-- With a GPU-bound game (24 fps): one even picture a game frame, sd 18-28 -> 0.3 ms, longest gap 123 -> 43 ms. The price: pictures 30 to 40 ms older at 60 Hz (62-70 -> 101 ms), 41 to 49 ms at 144 and 180 Hz; with a second load beside it at 144 Hz 135-148 -> 155-173 ms and twice the waits for a free buffer.
+- With a GPU-bound game (24 fps): one even picture a game frame, sd 18-28 -> 0.3 ms, longest gap 123 -> 43 ms (one gap of 80 to 82 ms, sd 3.6, in 4 of 6 runs on the merged code). The price: pictures 30 to 40 ms older at 60 Hz (62-70 -> 101 ms), 41 to 49 ms at 144 and 180 Hz; with a second load beside it at 144 Hz 135-148 -> 155-173 ms and twice the waits for a free buffer.
 - With GPU to spare nothing changes: 59.7, 143.7 and 179.8 pictures/s, age 43, 34 and 39.5 ms.
 - What did it: a late picture's callback is no refresh interval any more (a 60 Hz display was taken for one of 24 Hz); a picture being drawn is not dropped for one that could not be ready in time; ZeroFG no longer waits for GL's work on the picture before (two buffers in turn, up to 16.6 MB more at 1080p, calculated; `APKLAYER_FRAMEGEN_MIDS=1`: the old way); on dedicated GPUs our motion pass alone while another load fills the GPU (footage score 2 to 5 % worse meanwhile; `APKLAYER_FRAMEGEN_LIGHT`).
 - Generated pictures cost 3 to 6 % less GPU time (0.42-0.57 -> 0.40-0.55 ms, x2, four games).
@@ -10,9 +10,6 @@ PC: RTX 5060 Ti, hidden KWin, 1280x720 game (`tests/vm/framegen-load.py`, new; `
 - Tried, not taken: a longer margin (better in fgsim only), moving the timeline after late pictures (older pictures for nothing), other back-off rules, a high GPU priority for the shell (no gain on the RTX or an Adreno 732, branch `gpu-high`), the game's own frames while the GPU cannot keep up (no difference on the RTX, branch `ovl-fallback`).
 - Not measured: AMD, Intel, Adreno, a real game, a real screen.
 
-## 2026-12-24: choppy scrolling on Droidian (phoc, 120 Hz)
-- Draw signals on phoc came mostly from the shell's fallback clock (60%, 16 ms sd): the frame callback asked with a commit without a buffer answered too late. The shell now takes the callback from the app's buffer commits on every compositor, as Mir already did (vsync.c; the detection is gone).
-- Droidian, F-Droid, scripted drags, 3 runs each: frame gap median 14 -> 10.5 ms, gaps over 12.5 ms about 60% -> 35%, about 25% more frames, first frame about 83 -> 75 ms. UBports unchanged (16.7 ms, none late, first frame 31 ms). UTM groups view, vdisplay, resize-frame, videoview pass.
 ## 2026-12-24: choppy scrolling on Droidian (phoc)
 - The phone reports a 120 Hz mode but the panel shows 60 (phosh's own scrolling too), so apps drew off the screen's beat. The shell now notices it (16 callback intervals of 16.7 ms while the app draws faster, none near 8 ms) and tells the windows 60, from the next app start on; remembered until the reboot (vsync.c).
 - The frame callback comes from the app's buffer commits on every compositor, as Mir already did; a pending one is no longer thrown away after 16.6 ms.
