@@ -73,6 +73,7 @@ struct zfg {
     pthread_t th;
     int running;                // main thread's: th is to be joined
     std::atomic<int> done;      // th has finished
+    std::atomic<int> device;    // 0 being opened, 1 a dedicated GPU's, 2 another's, 3 none
     int failed, jw, jh;         // no device; the size th works on
     uint32_t jfourcc;
     zfg_buf probe;              // to open on (fd -1: open already)
@@ -478,7 +479,6 @@ extern "C" double zfg_gpu_us(struct zfg *z)
 }
 
 extern "C" const char *zfg_name(struct zfg *z) { return z && !z->running ? z->name : ""; }
-extern "C" int zfg_discrete(struct zfg *z) { return z && !z->running ? z->discrete : 0; }
 
 static void mid_free(zfg *z)
 {
@@ -534,6 +534,8 @@ static void *job(void *arg)
         close(z->probe.fd);
         z->probe.fd = -1;
     }
+    z->device.store(z->failed ? 3 : z->discrete ? 1 : 2, std::memory_order_release);
+    z->device.notify_all();
     if (!z->failed) size_engine(z, z->jw, z->jh, vkfmt(z->jfourcc));  // a failure shows in zfg_draw, which tries again
     const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_SHARP");  // zcas.comp's pipeline with the rest (zfg_sharpens), where its sharpening is asked for
     if (e && atof(e) > 0 && !z->failed && !z->discrete && z->store && !z->cas_pipe && z->cas_state == 0 && cas_make(z) < 0) cas_free(z);
@@ -568,6 +570,14 @@ extern "C" struct zfg *zfg_start(const struct zfg_buf *probe, int w, int h, uint
     if (z->probe.fd < 0) { zfg_close(z); return nullptr; }
     job_start(z, w, h, fourcc);
     return z;
+}
+
+extern "C" int zfg_device(struct zfg *z)
+{
+    if (!z) return -1;
+    z->device.wait(0, std::memory_order_acquire);
+    int d = z->device.load(std::memory_order_acquire);
+    return d == 3 ? -1 : d == 1;
 }
 
 extern "C" int zfg_ready(struct zfg *z, int w, int h, uint32_t fourcc, int wait)

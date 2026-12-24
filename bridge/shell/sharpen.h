@@ -73,6 +73,8 @@ int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int out_w
 enum framegen_how { FRAMEGEN_RAW, FRAMEGEN_UP, FRAMEGEN_SLOTS };
 void framegen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int nplanes, const int *fds, const uint32_t *strides, const uint32_t *offsets, uint64_t modifier,
                       enum framegen_how how, int out_w, int out_h, float sharpness);
+/* The same for buffers already imported (their indices, 2 or more): each one's first use, and output slots for the first pictures. */
+void framegen_warm(struct sharpen *s, const int *bufs, int n, enum framegen_how how, int out_w, int out_h, float sharpness);
 /* frame generation is idle, or off: its memory goes back until the next draw (off: ZeroFG's Vulkan device too). 0, -1 not now (the neural pass runs) */
 int framegen_release(struct sharpen *s, int off);
 /* The stillness probe (sharpen_still.c): a small pass that compares app buffers (slots: filtered pictures) a and b; 0 and its fence (-1: done), or -1. Once it

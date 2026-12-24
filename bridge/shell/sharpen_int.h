@@ -119,6 +119,9 @@ void sh_discard(struct sharpen *s);
 GLuint sh_fast_bind(struct sharpen *s, int buf);
 float sh_sgsr_sharpness(float v);
 GLuint sh_program_2d(const char *fs);                              /* the same, its samplerExternalOES made sampler2D */
+GLuint sh_program_start(const char *fs);                           /* sh_program and _2d without waiting: sh_program_built */
+GLuint sh_program_start_2d(const char *fs);
+GLuint sh_program_built(GLuint prog);                              /* waits for a started program; 0 if it does not build */
 GLuint sh_rt_ensure(struct rt *r, int w, int h);                   /* a w x h RGBA8 render target (0: failed) */
 int sh_pick_slot(struct sharpen *s, int ow, int oh, int *fresh);   /* a free output slot made at ow x oh; -2 all held, -1 no buffer */
 int sh_slot_make(struct sharpen *s, struct slot *o, int w, int h); /* a dmabuf of a modifier the compositor takes, imported as a GL target */

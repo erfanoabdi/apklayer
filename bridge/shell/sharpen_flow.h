@@ -9,8 +9,9 @@
 struct sflow;
 
 /* Needs the context current. prog builds a fragment shader written for samplerExternalOES sources, prog_2d the same with sampler2D (sharpen.c's
- * program / program_2d). NULL when a shader does not build (frame generation then blends without motion). */
-struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs));
+ * program / program_2d); both may return a program that is still being built: built waits for it and returns it, or 0 when it does not build. NULL when a
+ * shader does not build (frame generation then blends without motion). */
+struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs), GLuint (*built)(GLuint prog));
 /* The in-between picture at t (0 = a, 1 = b) of sources a and b (external images when ext, else GL_TEXTURE_2D) into the bound framebuffer
  * (viewport ow x oh, the fullscreen triangle's attribute set up), moving the content along the motion of the pair of frames numbered ida, idb (estimated at the
  * first call for it; the last two pairs and three frames' luma pyramids are kept). ag: the anti-ghost strength where the motion does not explain the pictures. sharp: the
