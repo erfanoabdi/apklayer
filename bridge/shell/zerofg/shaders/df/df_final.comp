@@ -13,8 +13,8 @@
 #include "df_common.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 
-#define DF_HUD_LAND 25.0  // apklayer patch: luma (0..255) the two samples differ by before their places are looked up in the HUD hold
-#define DF_HUD_SOFT 0.06  // and how far the two Reals may be apart there
+#define DF_HUD_LAND 0.16  // apklayer patch: how far the two samples differ (hud_l1: a green line on brown grass has its luma) before their places are looked up in the HUD hold
+#define DF_HUD_SOFT 0.15  // and how far the two Reals may be apart there (more than at rest: a soft edge)
 const vec2 CAND[9] = vec2[9](vec2(8, 0), vec2(-8, 0), vec2(0, 8), vec2(0, -8), vec2(16, 0), vec2(-16, 0), vec2(0, 16), vec2(0, -16), vec2(0, 0));
 
 // The A/B luma disagreement of the midpoint motion t at (x, y) over a plus of five taps two pixels apart (0..255 per tap).
@@ -207,7 +207,7 @@ void main() {
       }
       // apklayer patch (DF_PRODUCT_OPTS 2048): a moving sample that lands on the screen's HUD would leave a copy of it beside it: the other Real's
       // sample alone, or where both land on it, the pixel as it stands.
-      if ((DF_PRODUCT_OPTS & 2048) != 0 && !place && dis > DF_HUD_LAND) {
+      if ((DF_PRODUCT_OPTS & 2048) != 0 && !place && hud_l1(ca, cb) > DF_HUD_LAND) {
         const bool ha = on_hud(pa, ca, real_bil(1, pa.x, pa.y), W, H), hb = on_hud(pb, cb, real_bil(0, pb.x, pb.y), W, H);
         if (ha || hb) {
           if (ha && hb) { ca = at_a; cb = at_b; }
