@@ -157,6 +157,7 @@ static int run_reset(int neural)
         int c = commits, p = plain;
         held |= 1 << n % 4;
         if (!sharpen_win_show(w, n % 4)) window_dmabuf_attach(w, n % 4, NULL);
+        if (sw->fence_fd >= 0) sw->f_ms -= 2 * LATE_MS;  /* a slow frame: a loss while it was in flight is found before it is shown */
         settle(sw);
         sharpen_win_poll();  /* a loss seen by the last call */
         filtered += commits > c;

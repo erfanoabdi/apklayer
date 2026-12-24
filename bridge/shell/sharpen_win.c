@@ -354,6 +354,7 @@ static void commit_slot(struct window *w, struct swin *sw, int buf, int slot, in
     if (!keep) give_back(w, buf, "drawn");  /* the pass is done: it no longer reads the app's buffer (the sink holds six acquired buffers at most) */
 }
 
+#define LATE_MS 100  /* a frame that took so long is looked at (30 us) before it is shown: a reset has a hang before it. The others' loss is seen by the next draw */
 /* the frame in flight is drawn (its fence signalled, main loop): shown, its app buffer given back, the newest frame that came meanwhile drawn next; hung: its
  * fence did not signal for a second, or the GPU was reset meanwhile: the app's own picture instead */
 static void flight_done(struct window *w, struct swin *sw, int hung)
@@ -364,7 +365,7 @@ static void flight_done(struct window *w, struct swin *sw, int hung)
     sw->fence_fd = -1;
     sharpen_render_done(sw->s);
     if (sw->f_dead) sharpen_slot_release(sw->s, sw->f_slot);  /* the app destroyed the buffer meanwhile: nothing to show or give back */
-    else if (sharpen_check(sw->s) || hung) { sharpen_slot_release(sw->s, sw->f_slot); if (w->configured) window_dmabuf_attach(w, sw->f_buf, whole); }
+    else if (hung || (now_ms() - sw->f_ms > LATE_MS && sharpen_check(sw->s))) { sharpen_slot_release(sw->s, sw->f_slot); if (w->configured) window_dmabuf_attach(w, sw->f_buf, whole); }
     else commit_slot(w, sw, sw->f_buf, sw->f_slot, sw->f_fresh, sw->f_ow, sw->f_oh, sw->f_keep);
     if (sw->queued >= 0 && !(sw->wstarted && sw->wstate != 0) && !sharpen_lost(sw->s)) {
         int b = sw->queued;
