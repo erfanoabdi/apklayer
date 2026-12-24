@@ -803,6 +803,13 @@ void fgwin_destroy(struct window *w)
     w->fg = NULL;
 }
 
+void fgwin_reset(struct window *w)
+{
+    if (!w->fg) return;
+    abort_to_plain(w->fg, !w->fg->slots);                   /* a filtered picture was drawn by the lost context: what is on screen stays until the next frame */
+    fgwin_destroy(w);
+}
+
 #else  /* built without EGL/GBM/GLES: no frame generation */
 int fgwin_want(const struct window *w) { (void)w; return 0; }
 int fgwin_set(const struct window *w) { (void)w; return 0; }
@@ -816,4 +823,5 @@ void fgwin_poll(struct window *w) { (void)w; }
 int fgwin_timeout(struct window *w) { (void)w; return -1; }
 int fgwin_idle_ms(const struct window *w) { (void)w; return -1; }
 void fgwin_destroy(struct window *w) { (void)w; }
+void fgwin_reset(struct window *w) { (void)w; }
 #endif

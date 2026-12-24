@@ -215,10 +215,7 @@ struct sharpen *sharpen_open(void)
     return s;
 }
 
-static const EGLint kCtx[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
-static const EGLint kCtx31[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 1, EGL_NONE };  /* tried first: CMAA2 needs compute; the GLES2 shaders run in it unchanged (APKLAYER_SHARPEN_ES2 skips it) */
-
-/* the device's context, made current; 0 on failure */
+/* the device's context, made current; 0 on failure. ES 3.1 is tried first: CMAA2 needs compute; the GLES2 shaders run in it unchanged (APKLAYER_SHARPEN_ES2 skips it) */
 static int device_open(struct sharpen *s, const char *node)
 {
     int fd = open(node, O_RDWR | O_CLOEXEC);
@@ -231,13 +228,14 @@ static int device_open(struct sharpen *s, const char *node)
     const char *ext = eglQueryString(dpy, EGL_EXTENSIONS);
     if (!ext || !strstr(ext, "EGL_EXT_image_dma_buf_import") || !strstr(ext, "EGL_KHR_surfaceless_context")) goto fail_term;
     if (!eglBindAPI(EGL_OPENGL_ES_API)) goto fail_term;
-    EGLContext ctx = getenv("APKLAYER_SHARPEN_ES2") ? EGL_NO_CONTEXT : eglCreateContext(dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, kCtx31);
+    EGLContext ctx = getenv("APKLAYER_SHARPEN_ES2") ? EGL_NO_CONTEXT : sh_context(dpy, 3, 1);
     if (ctx != EGL_NO_CONTEXT && !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) { eglDestroyContext(dpy, ctx); ctx = EGL_NO_CONTEXT; }
-    if (ctx == EGL_NO_CONTEXT) ctx = eglCreateContext(dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, kCtx);
+    if (ctx == EGL_NO_CONTEXT) ctx = sh_context(dpy, 2, 0);
     if (ctx == EGL_NO_CONTEXT || !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) goto fail_term;
     const char *gl = (const char *)glGetString(GL_EXTENSIONS);
     if (!gl || !strstr(gl, "GL_OES_EGL_image_external") || !strstr(gl, "GL_OES_EGL_image")) { eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); eglDestroyContext(dpy, ctx); goto fail_term; }
     s->drm_fd = fd; s->gbm = gbm; s->dpy = dpy; s->ctx = ctx;
+    sh_reset_open(s, gl);
     void (*threads)(GLuint) = strstr(gl, "GL_KHR_parallel_shader_compile") ? (void *)eglGetProcAddress("glMaxShaderCompilerThreadsKHR") : NULL;
     if (threads) threads(4);  /* for programs started together (sh_program_start) */
     s->create_image = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
@@ -304,7 +302,7 @@ float sh_sgsr_sharpness(float v) { v /= 0.87f; return 1.0f + (v < 0 ? 0 : v > 1 
 GLuint sh_fast_bind(struct sharpen *s, int buf)
 {
     if (s->fast31_prog && !s->in[buf].tex2d && !s->in[buf].no2d) {
-        while (glGetError() != GL_NO_ERROR) {}
+        sh_errors_clear();
         glGenTextures(1, &s->in[buf].tex2d);
         glBindTexture(GL_TEXTURE_2D, s->in[buf].tex2d);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -326,7 +324,7 @@ GLuint sh_fast_bind(struct sharpen *s, int buf)
 int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, const int *fds, const uint32_t *strides, const uint32_t *offsets, uint64_t mod)
 {
     if (!s) return -1;
-    if (s->ready) return 0;
+    if (s->ready) return s->lost ? -1 : 0;
     DIR *d = opendir("/dev/dri");
     struct dirent *e;
     while (d && (e = readdir(d)) && !s->ready) {
@@ -365,12 +363,13 @@ int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, con
         glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
         glBufferData(GL_ARRAY_BUFFER, sizeof tri, tri, GL_STATIC_DRAW);
         glFinish();
+        sh_reset_look(s);
         eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);  /* unbound: the thread that renders binds it */
         s->ready = 1;
         fprintf(stderr, "[sharpen] using %s\n", path);
     }
     if (d) closedir(d);
-    return s->ready ? 0 : -1;
+    return s->ready && !s->lost ? 0 : -1;
 }
 
 static void forget_impl(struct sharpen *s, int buf);
@@ -675,7 +674,7 @@ static void nn_off(struct sharpen *s)
 static void nn_failed(struct sharpen *s)
 {
     fprintf(stderr, "[sharpen] the neural pass failed (gl error 0x%x)%s\n", glGetError(), ++s->nn_fail >= 3 ? ": SGSR 1 runs for this window" : "");
-    while (glGetError() != GL_NO_ERROR) {}
+    sh_errors_clear();
     if (s->nn_fail >= 3) nn_off(s);
 }
 
@@ -1061,7 +1060,7 @@ int sharpen_render(struct sharpen *s, int buf, int ow, int oh, float sharpness, 
     int rc = -1;
     if (!s) return -1;
     LOCKED(s, rc = render_impl(s, buf, ow, oh, sharpness, slot, fresh));
-    return rc;
+    return sh_drawn(s, rc, slot);
 }
 
 int sharpen_render_async(struct sharpen *s, int buf, int ow, int oh, float sharpness, int *slot, int *fresh, int *fence)
@@ -1073,6 +1072,7 @@ int sharpen_render_async(struct sharpen *s, int buf, int ow, int oh, float sharp
     s->async = 1;
     s->fence = -1;
     LOCKED(s, rc = render_impl(s, buf, ow, oh, sharpness, slot, fresh));
+    rc = sh_drawn(s, rc, slot);
     s->async = 0;
     if (rc == 0) *fence = s->fence;
     else if (s->fence >= 0) close(s->fence);
@@ -1095,7 +1095,7 @@ int sharpen_neural_capture(struct sharpen *s, int buf, int ow, int oh, int snap)
     int rc = -1;
     if (!s) return -1;
     LOCKED(s, rc = capture_impl(s, buf, ow, oh, snap));
-    return rc;
+    return s->lost ? -1 : rc;  /* the snapshot went with the context: the app's buffer is still here to show */
 }
 
 int sharpen_render_snapshot(struct sharpen *s, int snap, int ow, int oh, float sharpness, int *slot, int *fresh)
@@ -1103,7 +1103,7 @@ int sharpen_render_snapshot(struct sharpen *s, int snap, int ow, int oh, float s
     int rc = -1;
     if (!s) return -1;
     LOCKED(s, rc = render_snap_impl(s, snap, ow, oh, sharpness, slot, fresh));
-    return rc;
+    return sh_drawn(s, rc, slot);
 }
 
 int sharpen_readback(struct sharpen *s, int slot, void *rgba)

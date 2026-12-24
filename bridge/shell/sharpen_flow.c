@@ -119,7 +119,7 @@ static int mask_ensure(struct rt *r, int w, int h)
         glBindTexture(GL_TEXTURE_2D, r->tex);
         if (fmt == 0) glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w, h, 0, GL_RED, GL_UNSIGNED_BYTE, NULL);
         else glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        while (glGetError() != GL_NO_ERROR) {}
+        for (int i = 0; i < 32 && glGetError() != GL_NO_ERROR; i++) {}  /* bounded: a lost context may answer for ever */
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glGenFramebuffers(1, &r->fbo);

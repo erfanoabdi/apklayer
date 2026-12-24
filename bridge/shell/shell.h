@@ -461,7 +461,8 @@ int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh);  /* th
 void fgwin_forget(struct window *w, int buf); /* an app buffer was dropped: clear retention, abort a cycle that used it */
 int fgwin_holds(const struct window *w, int buf); /* framegen still needs app buffer buf: a wl_buffer release is not passed on, framegen gives it back */
 void fgwin_poll(struct window *w);            /* main loop: commit the tween in flight when its fence signals */
-int fgwin_timeout(struct window *w);          /* ms the main loop may sleep: to the next picture's refresh, 1000 (the hung-GPU and wedge watchdogs), -1 idle */
+int fgwin_timeout(struct window *w);
+void fgwin_reset(struct window *w);  /* the GPU was reset: the app's newest frame is shown as it is, everything goes back, the next frame starts anew */          /* ms the main loop may sleep: to the next picture's refresh, 1000 (the hung-GPU and wedge watchdogs), -1 idle */
 int fgwin_idle_ms(const struct window *w);    /* ms until an idle window's frame generation gives its GPU memory back (0: now), -1 nothing to wait for */
 void fgwin_destroy(struct window *w);
 int dshm_import(struct window *w, const int32_t *m, int fd);  /* dmabuf_shm.c */

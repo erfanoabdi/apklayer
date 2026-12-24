@@ -1,6 +1,8 @@
 /* The render filter's window side (bridge/shell/sharpen_win.c, the real file over the real sharpen.c and the GPU) without a compositor: a fake Wayland layer
  * keeps the dmabuf (its inode) behind each wl_buffer, and every commit must attach the buffer its output slot has now. A resize while a frame is in flight:
  * the slot is made again for a picture that is dropped, and its next picture showed the old wl_buffer, on every second frame. Exit 77: no GPU for it.
+ * "reset" / "reset-neural": injected GPU resets (sharpen_reset.c) instead: every frame is still shown, unfiltered at first, then through a new instance; no app
+ * buffer is kept, no wl_buffer of the lost instance is shown; the fourth reset leaves the window unfiltered.
  * meson test -C b --suite shell; SHARPEN_MODIFIER: the output modifiers (hex, comma separated). */
 #include <fcntl.h>
 #include <gbm.h>
@@ -12,7 +14,7 @@ static ino_t inode(int fd) { struct stat st; return fstat(fd, &st) == 0 ? st.st_
 /* the fake Wayland: a params object and the wl_buffer made from it are one struct */
 struct fake { ino_t ino; int gone; const struct wl_buffer_listener *l; void *data; };
 static struct fake surface_obj, mgr_obj, *attached, *shown;
-static int commits, stale;
+static int commits, stale, plain, held;
 uint32_t wl_proxy_get_version(struct wl_proxy *p) { (void)p; return 4; }
 void wl_proxy_destroy(struct wl_proxy *p) { ((struct fake *)p)->gone = 1; }
 int wl_proxy_add_listener(struct wl_proxy *p, void (**impl)(void), void *data) { struct fake *f = (struct fake *)p; f->l = (const void *)impl; f->data = data; return 0; }
@@ -64,8 +66,8 @@ void perf_filter(double t0) { (void)t0; }
 int window_scale(const struct window *w) { (void)w; return 100; }
 void window_output_px(const struct window *w, int lw, int lh, int *ow, int *oh) { (void)w; (void)lw; (void)lh; *ow = out_w; *oh = out_h; }
 void vsync_buffer_commit(struct window *w) { (void)w; }
-void window_dmabuf_release(struct window *w, int buf) { (void)w; (void)buf; }
-void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage) { (void)w; (void)buf; (void)damage; }
+void window_dmabuf_release(struct window *w, int buf) { (void)w; held &= ~(1 << buf); }
+void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage) { (void)damage; plain++; held &= ~(1 << buf); w->plain_buf = -1; }  /* shown, and released at once */
 void window_dmabuf_show(struct window *w, int buf, const int32_t *damage) { (void)damage; sharpen_win_show(w, buf); }
 int fgwin_want(const struct window *w) { (void)w; return 0; }
 int fgwin_set(const struct window *w) { (void)w; return 0; }
@@ -75,6 +77,7 @@ int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh) { (void
 void fgwin_poll(struct window *w) { (void)w; }
 int fgwin_timeout(struct window *w) { (void)w; return -1; }
 int fgwin_idle_ms(const struct window *w) { (void)w; return -1; }
+void fgwin_reset(struct window *w) { (void)w; }
 
 /* the app: 4 new buffers of w x h (every render node in turn until one allocates them) */
 static int app_buffers(struct window *win, int w, int h)
@@ -140,14 +143,46 @@ static int run(int neural)
     return bad;
 }
 
-int main(void)
+static int run_reset(int neural)
+{
+    struct window *w = &windows[0];
+    strcpy(w->title, neural ? "reset, render thread" : "reset, main thread");
+    w->client = (struct client *)&mgr_obj; w->surface = (struct wl_surface *)&surface_obj;
+    w->configured = w->filter = 1; w->neural = neural; w->plain_buf = -1;
+    w->cfg_w = out_w = 1600; w->cfg_h = out_h = 900;
+    if (app_buffers(w, 1280, 720) < 0 || !w->sharp) return -1;
+    struct swin *sw = w->sharp;
+    int bad = 0, seen = 0, filtered = 0, n = 0;  /* filtered: frames through the pass since the last reset */
+    for (; n < 2000 && sw->state != S_OFF; n++) {
+        int c = commits, p = plain;
+        held |= 1 << n % 4;
+        if (!sharpen_win_show(w, n % 4)) window_dmabuf_attach(w, n % 4, NULL);
+        settle(sw);
+        sharpen_win_poll();  /* a loss seen by the last call */
+        filtered += commits > c;
+        if (commits + plain == c + p || held) { bad++; printf("frame %d: %s\n", n, held ? "an app buffer was not given back" : "not shown"); held = 0; }
+        if (sw->lost_n == seen) continue;
+        if (sw->state != S_OFF && (sw->state != S_NONE || sw->again_ms < now_ms() + 500)) { bad++; puts("no wait before the new instance"); }
+        if (!filtered) { bad++; printf("nothing filtered before reset %d\n", seen + 1); }
+        seen = sw->lost_n; filtered = 0;
+        sw->again_ms = 0;  /* not waited for here */
+    }
+    printf("%s: %d frames, %d resets, %d filtered, %d as they are, %d of an old wl_buffer, %d faults\n", w->title, n, seen, commits, plain, stale, bad);
+    if (!commits) return -1;
+    sharpen_win_destroy(w);
+    return bad || stale || seen != LOST_MAX;
+}
+
+int main(int argc, char **argv)
 {
     const char *e = getenv("SHARPEN_MODIFIER");
     if (e) { char *end; for (dmabuf_xrgb_n = 0; *e && dmabuf_xrgb_n < 64; e = *end ? end + 1 : end) dmabuf_xrgb_mods[dmabuf_xrgb_n++] = strtoull(e, &end, 16); }
     setenv("APKLAYER_NN_WEIGHTS", "/nonexistent", 1);  /* the render thread runs SGSR 1 then: the same hand-over, no weights needed */
-    int a = run(0);
+    int reset = argc > 1 && !strncmp(argv[1], "reset", 5);
+    if (reset) setenv("APKLAYER_GPU_RESET_TEST", "40,4", 1);
+    int a = reset ? run_reset(!strcmp(argv[1], "reset-neural")) : run(0);
     if (a < 0) { puts("SKIP: no GPU here takes the buffers"); return 77; }
-    a |= run(1) != 0;
+    if (!reset) a |= run(1) != 0;
     for (int i = 0; sharpen_jobs() && i < 3000; i++) usleep(10000);  /* the teardown on the worker thread: exit() must not run beside it */
     return a;
 }
