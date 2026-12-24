@@ -1,3 +1,11 @@
+## 2026-12-24: hardware video decoding: VA-API, NVDEC and V4L2 (Qualcomm Iris) found where they were missed
+- Cause of "software although the GPU can": GStreamer's registry remembers a plugin scanned before its driver worked as one without decoders, for good (this PC: no nvcodec decoder listed, HEVC and AV1 not offered at all). `codec.c` loads such a plugin (va, nvcodec, video4linux2) itself.
+- AV1 in hardware was never offered: va's and nvcodec's decoders take frames, the check asked for temporal units. The time av1parse drops after hidden frames is put back.
+- NVIDIA uses nvcodec, other GPUs va; the instance's GPU decides on a PC with both. VA drivers other than Mesa's and Intel's are allowed except on NVIDIA (a V4L2 one on Iris: libva-v4l2); V4L2 decoders themselves come first there.
+- Pictures smaller than the hardware takes are decoded in software (HEVC and AV1 failed). The input is live: nvcodec held four pictures back.
+- The log names the decoder (`[codec] decoder vah264dec (hardware)`) and says when /dev/video* is not accessible.
+- Tests (RTX 5060 Ti): new `codec-hw-test` compares every picture with software decoding: 1080p H.264, HEVC, VP8, VP9, AV1 through nvcodec, H.264, HEVC, VP9, AV1 through va (NVIDIA's VA driver); test script `codec2.sh` passes in an instance of its own. Not run: AMD, Intel, Iris (no device reachable), an app. Encoding is still software (no VA, NVENC or Iris encoder).
+
 ## 2026-12-23: release 0.5.26 prepared
 - Droidian phone, built 0.5.26 deb + bundle: Settings search (tap on a result raises the window), video, both cameras pass; apklayer data moved to /userdata.
 - Settings closed at its first launch in a new instance ("Device is not provisioned"): it writes the flag itself now.

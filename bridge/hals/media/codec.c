@@ -9,7 +9,9 @@
 #include <gst/video/video.h>
 #include <gst/audio/audio.h>
 #include <gst/video/video-info-dma.h>
+#include <glib/gstdio.h>
 #include <stdio.h>
+#include <unistd.h>
 #include <string.h>
 
 struct codec_notify { void (*ready)(void *); void *opaque; };
@@ -19,6 +21,7 @@ struct apklayer_codec {
     GstAppSink *sink;
     GstBuffer *config; /* codec-config bytes (no timestamp) waiting for the next access unit */
     int failed, notify_enabled;
+    GAsyncQueue *times;     /* AV1: the times of the queued units (int64_t *), see picture_time */
     struct codec_notify *notify;
 };
 static void notify_ready(struct apklayer_codec *c)
@@ -98,14 +101,77 @@ static GstCaps *input_caps(const char *mime)
  * software ones, and inside these processes they fail with "a general supporting library error" before the first frame. The device's own
  * codecs belong to the media provider (Codec2 over the host binder context, docs/HALIUM.md); the host path decodes in software, unless
  * APKLAYER_GST_AMC is set. */
+/* GStreamer's registry remembers what a plugin offered when it was scanned. The hardware ones ask the driver at that moment: scanned before the
+ * driver worked (a VA driver installed later, no /dev/nvidia* yet, no video device yet) they are remembered without decoders for good. Such a
+ * plugin is loaded here, which asks the driver again; one that is remembered with decoders costs nothing. */
+static void wake_plugin(const char *name)
+{
+    GstRegistry *registry = gst_registry_get();
+    GstPlugin *plugin = gst_registry_find_plugin(registry, name);
+    if (!plugin) return;
+    GList *features = gst_registry_get_feature_list_by_plugin(registry, name);
+    gboolean decoders = FALSE;
+    for (GList *l = features; l && !decoders; l = l->next)
+        decoders = GST_IS_ELEMENT_FACTORY(l->data) && gst_element_factory_list_is_type(l->data, GST_ELEMENT_FACTORY_TYPE_DECODER);
+    gst_plugin_feature_list_free(features);
+    if (!decoders) {
+        GstPlugin *loaded = gst_plugin_load(plugin);
+        if (loaded) gst_object_unref(loaded);
+    }
+    gst_object_unref(plugin);
+}
+/* Whether the instance's GPU is NVIDIA's: its video engine is reached through nvcodec (NVDEC), everyone else's through va or v4l2. */
+static gboolean nvidia_node(const char *node)
+{
+    if (!node || !strrchr(node, '/')) return FALSE;
+    char *path = g_strdup_printf("/sys/class/drm/%s/device/vendor", strrchr(node, '/') + 1), *vendor = NULL;
+    gboolean nvidia = g_file_get_contents(path, &vendor, NULL, NULL) && g_str_has_prefix(vendor, "0x10de");
+    g_free(vendor);
+    g_free(path);
+    return nvidia;
+}
+/* V4L2 video nodes this process may open (Qualcomm Iris and Venus, other SoCs' codecs are /dev/video<N> of any number). One it may not open is
+ * logged once: without it the plugin has no decoders and video is decoded in software. */
+static gboolean video_nodes(void)
+{
+    gboolean usable = FALSE, denied = FALSE;
+    GDir *dir = g_dir_open("/dev", 0, NULL);
+    for (const char *name; dir && (name = g_dir_read_name(dir));) {
+        if (!g_str_has_prefix(name, "video") || !g_ascii_isdigit(name[5])) continue;
+        char *path = g_build_filename("/dev", name, NULL);
+        if (g_access(path, R_OK | W_OK) == 0) usable = TRUE; else denied = TRUE;
+        g_free(path);
+    }
+    if (dir) g_dir_close(dir);
+    if (denied) fprintf(stderr, "[codec] no access to some /dev/video* (the group video?): a V4L2 hardware decoder there is not used\n");
+    return usable;
+}
+static gpointer gst_wake(gpointer unused)
+{
+    (void)unused;
+    /* The va plugin takes Mesa's and Intel's VA drivers only; others work too (a V4L2 one for Qualcomm's Iris: libva-v4l2). Not on NVIDIA, whose
+     * decoders are nvcodec's. */
+    const char *node = g_getenv("APKLAYER_RENDER_NODE");
+    if (node ? !nvidia_node(node) : !g_file_test("/dev/nvidiactl", G_FILE_TEST_EXISTS)) g_setenv("GST_VA_ALL_DRIVERS", "1", FALSE);
+    gst_init(NULL, NULL);
+    if (g_file_test("/dev/dri", G_FILE_TEST_EXISTS)) wake_plugin("va");
+    if (g_file_test("/dev/nvidiactl", G_FILE_TEST_EXISTS)) wake_plugin("nvcodec");
+    if (video_nodes()) wake_plugin("video4linux2");
+    return NULL;
+}
 static void gst_start(void)
 {
-    gst_init(NULL, NULL);
+    static GOnce once = G_ONCE_INIT;
+    g_once(&once, gst_wake, NULL);
     GList *all = gst_element_factory_list_get_elements(GST_ELEMENT_FACTORY_TYPE_DECODER, GST_RANK_NONE);
     /* The instance's GPU (APKLAYER_RENDER_NODE, cli/env.cpp): the va plugin names the first device's decoders plainly (vah264dec) and the others'
      * after the node (varenderD129h264dec); decodebin takes the highest rank, so the instance's own decoders go first and, when the plain ones
      * are another GPU's, they go off. A node with no decoders of its own is the first device (or has no VA): nothing changes. */
     const char *node = g_getenv("APKLAYER_RENDER_NODE");
+    gboolean nvidia = nvidia_node(node);
+    for (GList *l = all; node && !g_getenv("GST_PLUGIN_FEATURE_RANK") && l; l = l->next)  /* nvcodec's and va's decoders have the same rank: the instance's GPU decides, not the name */
+        if (!g_strcmp0(gst_plugin_feature_get_plugin_name(l->data), "nvcodec"))
+            gst_plugin_feature_set_rank(GST_PLUGIN_FEATURE(l->data), nvidia ? GST_RANK_PRIMARY + 3 : GST_RANK_PRIMARY);
     if (node && strrchr(node, '/')) {
         char *own = g_strconcat("va", strrchr(node, '/') + 1, NULL);
         gboolean other = FALSE;
@@ -146,7 +212,11 @@ static int select_fast(GstElement *bin, GstPad *pad, GstCaps *caps, GstElementFa
 static gboolean has_decoder(GstCaps *caps, gboolean fast)
 {
     GList *all = gst_element_factory_list_get_elements(GST_ELEMENT_FACTORY_TYPE_DECODER, GST_RANK_MARGINAL);
-    GList *matches = gst_element_factory_list_filter(all, caps, GST_PAD_SINK, FALSE);
+    /* AV1 comes in temporal units, the hardware decoders (va, nvcodec) take frames: decodebin's av1parse splits them */
+    GstCaps *any = gst_caps_copy(caps);
+    gst_structure_remove_field(gst_caps_get_structure(any, 0), "alignment");
+    GList *matches = gst_element_factory_list_filter(all, any, GST_PAD_SINK, FALSE);
+    gst_caps_unref(any);
     gboolean found = FALSE;
     for (GList *l = matches; l && !found; l = l->next) found = !fast || fast_decoder(l->data);
     gst_plugin_feature_list_free(matches);
@@ -197,6 +267,19 @@ static int check_error(struct apklayer_codec *c)
     return -EIO;
 }
 
+/* Which decoder decodebin took, for the log (`apklayer logs`): the only way to see whether the hardware is used */
+static void element_added(GstBin *pipe, GstBin *bin, GstElement *element, gpointer opaque)
+{
+    (void)pipe; (void)bin; (void)opaque;
+    GstElementFactory *factory = gst_element_get_factory(element);
+    if (!factory || !gst_element_factory_list_is_type(factory, GST_ELEMENT_FACTORY_TYPE_DECODER) || GST_IS_BIN(element)) return;
+    const char *klass = gst_element_factory_get_metadata(factory, GST_ELEMENT_METADATA_KLASS);
+    fprintf(stderr, "[codec] decoder %s (%s)\n", GST_OBJECT_NAME(factory), klass && strstr(klass, "Hardware") ? "hardware" : "software");
+}
+
+/* live: nvcodec holds four pictures back in a pipeline that is not, and Codec2's client may wait for each one */
+#define LIVE_INPUT "appsrc name=input format=time is-live=true"
+
 static int open_caps(GstCaps *input, const char *pipeline, const char *output, gboolean fast, struct apklayer_codec **out)
 {
     *out = NULL;
@@ -211,6 +294,7 @@ static int open_caps(GstCaps *input, const char *pipeline, const char *output, g
     }
     GstElement *decoder = fast ? gst_bin_get_by_name(GST_BIN(c->pipe), "decoder") : NULL;
     if (decoder) { g_signal_connect(decoder, "autoplug-select", G_CALLBACK(select_fast), NULL); gst_object_unref(decoder); }
+    g_signal_connect(c->pipe, "deep-element-added", G_CALLBACK(element_added), NULL);
     c->src = GST_APP_SRC(gst_bin_get_by_name(GST_BIN(c->pipe), "input"));
     c->sink = GST_APP_SINK(gst_bin_get_by_name(GST_BIN(c->pipe), "output"));
     GstAppSinkCallbacks callbacks = {.eos = eos_ready, .new_sample = sample_ready};
@@ -253,13 +337,23 @@ int apklayer_codec_open_output(const struct apklayer_codec_config *cfg, unsigned
     /* VP9: libvpx (vp9dec, low delay) unless a fast (hardware) decoder takes it; then decodebin limited to those, as for HEVC. Codec2 feeds
      * VP8/VP9 through the asynchronous ReorderedDecoder, which does not wait for each picture, so a decoder that holds frames is fine.
      * Skylake (iHD without VP9) and hosts without VA keep vp9dec. APKLAYER_CODEC_VP9_SOFTWARE=1 keeps vp9dec everywhere (A/B). */
-    const char *pipeline = "appsrc name=input format=time ! decodebin name=decoder ! videoconvert ! appsink name=output sync=false max-buffers=8";
-    gboolean fast = fast_only(cfg->mime);
+    const char *pipeline = LIVE_INPUT " ! decodebin name=decoder ! videoconvert ! appsink name=output sync=false max-buffers=8";
+    /* a picture outside the hardware's sizes (Iris and others start near 100x100, a decoder's caps say so): any host decoder */
+    gboolean fast = fast_only(cfg->mime) && has_decoder(caps, TRUE);
     if (!strcmp(cfg->mime, "video/x-vnd.on2.vp9")) {
         GstElementFactory *vp9 = gst_element_factory_find("vp9dec");
         fast = !g_getenv("APKLAYER_CODEC_VP9_SOFTWARE") && has_decoder(caps, TRUE);
-        if (vp9 && !fast) pipeline = "appsrc name=input format=time ! vp9dec ! videoconvert ! appsink name=output sync=false max-buffers=8";
+        if (vp9 && !fast) pipeline = LIVE_INPUT " ! vp9dec ! videoconvert ! appsink name=output sync=false max-buffers=8";
         if (vp9) gst_object_unref(vp9);
+    }
+    /* AV1 in software: straight into the decoder. Where a hardware one is listed too, decodebin's av1parse splits the units into frames for it, which
+     * the software ones do not take. */
+    if (!strcmp(cfg->mime, "video/av01") && !fast) {
+        GstElementFactory *dav1d = gst_element_factory_find("dav1ddec"), *aom = gst_element_factory_find("av1dec");
+        if (dav1d) pipeline = LIVE_INPUT " ! dav1ddec ! videoconvert ! appsink name=output sync=false max-buffers=8";
+        else if (aom) pipeline = LIVE_INPUT " ! av1dec ! videoconvert ! appsink name=output sync=false max-buffers=8";
+        if (dav1d) gst_object_unref(dav1d);
+        if (aom) gst_object_unref(aom);
     }
     /* A caller that copies NV12 takes it as the decoder gives it (hardware decoders do; videoconvert passes it through) and I420 as software
      * decoders give it; anything else is converted to the first. The plain open() keeps I420 only (an older Codec2 frontend copies only that). */
@@ -267,6 +361,7 @@ int apklayer_codec_open_output(const struct apklayer_codec_config *cfg, unsigned
                            output & APKLAYER_CODEC_OUTPUT_NV12 ? "video/x-raw,format={NV12,I420}" : "video/x-raw,format=I420",
                            fast, out);
     gst_caps_unref(caps);
+    if (!result && !strcmp(cfg->mime, "video/av01")) (*out)->times = g_async_queue_new_full(g_free);
     return result;
 }
 int apklayer_codec_open(const struct apklayer_codec_config *cfg, struct apklayer_codec **out)
@@ -283,7 +378,7 @@ int apklayer_audio_codec_open(const struct apklayer_audio_codec_config *cfg, str
     GstCaps *caps = input_caps(cfg->mime);
     gst_caps_set_simple(caps, "rate", G_TYPE_INT, (int)cfg->sample_rate, "channels", G_TYPE_INT, (int)cfg->channels, NULL);
     codec_data(caps, cfg->codec_data, cfg->codec_data_size);
-    int result = open_caps(caps, "appsrc name=input format=time ! decodebin ! audioconvert ! "
+    int result = open_caps(caps, LIVE_INPUT " ! decodebin ! audioconvert ! "
                           "appsink name=output sync=false max-buffers=8",
                           "audio/x-raw,format=S16LE,layout=interleaved", FALSE, out);
     gst_caps_unref(caps);
@@ -304,6 +399,7 @@ int apklayer_codec_queue(struct apklayer_codec *c, const void *data, size_t size
     if (pts < 0) { c->config = c->config ? gst_buffer_append(c->config, b) : b; return 0; }
     if (c->config) { b = gst_buffer_append(c->config, b); c->config = NULL; }
     GST_BUFFER_PTS(b) = (GstClockTime)pts;
+    if (c->times) g_async_queue_push(c->times, g_memdup2(&pts, sizeof pts));
     GstFlowReturn r = gst_app_src_push_buffer(c->src, b);
     return r == GST_FLOW_OK ? 0 : r == GST_FLOW_EOS ? -ENODATA : -EIO;
 }
@@ -312,6 +408,19 @@ int apklayer_codec_end(struct apklayer_codec *c)
 {
     if (!c) return -EINVAL;
     return gst_app_src_end_of_stream(c->src) == GST_FLOW_OK ? 0 : -EIO;
+}
+
+/* An AV1 temporal unit shows one picture, in the order the units came. av1parse in front of a hardware decoder splits a unit into frames and times
+ * the first only, so the picture shown after hidden frames comes without its time: it is the oldest unit's not shown yet. */
+static int64_t picture_time(struct apklayer_codec *c, int64_t pts)
+{
+    int64_t *time;
+    while (c->times && (time = g_async_queue_try_pop(c->times))) {
+        int64_t t = *time;
+        g_free(time);
+        if (pts < 0 || t >= pts) return pts < 0 ? t : pts;  /* a unit before a timed picture showed nothing */
+    }
+    return pts;
 }
 
 int apklayer_codec_pull(struct apklayer_codec *c, uint64_t wait, struct apklayer_codec_frame **out)
@@ -366,6 +475,7 @@ int apklayer_codec_pull(struct apklayer_codec *c, uint64_t wait, struct apklayer
     g_strlcpy(i->format, gst_video_format_to_string(GST_VIDEO_INFO_FORMAT(&f->video)), sizeof i->format);
     GstBuffer *buffer = gst_sample_get_buffer(sample);
     i->pts_ns = GST_BUFFER_PTS_IS_VALID(buffer) ? (int64_t)GST_BUFFER_PTS(buffer) : -1;
+    i->pts_ns = picture_time(c, i->pts_ns);
     GstVideoMeta *meta = gst_buffer_get_video_meta(buffer);
     for (unsigned p = 0; p < 4; p++) i->fd[p] = -1;
     for (unsigned p = 0; p < i->planes; p++) {
@@ -439,6 +549,7 @@ void apklayer_codec_close(struct apklayer_codec *c)
     if (c->src) gst_object_unref(c->src);
     if (c->sink) gst_object_unref(c->sink);
     if (c->pipe) gst_object_unref(c->pipe);
+    if (c->times) g_async_queue_unref(c->times);
     g_free(c->notify);
     g_free(c);
 }

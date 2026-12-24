@@ -9,6 +9,8 @@ if gst_app.found() and gst_video.found() and gst_alloc.found() and gst_audio.fou
     include_directories: codec_inc, dependencies: [gst_app, gst_video, gst_alloc, gst_audio], install: true, install_dir: native_dir)
   executable('codec-test', '../../../tests/hals/codec-test.c',
     include_directories: codec_inc, dependencies: [gst_app, gst_video], link_with: libcodec)
+  executable('codec-hw-test', '../../../tests/hals/codec-hw-test.c',
+    include_directories: codec_inc, dependencies: [gst_app, gst_video], link_with: libcodec)
   executable('codec-reorder-test', '../../../tests/hals/codec-reorder-test.c',
     include_directories: codec_inc, dependencies: [gst_app, gst_video], link_with: libcodec)
   executable('codec-audio-test', '../../../tests/hals/codec-audio-test.c',
