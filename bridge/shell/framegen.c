@@ -510,7 +510,9 @@ static void revalidate(struct fgwin *fg, long long now)
     double disp0 = fgc_next_display(fg, now, &idx0), per = fgc_period_us(fg);
     for (int i = 0; i < fg->nq; i++) {
         struct fgpic *q = &fg->q[i];
-        if (q->idx < idx0) continue;                       /* due already: commit_due decides */
+        /* due already: commit_due decides. And the very first one is never dropped while it is drawn: at one priority behind a full GPU that takes longer than a game
+         * frame, so each frame dropped it, no callback ever came, and the watchdog's plain frame was all there was to see (fgsim: 1 picture a second) */
+        if (q->idx < idx0 || (!i && fg->late && !fg->shown)) continue;
         struct pick p = pick_at(fg, disp0 + (double)(q->idx - idx0) * per, fg->margin_s);
         /* the next two refreshes keep their pictures while the pair holds: a dropped draw still runs on the GPU, and the new one would wait behind it
          * and miss its refresh (mp100, Endfield: late pictures 40 -> 286 / 10 s when every small shift of the timeline redrew the queue) */
@@ -749,6 +751,9 @@ void fgwin_poll(struct window *w)
         if (fg->shown && disp - (double)(T - fg->q[0].idx) * per - (double)now < fgc_slack_us(per)) { fg->due_late++; if (fgc_debug()) fg->st_miss++; }  /* done too late: in the slack, or past its refresh */
         if (fg->shown && T > fg->q[0].idx) fg->missed = fmin(1, fg->missed + FG_MISS_UP);  /* past its refresh (fgc_margin_us) */
         if (T < fg->q[0].idx) T = fg->q[0].idx;            /* late: shown at the next refresh, whatever its number */
+        /* past its refresh, or one went by without a commit: the callback comes when we commit (hidden KWin, nothing else to show: 0.5-2 ms after it), so the time
+         * since the last one is no refresh interval. Behind a GPU-bound game these agreed on the game's rate, and the pacing took a 60 Hz display for one of 24 Hz */
+        if (T > fg->c_idx + 1 || T > fg->q[0].idx) fg->cb_last = 0;
         if (commit_due(fg, T)) plan(fg, now);
     } else if (fg->asleep && fgc_mono_us() >= fgc_wake_us(fg)) step(fg, fgc_mono_us());
     else if (fg->wait_us) { if (fgc_mono_us() >= fg->wait_us) step(fg, fgc_mono_us()); }  /* the frame did not come in time */

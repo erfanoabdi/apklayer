@@ -11,6 +11,7 @@
 # SIM_MODE=burst (SIM_BN = 2 frames SIM_BD = 8 ms apart, then SIM_GAP = 3 s idle, SIM_BUFS = 8 app buffers): how long the last frame of each takes to the screen,
 # SIM_STEPS=60,30 or 60@120,60@240 (the game's rate and the display's, in turn, SIM_STEP_S = 8 s each; per phase its first second and the rest, and when the stride settled),
 # SIM_GAME (ms: a game that fills the GPU and that our pictures share it with, in place of SIM_MODE's; its knobs SIM_SCHED, SIM_G*, SIM_RING: gpu.h; old against new over a table of cases: overload.py),
+# SIM_PROMPT (ms: a compositor with nothing to show takes a commit at once and calls back so long after it, as KWin does),
 # SIM_SAYS (the rate the output claims, where the display runs at another), SIM_TRACE (a file: the content's place on screen per refresh); APKLAYER_FRAMEGEN (2, 4 or 6, default 4). Prints stills and skips of the motion on screen, then the work: pictures drawn, never shown, late, commits.
 set -e
 B=$1; shift

@@ -44,7 +44,7 @@ int close(int fd) { if (fd >= 1000) return 0; return (int)syscall(SYS_close, fd)
 
 /* the work: pictures drawn, their GPU ms, those that were never committed (dropped or passed over), a pair's motion estimated, commits,
  * late pictures (not drawn at the callback before their refresh) and those that missed the refresh itself */
-static long nd, npairs, ncopies, nunshown, ncommit, nlate, nmissed; static double gpu_ms, waste_ms;
+static long nready, nd, npairs, ncopies, nunshown, ncommit, nlate, nmissed; static double gpu_ms, waste_ms;
 
 static int app_free[16];
 #include "gpu.h"
@@ -54,6 +54,9 @@ struct cbk { const struct wl_callback_listener *l; void *data; int live, committ
 static struct cbk cbs[4096]; static int ncb;
 static long wakes;
 static double commit_t, latch_us, cb_late;  /* the last commit's time; SIM_LATCH, SIM_CB */
+/* SIM_PROMPT ms: a compositor that had nothing to show at the last refresh takes a commit at once: its callback comes so long after it (hidden KWin: 0.5-2 ms), the picture
+ * is on screen at the next refresh, and a commit made in between only at the one after */
+static double prompt_us; static int idle_comp, taken; static double taken_ct, taken_pos; static int taken_plain;
 static int commit_pending; static double pend_ct; static double iv_last, iv_sum, iv_sq; static long iv_n;  /* time between new pictures on screen */
 static int surf_dummy;
 uint32_t wl_proxy_get_version(struct wl_proxy *p) { (void)p; return 6; }
@@ -116,6 +119,7 @@ int framegen_still_async(struct sharpen *s, int a, int b, int slots, int *fence)
 double framegen_still_take(struct sharpen *s) { (void)s; return still_diff; }
 void framegen_set_timed(struct sharpen *s, int on) { (void)s; (void)on; }
 double framegen_gpu_us(struct sharpen *s) { (void)s; return g_on ? 1000 * own_ms_last : 500; }
+int framegen_trace_ends(struct sharpen *s, long long *at, long long *end) { (void)s; (void)at; (void)end; return 0; }
 void sharpen_render_done(struct sharpen *s) { (void)s; }
 void sharpen_slot_release(struct sharpen *s, int slot) { (void)s; if (slot >= 0 && slot != shown_slot) { slot_used[slot] = 0; if (slot_new[slot]) { nunshown++; waste_ms += slot_ms[slot]; slot_new[slot] = 0; } } }
 int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, float sh, int *slot, int *fresh, int *fence) { (void)s; (void)ow; (void)oh; (void)sh; return draw(a, b, t, slot, fresh, fence); }
@@ -159,7 +163,7 @@ int main(void)
 {
     srand((unsigned)env("SIM_SEED", 1));
     latch_us = 1000 * env("SIM_LATCH", 0); cb_late = env("SIM_CB", 0);
-    still_p = env("SIM_STILL", 0);
+    still_p = env("SIM_STILL", 0); prompt_us = 1000 * env("SIM_PROMPT", 0);
     FILE *trace = getenv("SIM_TRACE") ? fopen(getenv("SIM_TRACE"), "w") : NULL;  /* the content's place on screen, per refresh */
     double hz = env("SIM_HZ", 120), per = 1e6 / hz, secs = env("SIM_SECS", 120);
     hz_mhz = (int)(env("SIM_SAYS", hz) * 1000);
@@ -246,8 +250,15 @@ int main(void)
             grid += per; next_vs = grid;
             if (cj > 0) { cjn = 0.5 * cjn + 0.87 * cj * gauss(); next_vs = fmax(vt + 0.05 * per, grid + fmax(-0.9 * per, fmin(0.9 * per, cjn))); }
             if (pj > 0 && vt >= next_pj) { grid += per / 2; next_vs += per / 2; next_pj += pj; }  /* the display's phase jumps */
+            /* held although ready: a picture due by this refresh was drawn a ms before it, and an older one is on screen */
+            if (win.fg && vt > 3e6 && win.fg->vs_us > 0) for (int i = 0; i < win.fg->nq; i++) {
+                struct fgpic *q = &win.fg->q[i]; double due = win.fg->vs_us + (double)(q->idx - win.fg->vs_n) * per, ct = taken ? taken_ct : commit_pending ? pend_ct : shown_ct;
+                if (due <= vt + per / 4 && (q->fence < 0 || fdone[q->fence - 1000] <= vt - 1000) && slot_ct[q->slot] > ct + 100) { nready++; break; }
+            }
             if (win.fg && win.fg->late && !commit_pending) nmissed++;  /* a late picture that did not make its refresh either */
-            if (commit_pending && commit_t <= vt - latch_us && !(skip > 0 && rnd() < skip)) { shown_ct = pend_ct; shown_pos = pend_pos; commit_pending = 0;
+            idle_comp = !commit_pending && !taken;
+            if (taken) { taken = 0; shown_ct = taken_ct; shown_pos = taken_pos; if (plain_on >= 0 && plain_on != taken_plain) app_free[plain_on] = 1; plain_on = taken_plain; }
+            else if (commit_pending && commit_t <= vt - latch_us && !(skip > 0 && rnd() < skip)) { shown_ct = pend_ct; shown_pos = pend_pos; commit_pending = 0;
                 if (plain_on >= 0 && plain_on != plain_next) app_free[plain_on] = 1;
                 plain_on = plain_next;
                 if (b_c >= 0 && shown_ct == b_c) BURST_END();
@@ -286,6 +297,7 @@ int main(void)
         }
     polled:
         fgwin_poll(&win);
+        if (prompt_us > 0 && idle_comp && commit_pending) { idle_comp = commit_pending = 0; taken = 1; taken_ct = pend_ct; taken_pos = pend_pos; taken_plain = plain_next; cb_t = vt + prompt_us; }
         if (win.fg) { nback += win.fg->back > was_back; was_back = win.fg->back; }
         int late = win.fg && win.fg->late;
         nlate += late && !was_late; was_late = late;
@@ -309,8 +321,9 @@ int main(void)
             double d = lag[i] - sum / (b - a); sq += d * d;
         }
         qsort(waits, nwait, sizeof(double), cmpd);
-        printf("  game: %.2f fps, new pictures %.2f/s, unsteady %.3f ms, GPU busy %.1f %% (ours %.1f %%), a draw waited p50 %.1f ms p95 %.1f ms\n", g_frames / s2, newp / s2, sqrt(sq / nlag) / 1000,
-               (busy[0] + busy[1]) / secs / 1e4, busy[1] / secs / 1e4, nwait ? waits[nwait / 2] / 1000 : 0, nwait ? waits[nwait * 95 / 100] / 1000 : 0);
+        printf("  game: %.2f fps, new pictures %.2f/s, unsteady %.3f ms, GPU busy %.1f %% (ours %.1f %%), a draw waited p50 %.1f ms p95 %.1f ms, held although ready %.1f/10s, pacing on %.2f ms\n", g_frames / s2, newp / s2, sqrt(sq / nlag) / 1000,
+               (busy[0] + busy[1]) / secs / 1e4, busy[1] / secs / 1e4, nwait ? waits[nwait / 2] / 1000 : 0, nwait ? waits[nwait * 95 / 100] / 1000 : 0,
+               nready * 10 / secs, win.fg ? fgc_period_us(win.fg) / 1000 : 0);
     }
     for (int i = 0; i < nphs; i++) {
         ph = &phs[i];
