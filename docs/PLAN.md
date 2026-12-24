@@ -23,6 +23,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - UTM: the `webview` test group fails.
 - Settings: App info's buttons untested.
 - A screen another app opens keeps its own window: Back does not return to the caller (Settings search results).
+- An instance's first start: an app can read device_provisioned as 0 (Settings writes it itself; cause unknown).
 - Droidian: with the screen off, the power saver freezes apklayer, so setup or an app install stalls until it wakes.
 - Drag and drop: no hover feedback, no app to desktop.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
