@@ -392,7 +392,7 @@ static int fgc_light(struct fgwin *fg, long long t, int n, int late)
     if (env >= 0 || !fg->can_light) fg->light = env == 1;
     else if (bad) {
         light_on(fg, t);
-    } else if (was && t >= fg->light_until && fg->first_us < room + fmax(0, fg->own_us > 0 ? fg->own_us : fg->gpu_us)) { fg->light = 0; fg->light_try = t; }  /* its own GPU time is no wait: a slow GPU never came back. That of a pair's first, which finds the motion: the mean of all is a quarter of it */
+    } else if (was && t >= fg->light_until && fg->first_us < room + fmax(0, fg->own_us > 0 ? fg->own_us : fg->gpu_us)) { fg->light = 0; fg->light_try = t; }  /* its own GPU time is no wait: a slow GPU never came back. That of a pair's first, which finds the motion: the mean of all pictures is less */
     if (fg->light != was && fgc_debug())
         fprintf(stderr, "[shell] %s: framegen: %d of %d pictures late or missed, a pair's first done in %.1f ms (a cheap one's own %.1f): %s pictures\n", fg->w->title, late, n, fg->first_us / 1000, fg->own_us / 1000, fg->light ? "cheaper" : "full");
     return fg->light > was;
