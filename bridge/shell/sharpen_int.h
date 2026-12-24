@@ -108,6 +108,7 @@ struct sharpen {
     GLuint fast31_prog;                           /* FS_FAST31: the same with textureGather (ES 3.1, a GL_TEXTURE_2D); 0: the two above and below */
     void (*discard)(GLenum, GLsizei, const GLenum *);  /* glDiscardFramebufferEXT / glInvalidateFramebuffer, or NULL (sh_discard) */
     GLuint fast2d_prog;                           /* FS_FAST reading a GL_TEXTURE_2D (gmid) */
+    struct gends ends;                            /* framegen_trace_ends */
     struct gtimer up_time;                        /* the upscale pass's GPU time (framegen_gpu_us adds it to the picture's) */
     GLuint still_prog[2], still_pbo; struct rt still_rt; int still_n, still_off;  /* the stillness probe (sharpen_still.c): app buffers' and slots' program, its result */
     int fg_chain;                                 /* a framegen draw into gmid is upscaled after it: ZeroFG waits for GL's work on gmid before it writes it */

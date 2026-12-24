@@ -1,10 +1,13 @@
 /* An app for tests/vm/framegen-window.py: a window of apklayer-shell through the display HAL, fed at a steady frame rate with a scrolling pattern the GPU
  * draws into the dmabufs (EGL; the CPU has no way into an NVIDIA buffer), presented when the drawing is done, as the composer HAL does after the fence.
- *   framegen-client <name> <fps> <seconds> <width> <height> <buffers> <pixels a frame>
+ *   framegen-client <name> <fps> <seconds> <width> <height> <buffers> <pixels a frame> [<iterations a pass> <passes a frame>]
+ * With the last two it is a GPU-bound game (tests/vm/framegen-load.py): so much more GPU work a frame (gpu-burn.h), at an app's low priority, and the next
+ * frame is queued before the last one is done, so the GPU never waits for it.
  * The pattern: cells of 16 x 16 pixels, their colours from cell() below, moved left by <pixels a frame> each frame, and a still block of 96 x 48 in the top
  * left corner (a HUD). The test computes the same picture to tell which frame is on screen. Output, times in seconds of CLOCK_MONOTONIC:
  *   frame <n> <time>        presented
  *   wait <time> <ms>        no free buffer for more than 50 ms, from <time> on
+ *   buffer <time> <ms>      waited so long for a free buffer, if over 1 ms
  *   end <frames> <fps> <released> <longest wait in ms> */
 #include "apklayer/display.h"
 
@@ -17,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include "gpu-burn.h"
 
 #define MAX_BUFFERS 8  /* the display HAL's slots */
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -91,9 +95,9 @@ static GLuint target(EGLDisplay dpy, const struct apklayer_gfx_buffer *b)
 
 int main(int argc, char **argv)
 {
-    if (argc != 8) { fprintf(stderr, "usage: framegen-client <name> <fps> <seconds> <width> <height> <buffers> <pixels a frame>\n"); return 2; }
+    if (argc != 8 && argc != 10) { fprintf(stderr, "usage: framegen-client <name> <fps> <seconds> <width> <height> <buffers> <pixels a frame> [<iterations a pass> <passes a frame>]\n"); return 2; }
     const double fps = atof(argv[2]), secs = atof(argv[3]);
-    const int w = atoi(argv[4]), h = atoi(argv[5]), n = atoi(argv[6]), step = atoi(argv[7]);
+    const int w = atoi(argv[4]), h = atoi(argv[5]), n = atoi(argv[6]), step = atoi(argv[7]), iter = argc > 9 ? atoi(argv[8]) : 0, passes = argc > 9 ? atoi(argv[9]) : 0;
     if (fps <= 0 || n < 2 || n > MAX_BUFFERS) return 2;
     setvbuf(stdout, NULL, _IOLBF, 0);
     pthread_condattr_t ca;
@@ -110,8 +114,10 @@ int main(int argc, char **argv)
     EGLConfig config;
     EGLint count = 0;
     eglChooseConfig(dpy, (EGLint[]){ EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, 0, EGL_NONE }, &config, 1, &count);
-    EGLContext ctx = count > 0 ? eglCreateContext(dpy, config, EGL_NO_CONTEXT, (EGLint[]){ EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE }) : EGL_NO_CONTEXT;
+    EGLContext ctx = count > 0 ? burn_context(dpy, config, passes > 0 ? EGL_CONTEXT_PRIORITY_LOW_IMG : 0, &(EGLint){ 0 }) : EGL_NO_CONTEXT;
     if (!ctx || !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) die("GLES 3 context");
+    struct burn burn;
+    if (passes > 0 && burn_init(&burn)) die("load");
     GLuint program = glCreateProgram(), fbo[MAX_BUFFERS], vao;
     glAttachShader(program, shader(GL_VERTEX_SHADER, VS));
     glAttachShader(program, shader(GL_FRAGMENT_SHADER, FS));
@@ -133,7 +139,8 @@ int main(int argc, char **argv)
 
     const double start = now(), end = start + secs;
     double due = start, longest = 0;
-    int f = 0, slot = n - 1;
+    int f = 0, drawn = 0, slot = n - 1, last = -1;
+    GLsync queued = 0;
     for (;;) {
         const double from = now();
         if (from >= end) break;
@@ -150,12 +157,26 @@ int main(int argc, char **argv)
         const double waited = now() - from;
         if (waited > longest) longest = waited;
         if (waited > 0.05) printf("wait %.4f %.1f\n", from, waited * 1000);
+        if (waited > 0.001) printf("buffer %.4f %.1f\n", from, waited * 1000);
         if (s < 0) break;
         slot = s;
+        if (passes > 0) {
+            burn_draw(&burn, iter, passes);
+            glUseProgram(program); glBindVertexArray(vao); glViewport(0, 0, w, h);
+        }
         glBindFramebuffer(GL_FRAMEBUFFER, fbo[s]);
-        glUniform1i(shift, f * step);
+        glUniform1i(shift, drawn++ * step);
         glDrawArrays(GL_TRIANGLES, 0, 3);
-        glFinish();
+        if (passes > 0) {  /* the frame before this one goes on screen when it is done; this one is queued behind it */
+            GLsync mine = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            glFlush();
+            int show = last;
+            last = s;
+            if (queued) { glClientWaitSync(queued, 0, 1000000000); glDeleteSync(queued); }
+            queued = mine;
+            if (show < 0) continue;
+            s = show;
+        } else glFinish();
         if (glGetError() != GL_NO_ERROR) die("draw");
         if (apklayer_display_present(d, s, &buf[s], NULL)) die("present");
         printf("frame %d %.4f\n", f++, now());
