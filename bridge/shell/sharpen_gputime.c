@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static void collect(struct gtimer *g)
 {
@@ -105,4 +106,35 @@ void gm_frame(struct gmarks *m)
     fprintf(stderr, "%s\n", line);
     memset(m->sum, 0, sizeof m->sum);
     m->frames = 0;
+}
+
+static double mono_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3; }
+
+void ge_mark(struct gends *g)
+{
+    if (!g->on || g->state < 0) return;
+    if (g->state == 0) {
+        const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+        PFNGLGENQUERIESEXTPROC gen = (PFNGLGENQUERIESEXTPROC)eglGetProcAddress("glGenQueriesEXT");
+        g->counter = (void *)eglGetProcAddress("glQueryCounterEXT");
+        g->get_u = (void *)eglGetProcAddress("glGetQueryObjectuivEXT");
+        g->get_u64 = (void *)eglGetProcAddress("glGetQueryObjectui64vEXT");
+        g->state = ext && strstr(ext, "GL_EXT_disjoint_timer_query") && gen && g->counter && g->get_u && g->get_u64 ? 1 : -1;
+        if (g->state < 0) return;
+        gen(GE_MAX, g->q);
+    }
+    for (int i = 0; i < GE_MAX; i++) {
+        GLuint ok = 0;
+        GLuint64 ns = 0;
+        if (!g->sub[i]) continue;
+        ((PFNGLGETQUERYOBJECTUIVEXTPROC)g->get_u)(g->q[i], GL_QUERY_RESULT_AVAILABLE_EXT, &ok);
+        if (!ok) continue;
+        ((PFNGLGETQUERYOBJECTUI64VEXTPROC)g->get_u64)(g->q[i], GL_QUERY_RESULT_EXT, &ns);
+        if (g->n_out < GE_MAX) { g->out_sub[g->n_out] = g->sub[i]; g->out_end[g->n_out++] = (long long)(ns / 1000); }
+        g->sub[i] = 0;
+    }
+    if (g->sub[g->head]) return;  /* all in flight: this one goes unmarked */
+    ((PFNGLQUERYCOUNTEREXTPROC)g->counter)(g->q[g->head], GL_TIMESTAMP_EXT);
+    g->sub[g->head] = (long long)mono_us();
+    g->head = (g->head + 1) % GE_MAX;
 }
