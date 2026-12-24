@@ -25,6 +25,46 @@ static int dbg = -1;
  * fills the frames that have none (apklayer patch). A callback on a commit without a buffer gives no vsync everywhere: Mir answers it at once, phoc on a
  * 120 Hz panel mostly too late (60% of the answers came from the fallback, 16 ms sd). */
 static long long asked_us;
+static int capped;
+
+/* A compositor can report a faster mode than it shows (phoc on a Droidian phone: 120 Hz advertised, the panel and its frame callbacks at 60): apps then
+ * draw off the screen's beat and scrolling judders (apklayer patch). The app drawing faster than the callbacks (2+ buffers between two) shows the real
+ * pace: 16 such intervals of 60 Hz with none near 8 ms between them, on a mode of 84 Hz or more, and the windows are told 60. Remembered until the reboot.
+ * shortcut: only the 60 Hz case; a screen switched to a real 120 Hz stays at 60 until the reboot. */
+static int drawn;  /* buffers since the last callback */
+
+static int rate_note(char *path, size_t n)
+{
+    const char *run = getenv("XDG_RUNTIME_DIR");
+    return run && snprintf(path, n, "%s/apklayer-refresh-60", run) < (int)n;
+}
+
+int refresh_cap_mhz(void)
+{
+    static int noted = -1;
+    char path[512];
+    if (noted < 0) noted = rate_note(path, sizeof path) && !access(path, F_OK);
+    return noted || capped ? 60000 : 0;
+}
+
+static void learn_rate(long long now)
+{
+    static long long prev;
+    static int n;
+    long long d = now - prev;
+    int outran = drawn >= 2;
+    prev = now;
+    drawn = 0;
+    if (refresh_cap_mhz() || !source_win || window_refresh_mhz(source_win) < 84000) return;
+    if (d < 10000) n = 0;  /* a real 120 Hz screen answers every 8.3 ms */
+    else if (outran && d > 15000 && d < 17600 && ++n >= 16) {
+        char path[512];
+        capped = 1;
+        if (rate_note(path, sizeof path)) { FILE *f = fopen(path, "w"); if (f) fclose(f); }
+        fprintf(stderr, "[shell] vsync: the screen shows 60 Hz although its mode says more: windows are told 60\n");
+        display_refresh_changed();
+    }
+}
 
 static long long mono_us(void)
 {
@@ -106,6 +146,7 @@ static void done(void *data, struct wl_callback *cb, uint32_t ms)
     callback = NULL;
     source = NULL;
     long long now = mono_us();
+    learn_rate(now);
     if (now - last_comp_us < interval_us() / 2) return;  /* no refresh of its own (a buffer replaced before it was shown) */
     last_comp_us = now;
     last_was_clock = 0;  /* the compositor answers again (also when the clock answered these requests first) */
@@ -169,7 +210,8 @@ void vsync_source_changed(void)
 void vsync_buffer_commit(struct window *w)
 {
     if (w != timing_window() || uncapped(w)) return;
-    if (callback && source == w->surface && mono_us() - asked_us < 2 * interval_us()) return;  /* one on its way; an old one (its buffer was never shown) is asked anew */
+    drawn++;
+    if (callback && source == w->surface && mono_us() - asked_us < 50000) return;  /* one on its way; an old one (its buffer was never shown) is asked anew */
     if (callback) wl_callback_destroy(callback);
     source_win = w;
     source = w->surface;

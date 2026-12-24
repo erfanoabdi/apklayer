@@ -66,11 +66,17 @@ static void outputs_changed(void)
     display_refresh_changed();
 }
 
-int window_refresh_mhz(const struct window *w)
+static int mode_refresh_mhz(const struct window *w)
 {
     if (w && w->out) for (int i = 0; i < MAX_OUTPUTS; i++)
         if (outs[i].o == w->out && outs[i].refresh_mhz > 0) return outs[i].refresh_mhz;
     return output_refresh_mhz;
+}
+
+int window_refresh_mhz(const struct window *w)
+{
+    int mhz = mode_refresh_mhz(w), cap = refresh_cap_mhz();
+    return cap && mhz > cap ? cap : mhz;
 }
 
 /* The output w is on (its pixels and integer scale in percent), else the largest. */
