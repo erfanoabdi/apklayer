@@ -208,6 +208,22 @@ static int select_fast(GstElement *bin, GstPad *pad, GstCaps *caps, GstElementFa
     return gst_element_factory_list_is_type(factory, GST_ELEMENT_FACTORY_TYPE_DECODER) && !fast_decoder(factory) ? 2 : 0;
 }
 
+/* decodebin's autoplug-query: a decoder negotiates before decodebin's output is linked, so nobody tells it what follows. v4l2's (1.28) then takes
+ * dmabuf caps, which videoconvert refuses (not-negotiated, no picture at all on Iris): answered here with pictures in system memory. */
+static gboolean answer_decoder(GstElement *bin, GstPad *pad, GstElement *element, GstQuery *query, gpointer opaque)
+{
+    (void)bin; (void)pad; (void)opaque;
+    GstElementFactory *factory = gst_element_get_factory(element);
+    if (GST_QUERY_TYPE(query) != GST_QUERY_CAPS || !factory || !gst_element_factory_list_is_type(factory, GST_ELEMENT_FACTORY_TYPE_DECODER)) return FALSE;
+    GstCaps *filter = NULL, *raw = gst_caps_new_empty_simple("video/x-raw");
+    gst_query_parse_caps(query, &filter);
+    GstCaps *answer = filter ? gst_caps_intersect_full(filter, raw, GST_CAPS_INTERSECT_FIRST) : gst_caps_ref(raw);
+    gst_query_set_caps_result(query, answer);
+    gst_caps_unref(answer);
+    gst_caps_unref(raw);
+    return TRUE;
+}
+
 /* Whether a ranked decoder takes caps (any, or only a fast_decoder()); gst_start() has already ranked other GPUs' VA decoders out. */
 static gboolean has_decoder(GstCaps *caps, gboolean fast)
 {
@@ -292,8 +308,12 @@ static int open_caps(GstCaps *input, const char *pipeline, const char *output, g
         apklayer_codec_close(c);
         return -ENOTSUP;
     }
-    GstElement *decoder = fast ? gst_bin_get_by_name(GST_BIN(c->pipe), "decoder") : NULL;
-    if (decoder) { g_signal_connect(decoder, "autoplug-select", G_CALLBACK(select_fast), NULL); gst_object_unref(decoder); }
+    GstElement *decoder = gst_bin_get_by_name(GST_BIN(c->pipe), "decoder"); /* video's decodebin */
+    if (decoder) {
+        if (fast) g_signal_connect(decoder, "autoplug-select", G_CALLBACK(select_fast), NULL);
+        g_signal_connect(decoder, "autoplug-query", G_CALLBACK(answer_decoder), NULL);
+        gst_object_unref(decoder);
+    }
     g_signal_connect(c->pipe, "deep-element-added", G_CALLBACK(element_added), NULL);
     c->src = GST_APP_SRC(gst_bin_get_by_name(GST_BIN(c->pipe), "input"));
     c->sink = GST_APP_SINK(gst_bin_get_by_name(GST_BIN(c->pipe), "output"));

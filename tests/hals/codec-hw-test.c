@@ -1,5 +1,5 @@
 /* A file's video through apklayer_codec (the way Codec2 feeds it) against the same file through a software decoder: every picture's luma and chroma
- * within a small mean difference, all pictures there, in order. Prints frames per second; the library logs the decoder it took.
+ * within a small mean difference, all pictures there, in order. The library logs the decoder it took.
  * codec-hw-test <mime> <file> <demuxer and parser elements> <reference decoder>
  *   codec-hw-test video/avc clip.mp4 "qtdemux ! h264parse config-interval=-1" avdec_h264 */
 #include <apklayer/codec.h>
@@ -49,9 +49,8 @@ int main(int argc, char **argv)
     if (r) { printf("FAIL open %s %dx%d: %d\n", mime, w, h, r); return 1; }
     int in = 0, out = 0, ended = 0;
     double worst = 0;
-    gint64 busy = 0, last_pts = -1;
+    gint64 last_pts = -1;
     for (;;) {
-        gint64 t = g_get_monotonic_time();
         while (unit) {
             GstBuffer *b = gst_sample_get_buffer(unit);
             GstMapInfo map;
@@ -74,7 +73,6 @@ int main(int argc, char **argv)
         const void *p[4];
         apklayer_codec_frame_describe(f, &i);
         if (apklayer_codec_frame_map(f, p)) { printf("FAIL map %s\n", i.format); return 1; }
-        busy += g_get_monotonic_time() - t;
         GstSample *s = gst_app_sink_try_pull_sample(refs, 5 * GST_SECOND);
         if (!s) { printf("FAIL picture %d has no reference\n", out); return 1; }
         GstVideoInfo vi;
@@ -100,6 +98,6 @@ int main(int argc, char **argv)
     gst_element_set_state(feed, GST_STATE_NULL);
     gst_element_set_state(ref, GST_STATE_NULL);
     int ok = out == in && out > 0 && worst < 1.0;
-    printf("%s %s %dx%d: %d units, %d pictures, worst mean difference %.3f, %.0f pictures/s\n", ok ? "PASS" : "FAIL", mime, w, h, in, out, worst, out * 1e6 / (busy ? busy : 1));
+    printf("%s %s %dx%d: %d units, %d pictures, worst mean difference %.3f\n", ok ? "PASS" : "FAIL", mime, w, h, in, out, worst);
     return !ok;
 }
