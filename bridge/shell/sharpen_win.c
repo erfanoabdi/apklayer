@@ -96,7 +96,7 @@ static void kept_close(struct kept *k)
 static void give_back(struct window *w, int buf, const char *why)
 {
     if (debug_on()) fprintf(stderr, "[shell] render filter: release buffer %d (%s)\n", buf, why);
-    send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+    window_dmabuf_release(w, buf);
 }
 
 static void job_post(struct swin *sw, int buf, int nocap, int ow, int oh, float sh);

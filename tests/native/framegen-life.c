@@ -22,7 +22,6 @@ enum { APP, SHELL };
 static struct { struct gbm_bo *bo[4]; int st[4], sent[4], w, h, frames, resizes, starved; long long next, close_at, last; } A[NW];
 static struct client cl[NW];
 static int errs_twice, errs_shown, errs_gone;
-static int resizing;  /* the first frame of a new size: the shell gives every other buffer back, held or not */
 static long total_frames, total_commits, live_objs;
 
 uint32_t wl_proxy_get_version(struct wl_proxy *p) { (void)p; return 4; }
@@ -100,7 +99,7 @@ int send_msg(struct client *c, uint32_t type, const int32_t *v, int n)
 {
     int i = (int)(c - cl), b = n > 1 ? v[1] : -1;
     if (type != MSG_DMABUF_RELEASE || b < 0 || b >= 4) return 0;
-    if (A[i].st[b] == APP && !resizing) { errs_twice++; if (getenv("LIFE_V")) fprintf(stderr, "window %d buffer %d frame %d: back twice\n", i, b, A[i].frames); }
+    if (A[i].st[b] == APP) { errs_twice++; if (getenv("LIFE_V")) fprintf(stderr, "window %d buffer %d frame %d: back twice\n", i, b, A[i].frames); }
     if (S[i].shown && S[i].shown == (struct obj *)windows[i].dbufs[b]) { errs_shown++; if (getenv("LIFE_V")) fprintf(stderr, "window %d buffer %d frame %d: back while it is on screen\n", i, b, A[i].frames); }
     A[i].st[b] = APP;
     return 0;
@@ -168,9 +167,7 @@ static void app_frame(int i)
     m[12] = (int32_t)gbm_bo_get_offset(bo, 0); m[18] = m[19] = INT32_MAX;
     int fd = A[i].sent[b] ? -1 : gbm_bo_get_fd(bo);
     A[i].st[b] = SHELL; A[i].sent[b] = 1; A[i].last = us(); A[i].frames++; total_frames++;
-    resizing = fd >= 0 && (windows[i].w != A[i].w || windows[i].h != A[i].h);
     window_dmabuf_frame(&windows[i], m, &fd, fd >= 0);
-    resizing = 0;
     if (fd >= 0) close(fd);
 }
 

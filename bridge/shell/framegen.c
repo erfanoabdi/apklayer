@@ -67,7 +67,7 @@ static int framegen_n(void)
 static void give_back_app(struct window *w, int buf)
 {
     if (buf < 0 || buf == w->plain_buf) return;            /* on screen as it is too (the frame framegen started from): the compositor's release gives it back */
-    send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+    window_dmabuf_release(w, buf);
 }
 
 /* a picture leaves framegen: an app buffer goes back to the app, an output slot back to the filter's ring */

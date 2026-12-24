@@ -140,7 +140,7 @@ void window_output_px(const struct window *w, int lw, int lh, int *ow, int *oh) 
 static int hz_mhz;
 int window_refresh_mhz(const struct window *w) { (void)w; return hz_mhz; }
 static int app_free[16];
-int send_msg(struct client *c, uint32_t type, const int32_t *a, int n) { (void)c; (void)type; (void)n; app_free[a[1]] = 1; return 0; }
+void window_dmabuf_release(struct window *w, int buf) { (void)w; app_free[buf] = 1; }
 
 static double rnd(void) { return (rand() + 0.5) / ((double)RAND_MAX + 1); }
 static double gauss(void) { return sqrt(-2 * log(rnd())) * cos(2 * M_PI * rnd()); }

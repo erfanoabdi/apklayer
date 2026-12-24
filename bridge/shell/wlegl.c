@@ -17,7 +17,7 @@ static void gbuf_release(void *data, struct wl_buffer *b)
 {
     struct window *w = data;
     for (int i = 0; i < DBUF_MAX; i++)
-        if (w->dbufs[i] == b) send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, i }, 2);
+        if (w->dbufs[i] == b) window_dmabuf_release(w, i);
 }
 static const struct wl_buffer_listener gbuf_listener = { gbuf_release };
 
@@ -43,9 +43,10 @@ void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, cons
         fprintf(stderr, "[shell] gralloc buffer %d: %dx%d stride %d format %d, %d fds, %d ints\n", buf, m[2], m[3], m[4], m[5], nfds, num_ints);
     }
     if (!w->dbufs[buf]) return;
+    w->dbuf_held |= 1u << buf;
     if (!w->configured) {
         if (w->pending_dbuf >= 0 && w->pending_dbuf != buf)
-            send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, w->pending_dbuf }, 2);
+            window_dmabuf_release(w, w->pending_dbuf);
         w->pending_dbuf = buf;
         memcpy(w->pending_ddamage, m + 9, sizeof w->pending_ddamage);
         return;
