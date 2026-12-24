@@ -207,9 +207,9 @@ struct sharpen *sharpen_open(void)
     if (s) { pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(&s->lock, &a); pthread_mutexattr_destroy(&a); }
     if (s) { const char *t = getenv("APKLAYER_SHARPEN_TEMPORAL"); s->tmp_off = t && !strcmp(t, "off"); s->fg_sharp = 1; }
     if (s) { const char *t = getenv("APKLAYER_SHARPEN_FP16"); s->fp32 = t && !strcmp(t, "0"); }
-    if (s) { const char *a = getenv("APKLAYER_SHARPEN_AA"); s->aa_off = a && !strcmp(a, "off"); s->aa_smaa = a && !strcmp(a, "smaa"); s->drm_fd = -1; for (int i = 0; i < SLOTS; i++) s->out[i].fd = -1; s->gmid.fd = -1; }
+    if (s) { const char *a = getenv("APKLAYER_SHARPEN_AA"); s->aa_off = a && !strcmp(a, "off"); s->aa_smaa = a && !strcmp(a, "smaa"); s->drm_fd = -1; for (int i = 0; i < SLOTS; i++) s->out[i].fd = -1; for (int i = 0; i < MIDS; i++) s->gmid[i].fd = -1; }
 #ifdef HAVE_SHARPEN_ZFG
-    if (s) { s->zmid.fd = s->omid.fd = s->zrd = -1; s->zfg_hybw = -1; }
+    if (s) { for (int i = 0; i < MIDS; i++) s->zmid[i].fd = s->zrd[i] = -1; s->omid.fd = -1; s->zfg_hybw = -1; }
     if (s) for (int i = 0; i < BUFS; i++) { s->zin[i].fd = -1; s->zst[i].fd = -1; s->zst_id[i] = -2; }
 #endif
     return s;
@@ -1125,11 +1125,13 @@ void sharpen_close(struct sharpen *s)
         eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
         for (int i = 0; i < BUFS; i++) forget_impl(s, i);
         for (int i = 0; i < SLOTS; i++) slot_free(s, &s->out[i]);
-        if (s->gmid.bo) slot_free(s, &s->gmid);
+        for (int i = 0; i < MIDS; i++) if (s->gmid[i].bo) slot_free(s, &s->gmid[i]);
 #ifdef HAVE_SHARPEN_ZFG
         for (int i = 0; i < BUFS; i++) if (s->zst[i].bo) slot_free(s, &s->zst[i]);
-        if (s->zmid.bo) slot_free(s, &s->zmid);
-        if (s->zrd >= 0) close(s->zrd);
+        for (int i = 0; i < MIDS; i++) {
+            if (s->zmid[i].bo) slot_free(s, &s->zmid[i]);
+            if (s->zrd[i] >= 0) close(s->zrd[i]);
+        }
         if (s->omid.bo) slot_free(s, &s->omid);
 #endif
         eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
