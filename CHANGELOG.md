@@ -1,4 +1,5 @@
 ## 2026-12-24: current WhatsApp starts (UTM)
+- After "Agree and continue" the login screen crashed: an app's own Resources got the JDK's system class loader, so framework drawables named by class (the Material spinner) were not found (ShadowHostDrawableInflater). Check in group dex2jvm (hello-stub).
 - WhatsApp 2.27.1.71 crashed at start twice in converted code. dex2jvm: large fill-array-data tables go into helper methods (X/08m.A02 was 119 KB of element stores); a kept forwarding constructor whose parent's does real work no longer blocks the constructor repoint (X/ZPB, VerifyError). Welcome screen reached on UTM. Check: tests/tools/dex2jvm-fill.sh; group dex2jvm passes. Its third oversize method (X/JAk.A04, was a stub) converts too: 2275 float copies of constants were stored, 128 loaded; the unread ones are dropped. X/OL1.A02 (message store backup) failed verification when loaded, on any version: a whole-range catch-all began before the move that sets the register its handler reads; narrow ranges now. kConverterAbi 15: installed apps are reconverted after the update.
 
 ## 2026-12-24: Apps open maximized on PCs and tablets (owner)

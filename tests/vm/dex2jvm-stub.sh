@@ -23,5 +23,6 @@ bin/apklayer uninstall hello.stub >/dev/null 2>&1  # the stubbed conversion is n
 bin/apklayer install $apk > /dev/null 2>&1 || { echo "FAIL plain install"; fail=1; }
 check converted "\[stub\] call returned converted"
 check proxy "\[stub\] proxy pong"  # a Proxy of a nested public interface whose header is not public (issue #7; the converted run again)
+check resources "\[stub\] own resources drawable ok"  # an app's own Resources loads a drawable class of the framework (WhatsApp's login screen)
 bin/apklayer stop >/dev/null 2>&1
 exit $fail
