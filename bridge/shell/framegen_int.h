@@ -27,6 +27,9 @@
 #define FG_MISS_DOWN 0.08
 #define FG_MISS_LO 0.3        /* ... up to here the margin keeps the short slack (one miss now and then), ... */
 #define FG_MISS_HI 0.8        /* ... from here on a whole refresh (three misses within a few seconds, or lasting ones every 4 s) */
+#define FG_LIGHT_LATE 10      /* more than so many of a hundred pictures of a second late, and FG_LIGHT_FREE_US passed: the cheap ones (fgc_light) */
+#define FG_LIGHT_FREE_US 3300 /* ... and back once a pair's first picture, the wait behind the game included, takes less than this, or a third of a refresh */
+#define FG_LIGHT_BOUND 1.5    /* ... but not when that wait is more than so many game frames */
 #define FG_COARSE_MS 1000     /* a coarser stride is taken after so long of being asked for */
 #define FG_FAST_IN 0.05       /* a game's own frames are shown where they are at most this uneven (fgc_fast; in refreshes) for FG_FAST_MS, */
 #define FG_FAST_JIT 0.07      /* ... its frames come at most this unevenly (jit_us, in refreshes), and none is longer than a refresh */
@@ -48,6 +51,7 @@ struct fgpic {
     int timed, watched;       /* its GPU time is asked for (one in FG_TIMED); its fence is in the main loop's epoll (watch) */
     int first;                /* the first picture of its pair: it carries the pair's motion estimate (its time from submit to done sets the margin) */
     double pos;               /* its place on the app's clock (between its pair's arrivals) */
+    long long done, seen; double cost;  /* fgc_trace: its fence signalled, the main loop saw it, its GPU time (us; 0, -1: not known) */
 };
 
 struct fgwin {
@@ -82,6 +86,10 @@ struct fgwin {
     int back;                 /* the back-off: at least this many refreshes a picture (0, 1: none), while the GPU cannot draw them in time (fgc_backoff) */
     int due, due_late;        /* refreshes a picture was due for in this window, and those whose picture was late or never came */
     long long due_ms, back_until, back_try; int back_s;  /* the window's start; when to try a finer stride, the last such try (ms); the wait before the next (s) */
+    int light, light_pair;    /* the pictures are the hybrid's cheap half (fgc_light); the same for the pair being drawn: a pair is of one kind */
+    double first_us;          /* a pair's first picture, submitted to done, smoothed; lat_us leaves out those over 50 ms */
+    int can_light;            /* it makes a difference on this GPU (framegen_set_light) */
+    long long light_until, light_try; int light_s;  /* as back_until, back_try, back_s */
     double vs_us;             /* the display's clock: a refresh on the grid (0 = unknown) */
     long long vs_n;           /* its number, counted from the first one, also over a restart of the grid (the stride phase, the queue) */
     long long cb_last;        /* the last frame callback (us), for the measured refresh */
@@ -124,6 +132,8 @@ struct fgwin {
 };
 
 /* framegen_clock.c */
+int fgc_tracing(void);
+void fgc_trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));  /* a line a picture, frame and callback (APKLAYER_FRAMEGEN_TRACE) */
 int fgc_debug(void);                                         /* the pacing line: on unless APKLAYER_FRAMEGEN_DEBUG=0 */
 long long fgc_mono_us(void);
 double fgc_period_us(struct fgwin *fg);                      /* the refresh period in use (the output's, or the measured one) */

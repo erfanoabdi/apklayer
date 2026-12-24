@@ -8,6 +8,8 @@
 #include <dlfcn.h>
 #include <drm_fourcc.h>
 #include <gbm.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -64,6 +66,23 @@ static __eglMustCastToProperFunctionPointerType EGLAPIENTRY get_proc(const char 
     create_image = (PFNEGLCREATEIMAGEKHRPROC)f;
     return (__eglMustCastToProperFunctionPointerType)import;
 }
+
+/* APKLAYER_TEST_HZ=<n>: the virtual output runs at n Hz; KWin 6.3's is fixed at 60 (VirtualOutput's mode and render loop, both called through the PLT) */
+static int test_mhz(int mhz) { const char *v = getenv("APKLAYER_TEST_HZ"); return v && atoi(v) > 0 ? atoi(v) * 1000 : mhz; }
+void _ZN4KWin10RenderLoop14setRefreshRateEi(void *loop, int mhz)
+{
+    static void (*real)(void *, int);
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "_ZN4KWin10RenderLoop14setRefreshRateEi");
+    if (real) real(loop, test_mhz(mhz));
+}
+#define OUTPUT_MODE(sym) void sym(void *mode, const void *size, uint32_t mhz, int flags) \
+{ \
+    static void (*real)(void *, const void *, uint32_t, int); \
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, #sym); \
+    if (real) real(mode, size, (uint32_t)test_mhz((int)mhz), flags); \
+}
+OUTPUT_MODE(_ZN4KWin10OutputModeC1ERK5QSizej6QFlagsINS0_4FlagEE)
+OUTPUT_MODE(_ZN4KWin10OutputModeC2ERK5QSizej6QFlagsINS0_4FlagEE)
 
 __attribute__((constructor)) static void hook(void)
 {

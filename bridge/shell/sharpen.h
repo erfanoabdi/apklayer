@@ -59,9 +59,13 @@ void framegen_set_pair(struct sharpen *s, long long a, long long b);
 /* The motion pass's samples for the next framegen draws: sharp (on, the default; more GPU time a picture) or bilinear (off: framegen.c's GPU budget
  * turns them off before it draws fewer pictures). */
 void framegen_set_sharp(struct sharpen *s, int on);
+/* 1: where the hybrid runs, the next pictures are our motion pass's half alone: one GL submission, no wait of one API for the other (a full GPU lets the game in
+ * between any two that wait for each other). 1: it makes a difference here */
+int framegen_set_light(struct sharpen *s, int on);
 /* The GPU execution time of a recent framegen picture in us (timer queries: without the wait behind the app's work), then forgotten; -1 none. */
 void framegen_set_timed(struct sharpen *s, int on);  /* 0: the next pictures go without GL timer queries (framegen_gpu_us then has nothing new of them) */
 double framegen_gpu_us(struct sharpen *s);
+int framegen_trace_ends(struct sharpen *s, long long *submitted, long long *ended);  /* when a pass was submitted (us, CLOCK_MONOTONIC) and really ended (us of the GPU's own clock), each once; 0: no more. The first call turns it on */
 /* The same blend of two output slots a and b (pictures the render filter drew at out_w x out_h, held by the caller: not released until it is done with them),
  * so the filter runs once per app frame and frame generation blends its results. -3: the neural pass holds the instance (not waited for). */
 int framegen_slots_render_async(struct sharpen *s, int a, int b, float t, int out_w, int out_h, int *slot, int *fresh, int *fence);

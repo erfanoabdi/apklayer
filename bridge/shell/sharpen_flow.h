@@ -25,5 +25,7 @@ void sflow_trim(struct sflow *f);
 GLuint sflow_static(struct sflow *f, long long ida, long long idb);  /* the static-content mask (a HUD) of the pair sflow_draw drew last, at the output size */
 GLuint sflow_static_before(struct sflow *f, long long ida);  /* the mask of the pair before, the one that ended on frame ida; 0: not kept */
 void sflow_motion(struct sflow *f, long long ida, long long idb, GLuint *mv, GLuint *gmv);  /* that pair's motion field and camera model (GLOB, sharpen_flow_enc.h) */
+/* where both of those masks have marks, in cells (FS_HCELL; read at p * (sx, sy)): the pair sflow_draw drew last, meant only where sflow_static_before is */
+GLuint sflow_hud_cells(struct sflow *f, long long ida, long long idb, float *sx, float *sy);
 GLuint sflow_cut(struct sflow *f, long long ida, long long idb);  /* the same pair's cut test, 1 x 1: blue 1 where the two frames do not belong together (its pictures are b whole) */
 #endif

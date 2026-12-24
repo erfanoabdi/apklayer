@@ -38,7 +38,7 @@ layout(binding = 23, rgba16f) uniform writeonly image2D outGA;
 layout(binding = 24, rgba16f) uniform writeonly image2D outGB;
 
 #ifdef ZFG_DF_IMAGE_OUT
-layout(binding = 20, rgb10_a2) uniform writeonly image2D out_image;  // the ZeroFG core: the output picture (or its internal copy)
+layout(binding = 20) uniform writeonly image2D out_image;  // the ZeroFG core: the output picture (or its internal copy). apklayer patch: no format (upstream rgb10_a2): it may be the window's own 8-bit buffer
 #endif
 // The cleanup only around doubts: a flag per tile, then the list of the tiles with a flag in their 3 x 3, and the dispatch over them.
 layout(std430, binding = 25) buffer CleanBuf { uvec4 c_args; uint c_count; uint c_pad[3]; uint c_corr[6]; int c_cut; uint c_pad2; uint c_words[]; };

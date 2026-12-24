@@ -20,6 +20,19 @@ int gt_stop(struct gtimer *g);  /* gt_end without its flush, for a caller that f
 /* The newest finished measurement in us, then forgets it; -1: none (not finished yet, or no extension). */
 double gt_take(struct gtimer *g);
 
+/* When passes really ended on the GPU (APKLAYER_FRAMEGEN_TRACE): a GPU timestamp before each fence (us of the GPU's own clock). A fence may signal
+ * long after. Results are read without waiting, a few pictures later. */
+#define GE_MAX 32
+struct gends {
+    int on, state;        /* on: asked for; state as gtimer's */
+    unsigned q[GE_MAX];
+    long long sub[GE_MAX], out_sub[GE_MAX], out_end[GE_MAX];  /* submitted (0: not in flight); the finished ones */
+    int head, n_out;
+    void *counter, *get_u, *get_u64;
+};
+/* With the context current, before the fence of a pass is made. */
+void ge_mark(struct gends *g);
+
 /* The render filter's passes one by one (a test knob, APKLAYER_SHARPEN_PASSTIME=N): GPU timestamps between the passes, the mean of each pass printed every N frames.
  * It waits for the results at the end of each frame, so it slows a frame down: for measurements only. */
 #define GM_MAX 8

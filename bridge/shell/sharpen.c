@@ -47,12 +47,12 @@
  * Where our motion does not hold (ct, sflow_cut: our picture is b whole there), all of it is ZeroFG's but the HUD's pixels: b has the HUD where it belongs */
 static const char *FS_ZCAS =
     "precision highp float;\n"
-    "uniform sampler2D tex; uniform sampler2D tex2; uniform sampler2D sm; uniform sampler2D sp; uniform sampler2D mv; uniform sampler2D gmv; uniform sampler2D ct; uniform float hist; uniform float t;\n"
+    "uniform sampler2D tex; uniform sampler2D tex2; uniform sampler2D sm; uniform sampler2D sp; uniform sampler2D mv; uniform sampler2D gmv; uniform sampler2D ct; uniform float hist; uniform float t; uniform sampler2D hc; uniform vec2 hs;\n"
     "uniform vec2 px; uniform vec2 px2; uniform float amt; uniform float w2; varying vec2 uv; float w0;\n"
     ENC GLOB
     "vec3 T(float x, float y) { vec3 z = texture2D(tex, uv + vec2(x, y) * px).rgb; return w0 > 0.0 ? mix(z, texture2D(tex2, uv + vec2(x, y) * px2).rgb, w0) : z; }\n"
     "float both(vec2 p) { return min(texture2D(sm, p).r, texture2D(sp, p).r); }\n"
-    "float hud(vec2 p) { vec2 o = 1.5 * px2; return max(max(both(p), max(both(p + o), both(p - o))), max(both(p + vec2(o.x, -o.y)), both(p + vec2(-o.x, o.y)))); }\n"  /* and 1.5 pixels round p: its soft edge */
+    "float hud(vec2 p) { if (texture2D(hc, p * hs).r == 0.0) return 0.0; vec2 o = 1.5 * px2; return max(max(both(p), max(both(p + o), both(p - o))), max(both(p + vec2(o.x, -o.y)), both(p + vec2(-o.x, o.y)))); }\n"  /* and 1.5 pixels round p: its soft edge */
     "float from(vec2 d) { return max(hud(uv - t * d), hud(uv + (1.0 - t) * d)); }\n"
     "void main() {\n"
     "  w0 = w2;\n"
@@ -207,9 +207,9 @@ struct sharpen *sharpen_open(void)
     if (s) { pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(&s->lock, &a); pthread_mutexattr_destroy(&a); }
     if (s) { const char *t = getenv("APKLAYER_SHARPEN_TEMPORAL"); s->tmp_off = t && !strcmp(t, "off"); s->fg_sharp = 1; }
     if (s) { const char *t = getenv("APKLAYER_SHARPEN_FP16"); s->fp32 = t && !strcmp(t, "0"); }
-    if (s) { const char *a = getenv("APKLAYER_SHARPEN_AA"); s->aa_off = a && !strcmp(a, "off"); s->aa_smaa = a && !strcmp(a, "smaa"); s->drm_fd = -1; for (int i = 0; i < SLOTS; i++) s->out[i].fd = -1; s->gmid.fd = -1; }
+    if (s) { const char *a = getenv("APKLAYER_SHARPEN_AA"); s->aa_off = a && !strcmp(a, "off"); s->aa_smaa = a && !strcmp(a, "smaa"); s->drm_fd = -1; for (int i = 0; i < SLOTS; i++) s->out[i].fd = -1; for (int i = 0; i < MIDS; i++) s->gmid[i].fd = -1; }
 #ifdef HAVE_SHARPEN_ZFG
-    if (s) { s->zmid.fd = s->omid.fd = s->zrd = -1; s->zfg_hybw = -1; }
+    if (s) { for (int i = 0; i < MIDS; i++) s->zmid[i].fd = s->zrd[i] = -1; s->omid.fd = -1; s->zfg_hybw = -1; }
     if (s) for (int i = 0; i < BUFS; i++) { s->zin[i].fd = -1; s->zst[i].fd = -1; s->zst_id[i] = -2; }
 #endif
     return s;
@@ -515,6 +515,7 @@ static void gpu_end(struct sharpen *s)
 {
     s->fence = -1;
     if (!s->async) { gpu_wait(s); return; }
+    ge_mark(&s->ends);
     if (s->create_sync && s->destroy_sync && s->dup_fence) {
         EGLSyncKHR sy = s->create_sync(s->dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
         if (sy != EGL_NO_SYNC_KHR) {
@@ -1124,11 +1125,13 @@ void sharpen_close(struct sharpen *s)
         eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
         for (int i = 0; i < BUFS; i++) forget_impl(s, i);
         for (int i = 0; i < SLOTS; i++) slot_free(s, &s->out[i]);
-        if (s->gmid.bo) slot_free(s, &s->gmid);
+        for (int i = 0; i < MIDS; i++) if (s->gmid[i].bo) slot_free(s, &s->gmid[i]);
 #ifdef HAVE_SHARPEN_ZFG
         for (int i = 0; i < BUFS; i++) if (s->zst[i].bo) slot_free(s, &s->zst[i]);
-        if (s->zmid.bo) slot_free(s, &s->zmid);
-        if (s->zrd >= 0) close(s->zrd);
+        for (int i = 0; i < MIDS; i++) {
+            if (s->zmid[i].bo) slot_free(s, &s->zmid[i]);
+            if (s->zrd[i] >= 0) close(s->zrd[i]);
+        }
         if (s->omid.bo) slot_free(s, &s->omid);
 #endif
         eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
