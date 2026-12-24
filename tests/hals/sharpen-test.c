@@ -334,8 +334,8 @@ int main(int argc, char **argv)
                 if (g >= 0) { gsum += g; gn++; }
                 if (getenv("SHARPEN_FG_TIMED")) framegen_set_timed(s, i % atoi(getenv("SHARPEN_FG_TIMED")) == 0);  /* =n: timer queries on one picture in n, as framegen.c */
                 if (getenv("SHARPEN_FG_LIGHT")) framegen_set_light(s, 1);
-                framegen_set_pair(s, 1000 + i / per, 1001 + i / per);  /* consecutive frames: each one's luma pyramid is reused by the next pair */
-                if (framegen_render_async(s, 0, 1, (float)(i % per + 1) / (float)(per + 1), ow, oh, &s2, &f3, &fc) != 0) { fprintf(stderr, "framegen blend failed\n"); return 8; }
+                framegen_set_pair(s, 1000 + i / per, 1001 + i / per);  /* consecutive frames: each one's luma pyramid is reused by the next pair, so the two buffers take turns (always 0 and 1: from the second pair on both pyramids were buffer 1's, no motion at all) */
+                if (framegen_render_async(s, i / per & 1, ~(i / per) & 1, (float)(i % per + 1) / (float)(per + 1), ow, oh, &s2, &f3, &fc) != 0) { fprintf(stderr, "framegen blend failed\n"); return 8; }
                 if (fc >= 0) { struct pollfd pf = { fc, POLLIN, 0 }; poll(&pf, 1, 1000); close(fc); sharpen_render_done(s); }
                 sharpen_slot_release(s, s2);
             }

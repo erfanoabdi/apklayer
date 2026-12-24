@@ -48,13 +48,13 @@
 #define VSCALE 4.0  /* a displacement of +-1/(2*VSCALE) uv (an eighth of the picture) fits the encoding */
 
 struct sflow {
-    GLuint gain, verify[2], smask[2], scell, sfill[2], down[2], half, search, refine, refine1, prop, propsub, smooth, snap, occ, interp[2], interp_cr[2], gmode, gfit, gcost[2], gcol[2], gmin[2], gfin, cutn, cut;  /* [0] 2D sources, [1] external */
+    GLuint gain, verify[2], smask[2], scell, hcell, sfill[2], down[2], half, search, refine, refine1, prop, propsub, smooth, snap, occ, interp[2], interp_cr[2], gvote, gmode, gfit, gcost[2], gcol[2], gmin[2], gfin, cutn, cut;  /* [0] 2D sources, [1] external */
     struct { long long id; struct rt l[4]; int used; } py[3];  /* luma pyramids (1/4, 1/8, 1/16, 1/32) of the last frames, by the caller's frame number: a
                                                              * frame is the b of one pair and the a of the next, so each is built once */
     int tick;
     struct rt mv32, mv16, tmv, sm0, cm8, cn;               /* the coarse fields, the propagation's other target, the static mask before its fill, its 8-pixel cells, the cut test's grid */
-    struct rt gm, gc[2], gcl[2], gp[2];                    /* the global model's steps: the 1/32 mode, cost grids, column minima, grid minima */
-    struct { long long a, b; struct rt mv, sm, cm, gk, gmv, gf, oc; int ok; } c[2];  /* the last two pairs: field, static mask, brightness gain (blue: 1 = a cut), global model */
+    struct rt gv, gm, gc[2], gcl[2], gp[2];                    /* the global model's steps: the 1/32 vectors' votes, their mode, cost grids, column minima, grid minima */
+    struct { long long a, b; struct rt mv, sm, cm, hc, gk, gmv, gf, oc; int ok; } c[2];  /* the last two pairs: field, static mask, its cells, the HUD's cells, brightness gain (blue: 1 = a cut), global model */
     int next;
 };
 
@@ -80,18 +80,18 @@ struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(con
     f->down[1] = prog(FS_DOWN); f->down[0] = prog_2d(FS_DOWN);
     f->half = prog(FS_HALF); f->search = prog(FS_SEARCH); f->refine = prog(FS_REFINE2); f->refine1 = prog(FS_REFINE1); f->prop = prog(FS_PROP);
     f->propsub = prog(FS_PROPSUB); f->smooth = prog(FS_SMOOTH); f->snap = prog(FS_SNAP);
-    f->gmode = prog(FS_GMODE); f->gcost[0] = prog(FS_GCOST_T); f->gcol[0] = prog(FS_GCOL_T); f->gmin[0] = prog(FS_GMIN_T);
+    f->gvote = prog(FS_GVOTE); f->gmode = prog(FS_GMODE); f->gcost[0] = prog(FS_GCOST_T); f->gcol[0] = prog(FS_GCOL_T); f->gmin[0] = prog(FS_GMIN_T);
     f->gcost[1] = prog(FS_GCOST_A); f->gcol[1] = prog(FS_GCOL_A); f->gmin[1] = prog(FS_GMIN_A); f->gfin = prog(FS_GFIN); f->gfit = prog(FS_GFIT);
     f->interp[1] = prog(FS_INTERP); f->interp[0] = prog_2d(FS_INTERP); f->smask[1] = prog(FS_SMASK); f->smask[0] = prog_2d(FS_SMASK); f->gain = prog(FS_GAIN); f->occ = prog(FS_OCC);
-    f->verify[1] = prog(FS_VERIFY); f->verify[0] = prog_2d(FS_VERIFY); f->sfill[1] = prog(FS_SFILL); f->sfill[0] = prog_2d(FS_SFILL); f->scell = prog(FS_SCELL);
+    f->verify[1] = prog(FS_VERIFY); f->verify[0] = prog_2d(FS_VERIFY); f->sfill[1] = prog(FS_SFILL); f->sfill[0] = prog_2d(FS_SFILL); f->scell = prog(FS_SCELL); f->hcell = prog(FS_HCELL);
     f->interp_cr[1] = prog_sharp(prog); f->interp_cr[0] = prog_sharp(prog_2d);  /* optional: without it the samples stay bilinear */
     f->cutn = prog(FS_CUTN); f->cut = prog(FS_CUT);
-    GLuint *all[] = { &f->gain, &f->verify[0], &f->verify[1], &f->smask[0], &f->smask[1], &f->scell, &f->sfill[0], &f->sfill[1], &f->down[0], &f->down[1], &f->half, &f->search, &f->refine,
-        &f->refine1, &f->prop, &f->propsub, &f->smooth, &f->snap, &f->occ, &f->interp[0], &f->interp[1], &f->interp_cr[0], &f->interp_cr[1], &f->gmode, &f->gfit, &f->gcost[0], &f->gcost[1],
+    GLuint *all[] = { &f->gain, &f->verify[0], &f->verify[1], &f->smask[0], &f->smask[1], &f->scell, &f->hcell, &f->sfill[0], &f->sfill[1], &f->down[0], &f->down[1], &f->half, &f->search, &f->refine,
+        &f->refine1, &f->prop, &f->propsub, &f->smooth, &f->snap, &f->occ, &f->interp[0], &f->interp[1], &f->interp_cr[0], &f->interp_cr[1], &f->gvote, &f->gmode, &f->gfit, &f->gcost[0], &f->gcost[1],
         &f->gcol[0], &f->gcol[1], &f->gmin[0], &f->gmin[1], &f->gfin, &f->cutn, &f->cut };
     for (unsigned i = 0; i < sizeof all / sizeof *all; i++) *all[i] = built(*all[i]);  /* after all were started: the driver builds them side by side */
-    if (!f->cutn || !f->cut || !f->down[0] || !f->down[1] || !f->half || !f->search || !f->refine || !f->refine1 || !f->prop || !f->propsub || !f->smooth || !f->snap || !f->interp[0] || !f->interp[1] || !f->smask[0] || !f->smask[1] || !f->gain || !f->occ || !f->verify[0] || !f->verify[1] || !f->scell || !f->sfill[0] || !f->sfill[1]
-        || !f->gmode || !f->gcost[0] || !f->gcol[0] || !f->gmin[0] || !f->gcost[1] || !f->gcol[1] || !f->gmin[1] || !f->gfin || !f->gfit) { free(f); return NULL; }  /* programs stay with the context */
+    if (!f->cutn || !f->cut || !f->down[0] || !f->down[1] || !f->half || !f->search || !f->refine || !f->refine1 || !f->prop || !f->propsub || !f->smooth || !f->snap || !f->interp[0] || !f->interp[1] || !f->smask[0] || !f->smask[1] || !f->gain || !f->occ || !f->verify[0] || !f->verify[1] || !f->scell || !f->hcell || !f->sfill[0] || !f->sfill[1]
+        || !f->gvote || !f->gmode || !f->gcost[0] || !f->gcol[0] || !f->gmin[0] || !f->gcost[1] || !f->gcol[1] || !f->gmin[1] || !f->gfin || !f->gfit) { free(f); return NULL; }  /* programs stay with the context */
     for (int i = 0; i < 3; i++) f->py[i].id = -1;
     return f;
 }
@@ -191,7 +191,7 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
     f->next ^= 1;
     f->c[k].ok = 0;
     if (!rt_ensure(&f->mv32, w[3], h[3]) || !rt_ensure(&f->mv16, w[2], h[2]) || !rt_ensure(&f->tmv, w[1], h[1]) || !rt_ensure(&f->c[k].mv, w[1], h[1])
-        || !rt_ensure(&f->gm, 1, 1) || !rt_ensure(&f->gc[0], 33, 33) || !rt_ensure(&f->gcl[0], 33, 1) || !rt_ensure(&f->gp[0], 1, 1)
+        || !rt_ensure(&f->gv, 8, 8) || !rt_ensure(&f->gm, 1, 1) || !rt_ensure(&f->gc[0], 33, 33) || !rt_ensure(&f->gcl[0], 33, 1) || !rt_ensure(&f->gp[0], 1, 1)
         || !rt_ensure(&f->gc[1], 17, 17) || !rt_ensure(&f->gcl[1], 17, 1) || !rt_ensure(&f->gp[1], 1, 1) || !rt_ensure(&f->c[k].gmv, 3, 1) || !rt_ensure(&f->c[k].oc, w[1], h[1]))
         return -1;
     int pa = pyramid(f, rt_ensure, ext, a, ida, w, h, -1);
@@ -202,8 +202,12 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
     pass(f->gain, f->c[k].gk.fbo, 1, 1); bind(f->gain, "la", 0, GL_TEXTURE_2D, la[3].tex); bind(f->gain, "lb", 1, GL_TEXTURE_2D, lb[3].tex); tri();
     GLuint gk = f->c[k].gk.tex;
     pass(f->search, f->mv32.fbo, w[3], h[3]); bind(f->search, "la", 0, GL_TEXTURE_2D, la[3].tex); bind(f->search, "lb", 1, GL_TEXTURE_2D, lb[3].tex); bind(f->search, "gk", 6, GL_TEXTURE_2D, gk); tri();
-    pass(f->gmode, f->gm.fbo, 1, 1); bind(f->gmode, "cmv", 0, GL_TEXTURE_2D, f->mv32.tex);
-    glUniform2f(glGetUniformLocation(f->gmode, "cpx"), 1.0f / (float)w[3], 1.0f / (float)h[3]); tri();
+    for (int m = 0; m < 2; m++) {
+        GLuint p = m ? f->gmode : f->gvote;
+        pass(p, m ? f->gm.fbo : f->gv.fbo, m ? 1 : 8, m ? 1 : 8); bind(p, "cmv", 0, GL_TEXTURE_2D, f->mv32.tex);
+        if (m) bind(p, "gv", 1, GL_TEXTURE_2D, f->gv.tex);
+        glUniform2f(glGetUniformLocation(p, "cpx"), 1.0f / (float)w[3], 1.0f / (float)h[3]); tri();
+    }
     for (int m = 0; m < 2; m++) {  /* the global translation, then zoom / roll on top of it */
         int n = m ? 17 : 33;
         GLuint p = f->gcost[m];
@@ -243,7 +247,7 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
         bind(f->occ, "mv", 2, GL_TEXTURE_2D, f->c[k].mv.tex);
         bind(f->occ, "gmv", 5, GL_TEXTURE_2D, f->c[k].gf.tex); bind(f->occ, "gk", 6, GL_TEXTURE_2D, gk); bind(f->occ, "la", 0, GL_TEXTURE_2D, la[0].tex); bind(f->occ, "lb", 1, GL_TEXTURE_2D, lb[0].tex); tri();
     }
-    if (!mask_ensure(&f->c[k].sm, ow, oh) || !mask_ensure(&f->sm0, ow, oh) || !mask_ensure(&f->cm8, (ow + 7) / 8, (oh + 7) / 8) || !mask_ensure(&f->c[k].cm, (ow + 31) / 32, (oh + 31) / 32)) return -1;
+    if (!mask_ensure(&f->c[k].sm, ow, oh) || !mask_ensure(&f->sm0, ow, oh) || !mask_ensure(&f->cm8, (ow + 7) / 8, (oh + 7) / 8) || !mask_ensure(&f->c[k].cm, (ow + 31) / 32, (oh + 31) / 32) || !mask_ensure(&f->c[k].hc, (ow + 7) / 8, (oh + 7) / 8)) return -1;
     GLuint mp = f->smask[ext ? 1 : 0];
     pass(mp, f->sm0.fbo, ow, oh);
     bind(mp, "texA", 0, target, a); bind(mp, "texB", 1, target, b); bind(mp, "mv", 2, GL_TEXTURE_2D, fin->tex); bind(mp, "gmv", 3, GL_TEXTURE_2D, f->c[k].gf.tex); bind(mp, "gk", 4, GL_TEXTURE_2D, gk);
@@ -259,6 +263,11 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
     pass(fp, f->c[k].sm.fbo, ow, oh);
     bind(fp, "texA", 0, target, a); bind(fp, "texB", 1, target, b); bind(fp, "sm", 2, GL_TEXTURE_2D, f->sm0.tex); bind(fp, "gk", 4, GL_TEXTURE_2D, gk); cells(fp, &f->c[k].cm, 7, ow, oh);
     tri();
+    if (f->c[k ^ 1].ok && f->c[k ^ 1].b == ida) {  /* where this mask and the pair's before both have marks (without a pair before, FS_ZCAS asks nothing) */
+        GLuint hp = f->hcell;
+        pass(hp, f->c[k].hc.fbo, f->c[k].hc.w, f->c[k].hc.h); bind(hp, "sm", 2, GL_TEXTURE_2D, f->c[k].sm.tex); bind(hp, "sp", 3, GL_TEXTURE_2D, f->c[k ^ 1].sm.tex);
+        glUniform2f(glGetUniformLocation(hp, "spx"), 1.0f / (float)ow, 1.0f / (float)oh); tri();
+    }
     if (!rt_ensure(&f->cn, CUTW, CUTH)) return -1;
     pass(f->cutn, f->cn.fbo, CUTW, CUTH); bind(f->cutn, "la", 0, GL_TEXTURE_2D, la[0].tex); bind(f->cutn, "lb", 1, GL_TEXTURE_2D, lb[0].tex); bind(f->cutn, "mv", 2, GL_TEXTURE_2D, f->c[k].mv.tex);
     glUniform2f(glGetUniformLocation(f->cutn, "lpx"), 1.0f / (float)w[0], 1.0f / (float)h[0]); tri();
@@ -274,7 +283,7 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
 void sflow_trim(struct sflow *f)
 {
     if (!f) return;
-    struct rt *r[] = { &f->mv32, &f->mv16, &f->tmv, &f->sm0, &f->cm8, &f->c[0].mv, &f->c[0].oc, &f->c[0].sm, &f->c[0].cm, &f->c[1].mv, &f->c[1].oc, &f->c[1].sm, &f->c[1].cm };
+    struct rt *r[] = { &f->mv32, &f->mv16, &f->tmv, &f->sm0, &f->cm8, &f->c[0].mv, &f->c[0].oc, &f->c[0].sm, &f->c[0].cm, &f->c[0].hc, &f->c[1].mv, &f->c[1].oc, &f->c[1].sm, &f->c[1].cm, &f->c[1].hc };
     for (unsigned i = 0; i < sizeof r / sizeof *r + 12; i++) {
         struct rt *t = i < sizeof r / sizeof *r ? r[i] : &f->py[(i - sizeof r / sizeof *r) / 4].l[(i - sizeof r / sizeof *r) % 4];
         if (t->fbo) glDeleteFramebuffers(1, &t->fbo);
@@ -318,6 +327,15 @@ GLuint sflow_static(struct sflow *f, long long ida, long long idb)
 void sflow_motion(struct sflow *f, long long ida, long long idb, GLuint *mv, GLuint *gmv)
 {
     for (int i = 0; i < 2; i++) if (f->c[i].ok && f->c[i].a == ida && f->c[i].b == idb) { *mv = f->c[i].mv.tex; *gmv = f->c[i].gf.tex; return; }
+}
+
+GLuint sflow_hud_cells(struct sflow *f, long long ida, long long idb, float *sx, float *sy)
+{
+    for (int i = 0; i < 2; i++) if (f->c[i].ok && f->c[i].a == ida && f->c[i].b == idb) {
+        *sx = (float)f->c[i].sm.w / (8.0f * (float)f->c[i].hc.w); *sy = (float)f->c[i].sm.h / (8.0f * (float)f->c[i].hc.h);
+        return f->c[i].hc.tex;
+    }
+    return 0;
 }
 
 GLuint sflow_static_before(struct sflow *f, long long ida)
