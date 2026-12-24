@@ -33,6 +33,7 @@
 #define FG_LIGHT_LATE 10      /* more than so many of a hundred pictures of a second late, and FG_LIGHT_FREE_US passed: the cheap ones (fgc_light) */
 #define FG_LIGHT_FREE_US 3300 /* ... and back once a pair's first picture, the wait behind the game included, takes less than this, or a third of a refresh */
 #define FG_LIGHT_BOUND 1.5    /* ... but not when that wait is more than so many game frames */
+#define FG_LIGHT_MAX_S 240    /* the full ones are tried again after so long at the latest */
 #define FG_NEWEST_N 6         /* so many pairs in a row whose first picture waited for whole game frames (fgc_newest): the game's newest frame alone, ... */
 #define FG_NEWEST_FAR 2.5     /* ... or FG_NEWEST_FAR_N in a row that waited for so many game frames, however many pictures still come through: those are as old */
 #define FG_NEWEST_FAR_N 4
@@ -57,6 +58,7 @@ struct fgpic {
     long long idx, ms, us;    /* refresh; submitted (ms for the hung-GPU second, us for the GPU time without a timer) */
     int timed, watched;       /* its GPU time is asked for (one in FG_TIMED); its fence is in the main loop's epoll (watch) */
     int first;                /* the first picture of its pair: it carries the pair's motion estimate (its time from submit to done sets the margin) */
+    int of_own;               /* the GPU time read with it is the timed picture's before it: that was a cheap pair's first (fgwin.own_us) */
     double pos;               /* its place on the app's clock (between its pair's arrivals) */
     long long done, seen; double cost;  /* fgc_trace: its fence signalled, the main loop saw it, its GPU time (us; 0, -1: not known) */
 };
@@ -99,6 +101,8 @@ struct fgwin {
     int commits, newest_c[32]; /* new pictures committed; that count at each of the last pairs */
     double newest_us;         /* what those pictures wait, submitted to done, smoothed */
     double first_us;          /* a pair's first picture, submitted to done, smoothed; lat_us leaves out those over 50 ms */
+    double own_us; int own_n; /* of that, a cheap one's own GPU time (0: not known yet), smoothed; pairs since it was last measured */
+    int timed_own;            /* the last timed picture was such a one */
     int can_light;            /* it makes a difference on this GPU (framegen_set_light) */
     long long light_until, light_try; int light_s;  /* as back_until, back_try, back_s */
     double vs_us;             /* the display's clock: a refresh on the grid (0 = unknown) */
