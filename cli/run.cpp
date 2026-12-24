@@ -322,6 +322,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
             if (chosen.empty()) chosen = "off";  // default: no upscaling and no sharpening, the compositor stretches a scaled window (owner, 2026-12-22)
             else if (chosen != "off" && chosen != "neural") chosen = "fast";  // sgsr1, "fast" in the HAL's APKLAYER_RENDER_FILTER (display.c); the old values (fast, sharp, nis, sgsr, lanczos, anime4k, auto) read as sgsr1
             ne.env["APKLAYER_RENDER_FILTER"] = nj.env["APKLAYER_RENDER_FILTER"] = chosen;
+            if (mode == RunMode::App && ne.env.count("APKLAYER_FRAMEGEN")) shellPrepare(appShell.empty() ? l.shellSocket() : appShell, chosen == "neural");
             {  // the render scale's minimum is 30 for every filter (SGSR 1, neural, off)
                 std::string rs = scaleOwn.empty() ? scale : scaleOwn;
                 int pct = rs.empty() ? 100 : std::atoi(rs.c_str());

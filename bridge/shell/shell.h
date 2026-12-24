@@ -141,6 +141,7 @@ enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, T
 #define MSG_TEXT_INPUT 6
 /* app -> shell uses type 5 for MSG_CLIPBOARD_SET (text); shell -> app 109 pushes the selection */
 #define MSG_CLIPBOARD_SET 5
+#define MSG_PREPARE 23       /* `apklayer run` -> shell: {i32 neural}: an app with frame generation starts, prepare it now (sharpen_win_ahead) */
 #define MSG_CLIPBOARD_SET_RICH 60  /* app -> shell: text, HTML and an image by files (clipboard_rich.c) */
 #define MSG_CLIPBOARD_RICH 130     /* shell -> app: the same for the system selection */
 enum { EV_DOWN = 0, EV_UP = 1, EV_MOVE = 2, EV_HOVER = 3, EV_SECONDARY = 4, EV_KEY = 100 };
@@ -394,6 +395,8 @@ extern int dmabuf_linear_n;
 #define DMABUF_MODS_MAX 64
 extern uint64_t dmabuf_xrgb_mods[DMABUF_MODS_MAX]; /* the modifiers it takes for XRGB8888 (feedback.c) */
 extern int dmabuf_xrgb_n;
+extern dev_t dmabuf_main_device;   /* the compositor's GPU (feedback.c), when dmabuf_have_main_device */
+extern int dmabuf_have_main_device;
 void dmabuf_bind(struct wl_registry *r, uint32_t name, uint32_t ver);  /* feedback.c */
 #define DMABUF_PAIRS_MAX 256
 struct dmabuf_pair { uint32_t format; uint64_t modifier; };
@@ -429,6 +432,7 @@ void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *
 int sharpen_win_show(struct window *w, int buf);
 void sharpen_win_new_frame(struct window *w, int buf);
 void sharpen_win_poll(void);     /* the main loop: a helper may have prepared the pass */
+void sharpen_win_ahead(int neural);  /* frame generation is prepared for a window to come (MSG_PREPARE) */
 int sharpen_win_timeout(void);   /* ms the poll may wait while one prepares, -1 */
 int sharpen_win_fd(void);        /* readable when a render-filter job has news for sharpen_win_poll (-1: none, the timeout polls instead) */
 void sharpen_win_forget(struct window *w, int buf);

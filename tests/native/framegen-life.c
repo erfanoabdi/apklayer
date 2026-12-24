@@ -79,6 +79,8 @@ static void refresh(int stop)
 /* the rest of the shell, as far as these files call it */
 struct window windows[MAX_WINDOWS];
 uint64_t dmabuf_xrgb_mods[DMABUF_MODS_MAX] = { 0x300000000e08014, 0x300000000606010, 0 };
+dev_t dmabuf_main_device;
+int dmabuf_have_main_device;
 int dmabuf_xrgb_n = 3, dmabuf_linear_n, dmabuf_pairs_n, hz;
 uint32_t dmabuf_linear[DMABUF_LINEAR_MAX];
 int dmabuf_tracked_format(uint32_t f) { (void)f; return 0; }
@@ -215,8 +217,8 @@ int main(int argc, char **argv)
         }
         for (int i = 0; i < n; i++) starved += A[i].starved;
         for (int i = 0; i < n; i++) win_close(i);
-        /* a window closed during its setup is not waited for: its helper thread ends by itself, and exit() must not run the GL driver's end beside it */
-        for (int i = 0; threads() > 1 && i < 3000; i++) usleep(10000);
+        /* the teardown is not waited for: it ends on the filter's worker thread, and exit() must not run the GL driver's end beside it */
+        for (int i = 0; sharpen_jobs() && i < 3000; i++) usleep(10000);
         printf("round %d: %d fds, %ld kB, %d threads, longest pass of the main loop %.0f ms, %.0f ms in passes over 16 ms\n", r, fds(), rss(), threads(), slow / 1000.0, held / 1000.0);
         if (r == 0) fd0 = fds();
         fd1 = fds();

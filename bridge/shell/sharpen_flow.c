@@ -73,7 +73,7 @@ static GLuint prog_sharp(GLuint (*prog)(const char *fs))
     return g;
 }
 
-struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs))
+struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs), GLuint (*built)(GLuint prog))
 {
     struct sflow *f = calloc(1, sizeof *f);
     if (!f) return NULL;
@@ -86,6 +86,10 @@ struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(con
     f->verify[1] = prog(FS_VERIFY); f->verify[0] = prog_2d(FS_VERIFY); f->sfill[1] = prog(FS_SFILL); f->sfill[0] = prog_2d(FS_SFILL); f->scell = prog(FS_SCELL);
     f->interp_cr[1] = prog_sharp(prog); f->interp_cr[0] = prog_sharp(prog_2d);  /* optional: without it the samples stay bilinear */
     f->cutn = prog(FS_CUTN); f->cut = prog(FS_CUT);
+    GLuint *all[] = { &f->gain, &f->verify[0], &f->verify[1], &f->smask[0], &f->smask[1], &f->scell, &f->sfill[0], &f->sfill[1], &f->down[0], &f->down[1], &f->half, &f->search, &f->refine,
+        &f->refine1, &f->prop, &f->propsub, &f->smooth, &f->snap, &f->occ, &f->interp[0], &f->interp[1], &f->interp_cr[0], &f->interp_cr[1], &f->gmode, &f->gfit, &f->gcost[0], &f->gcost[1],
+        &f->gcol[0], &f->gcol[1], &f->gmin[0], &f->gmin[1], &f->gfin, &f->cutn, &f->cut };
+    for (unsigned i = 0; i < sizeof all / sizeof *all; i++) *all[i] = built(*all[i]);  /* after all were started: the driver builds them side by side */
     if (!f->cutn || !f->cut || !f->down[0] || !f->down[1] || !f->half || !f->search || !f->refine || !f->refine1 || !f->prop || !f->propsub || !f->smooth || !f->snap || !f->interp[0] || !f->interp[1] || !f->smask[0] || !f->smask[1] || !f->gain || !f->occ || !f->verify[0] || !f->verify[1] || !f->scell || !f->sfill[0] || !f->sfill[1]
         || !f->gmode || !f->gcost[0] || !f->gcol[0] || !f->gmin[0] || !f->gcost[1] || !f->gcol[1] || !f->gmin[1] || !f->gfin || !f->gfit) { free(f); return NULL; }  /* programs stay with the context */
     for (int i = 0; i < 3; i++) f->py[i].id = -1;

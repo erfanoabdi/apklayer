@@ -2,10 +2,11 @@
  * flags word) and renders at a size other than the window's pixels is shown through sharpen.c's output ring instead of the app's own buffer. The app's
  * buffers are still imported as wl_buffers (dmabuf.c): anything failing here shows them, as without the filter.
  *
- * The pass is prepared in a helper thread (EGL, shaders: ~100 ms): an app sends a burst of frames when it starts and the display sink, which holds
+ * The pass is prepared on a worker thread (sharpen_ahead.c; EGL, shaders: ~100 ms): an app sends a burst of frames when it starts and the display sink, which holds
  * six acquired buffers at most, wedges for good if the shell does not hand buffers back during it ("max acquired buffer count reached"). So the first
- * frames take the normal path and the app's dmabufs are kept (dups) until the helper is done; sharpen_win_poll (the main loop) then imports them and
- * shows the current frame through the pass. With frame generation the helper makes and warms up its part too (framegen_prepare).
+ * frames take the normal path and the app's dmabufs are kept (dups) until the helper is done, which imports them too; sharpen_win_poll (the main loop) then
+ * shows the current frame through the pass. With frame generation the helper makes and warms up its part too (framegen_prepare), or takes the instance made
+ * ahead when the app was launched (sharpen_ahead). A closed window's instance is torn down on that thread as well.
  *
  * A window on the neural pass renders on its own thread (apklayer patch): the pass takes milliseconds and the shell's main thread serves every window and
  * the input, so sharpen_win_show only posts the frame (the newest waiting one replaces an older waiting one, which goes back to the app) and
@@ -30,6 +31,7 @@ struct kept {  /* one app buffer's dmabuf, until the pass can import it */
     int fd[4];
     uint32_t fourcc, stride[4], offset[4];
     uint64_t modifier;
+    unsigned serial;                /* counts what this index was (an import, a drop) */
 };
 
 struct swin {
@@ -38,8 +40,12 @@ struct swin {
     struct kept kept[DBUF_MAX];
     int w[DBUF_MAX], h[DBUF_MAX];  /* the app's buffers' sizes, once imported */
     int state;
-    pthread_t thread;
     int thread_done, thread_rc;     /* done: 0 the helper runs, 1 it is done, 2 the window closed first (the helper frees this) */
+    pthread_mutex_t km;             /* kept, written by the main thread while the helper copies from it */
+    unsigned ahead[DBUF_MAX];       /* the serial of the buffer the helper imported (0: none) */
+    int p_behind;                   /* the helper has an instance made ahead before it: frames are shown as they are until then */
+    int p_mods;
+    uint64_t p_mod[DMABUF_MODS_MAX];
     struct kept sample;             /* the first buffer, for the helper (its own dups) */
     int p_fg, p_neural, p_ow, p_oh; /* the helper prepares frame generation too, for this window's way and size */
     enum framegen_how p_how;
@@ -89,8 +95,17 @@ static int dump_on(void) { static int v = -1; if (v < 0) v = getenv("APKLAYER_SH
 
 static void kept_close(struct kept *k)
 {
+    unsigned serial = k->serial;
     for (int i = 0; i < k->n && i < 4; i++) if (k->fd[i] >= 0) close(k->fd[i]);
     memset(k, 0, sizeof *k);
+    k->serial = serial;
+}
+
+static struct kept kept_dup(const struct kept *k)
+{
+    struct kept d = *k;
+    for (int i = 0; i < d.n; i++) d.fd[i] = dup(k->fd[i]);
+    return d;
 }
 
 static void give_back(struct window *w, int buf, const char *why)
@@ -134,21 +149,57 @@ static void swin_free(struct swin *sw)
 {
     for (int i = 0; i < DBUF_MAX; i++) kept_close(&sw->kept[i]);
     for (int i = 0; i < OUT_SLOTS; i++) if (sw->wl[i]) wl_buffer_destroy(sw->wl[i]);
-    if (sw->s) sharpen_close(sw->s);
+    sharpen_close_later(sw->s);
+    pthread_mutex_destroy(&sw->km);
     free(sw);
 }
 
-static void *prepare_thread(void *arg)
+/* the instance made ahead instead of this window's own, still empty one, if it takes the app's buffers */
+static void adopt(struct swin *sw)
+{
+    struct kept *k = &sw->sample;
+    struct sharpen *s = sharpen_ahead_take();
+    if (!s) return;
+    int ok = sharpen_import(s, 0, k->fourcc, k->w, k->h, k->n, k->fd, k->stride, k->offset, k->modifier) == 0;
+    sharpen_forget(s, 0);
+    if (!ok) { sharpen_close(s); return; }  /* another GPU's */
+    sharpen_accept(s, sw->p_mod, sw->p_mods);
+    sharpen_close(sw->s);
+    sw->s = s;
+}
+
+/* the app's buffers that are here already, imported and drawn from once: what is left for the main thread is the commit */
+static void import_ahead(struct swin *sw)
+{
+    int bufs[DBUF_MAX], n = 0;
+    for (int b = 0; b < DBUF_MAX; b++) {
+        pthread_mutex_lock(&sw->km);
+        struct kept k = sw->kept[b].valid ? kept_dup(&sw->kept[b]) : (struct kept){ 0 };
+        pthread_mutex_unlock(&sw->km);
+        if (!k.valid) continue;
+        if (sharpen_import(sw->s, b, k.fourcc, k.w, k.h, k.n, k.fd, k.stride, k.offset, k.modifier) == 0) {
+            sw->ahead[b] = k.serial;
+            if (k.w == sw->sample.w && k.h == sw->sample.h) bufs[n++] = b;
+        }
+        kept_close(&k);
+    }
+    if (sw->p_fg) framegen_warm(sw->s, bufs, n, sw->p_how, sw->p_ow, sw->p_oh, sw->p_sh);
+}
+
+static void prepare(void *arg)
 {
     struct swin *sw = arg;
     struct kept *k = &sw->sample;
+    if (__atomic_load_n(&sw->thread_done, __ATOMIC_ACQUIRE) == 2) { kept_close(k); swin_free(sw); return; }  /* closed while it waited for its turn */
+    if (sw->p_fg) adopt(sw);
     sw->thread_rc = sharpen_prepare(sw->s, k->fourcc, k->w, k->h, k->n, k->fd, k->stride, k->offset, k->modifier);
     if (sw->thread_rc == 0 && sw->p_fg && __atomic_load_n(&sw->thread_done, __ATOMIC_ACQUIRE) == 0) {
         sharpen_set_neural(sw->s, sw->p_neural);
         framegen_prepare(sw->s, k->fourcc, k->w, k->h, k->n, k->fd, k->stride, k->offset, k->modifier, sw->p_how, sw->p_ow, sw->p_oh, sw->p_sh);
     }
+    if (sw->thread_rc == 0 && __atomic_load_n(&sw->thread_done, __ATOMIC_ACQUIRE) == 0) import_ahead(sw);
     if (__atomic_exchange_n(&sw->thread_done, 1, __ATOMIC_ACQ_REL) == 2) { kept_close(&sw->sample); swin_free(sw); }  /* the window is gone; none of its output slots had a wl_buffer yet */
-    return NULL;
+    wake_main();
 }
 
 static int import_kept(struct swin *sw, int buf)
@@ -188,11 +239,17 @@ static void *render_thread(void *arg)
     return NULL;
 }
 
+static void wake_open(void)
+{
+    const char *wenv = getenv("APKLAYER_SHARPEN_WAKEFD");
+    if (wake_fd < 0 && !(wenv && !strcmp(wenv, "0"))) { wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); ep_ctl(EPOLL_CTL_ADD, wake_fd); }
+    if (wake_fd >= 0) sharpen_main_wake(wake_main);
+}
+
 static int worker_start(struct swin *sw)
 {
     if (sw->wstarted) return 0;
-    const char *wenv = getenv("APKLAYER_SHARPEN_WAKEFD");
-    if (wake_fd < 0 && !(wenv && !strcmp(wenv, "0"))) { wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); ep_ctl(EPOLL_CTL_ADD, wake_fd); }
+    wake_open();
     pthread_mutex_init(&sw->wm, NULL);
     pthread_cond_init(&sw->wc, NULL);
     if (pthread_create(&sw->wthread, NULL, render_thread, sw) != 0) return -1;
@@ -354,6 +411,7 @@ void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *
         sw->pending = -1;
         sw->queued = -1;
         sw->fence_fd = -1;
+        pthread_mutex_init(&sw->km, NULL);
         sw->s = sharpen_open();
         if (!sw->s) { sw->state = S_OFF; return; }
         sharpen_accept(sw->s, dmabuf_xrgb_mods, dmabuf_xrgb_n);
@@ -361,10 +419,13 @@ void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *
     if (sw->state == S_OFF) return;
     if (sw->pending == buf) sw->pending = -1;  /* the app made a new buffer of this index (a resize): the waiting frame is gone */
     struct kept *k = &sw->kept[buf];
+    pthread_mutex_lock(&sw->km);
     kept_close(k);
+    k->serial++;
     k->valid = 1; k->n = nfds > 4 ? 4 : nfds; k->w = m[3]; k->h = m[4]; k->fourcc = (uint32_t)m[2];
     k->modifier = ((uint64_t)(uint32_t)m[7] << 32) | (uint32_t)m[6];
     for (int i = 0; i < k->n; i++) { k->fd[i] = dup(fds[i]); k->stride[i] = (uint32_t)m[8 + i]; k->offset[i] = (uint32_t)m[12 + i]; }
+    pthread_mutex_unlock(&sw->km);
     if (sw->state == S_READY && import_kept(sw, buf) < 0) {
         fprintf(stderr, "[shell] %s: render filter: the GPU could not import a buffer of the app (shown as it is)\n", w->title);
         sw->w[buf] = 0;
@@ -380,11 +441,14 @@ static void prepare_start(struct window *w, struct swin *sw, int buf, int ow, in
     sw->p_fg = fgwin_want(w); sw->p_neural = w->neural; sw->p_sh = sharpen_win_sharpness(w);
     sw->p_how = own ? FRAMEGEN_RAW : fits && fgwin_upscales(w) ? FRAMEGEN_UP : FRAMEGEN_SLOTS;  /* as sharpen_win_show and fgwin_frame will */
     sw->p_ow = own && fits ? k->w : ow; sw->p_oh = own && fits ? k->h : oh;
-    *s = *k;
-    for (int i = 0; i < s->n; i++) s->fd[i] = dup(k->fd[i]);
+    *s = kept_dup(k);
+    sw->p_mods = dmabuf_xrgb_n;
+    memcpy(sw->p_mod, dmabuf_xrgb_mods, sizeof sw->p_mod);
+    sw->p_behind = sharpen_ahead_busy();
     sw->thread_done = 0;
-    if (pthread_create(&sw->thread, NULL, prepare_thread, sw) == 0) sw->state = S_PREPARING;
-    else { kept_close(s); sw->state = S_OFF; }
+    sw->state = S_PREPARING;
+    wake_open();
+    sharpen_job(prepare, sw);
 }
 
 /* the main loop: the helper may be done; then the kept buffers are imported and the frame on screen is shown again through the pass */
@@ -411,7 +475,6 @@ void sharpen_win_poll(void)
             continue;
         }
         if (!sw || sw->state != S_PREPARING || !__atomic_load_n(&sw->thread_done, __ATOMIC_ACQUIRE)) continue;
-        pthread_join(sw->thread, NULL);
         kept_close(&sw->sample);
         if (sw->thread_rc < 0) {
             fprintf(stderr, "[shell] %s: render filter off: no GPU takes the app's buffers\n", w->title);
@@ -421,7 +484,14 @@ void sharpen_win_poll(void)
         }
         sw->state = S_READY;
         int ok = 0;
-        for (int b = 0; b < DBUF_MAX; b++) if (sw->kept[b].valid && import_kept(sw, b) == 0) ok++;
+        for (int b = 0; b < DBUF_MAX; b++) {
+            struct kept *k = &sw->kept[b];
+            if (sw->ahead[b] && sw->ahead[b] == k->serial && k->valid) { sw->w[b] = k->w; sw->h[b] = k->h; kept_close(k); ok++; }  /* the helper's import */
+            else {
+                if (sw->ahead[b]) sharpen_forget(sw->s, b);  /* gone or another one since */
+                if (k->valid && import_kept(sw, b) == 0) ok++;
+            }
+        }
         if (debug_on()) fprintf(stderr, "[shell] %s: render filter ready: %d buffers imported\n", w->title, ok);
         if (ok && sw->pending >= 0 && w->configured) {  /* the newest frame that waited for the pass */
             static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
@@ -446,7 +516,7 @@ void sharpen_win_poll(void)
 /* the poll timeout the main loop needs while a helper runs (ms, -1: none) */
 int sharpen_win_timeout(void)
 {
-    int ms = -1;
+    int ms = -1, t = sharpen_ahead_tick();
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && windows[i].sharp && ((struct swin *)windows[i].sharp)->wstate != 0 && wake_fd < 0) return 2;  /* a render thread job is in flight: look again soon (with the eventfd it wakes the loop itself) */
     for (int i = 0; i < MAX_WINDOWS; i++)
@@ -458,7 +528,6 @@ int sharpen_win_timeout(void)
     if (ms >= 0) return ms;
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && windows[i].sharp && (((struct swin *)windows[i].sharp)->state == S_PREPARING || ((struct swin *)windows[i].sharp)->pending >= 0)) return 25;
-    int t = -1;
     for (int i = 0; i < MAX_WINDOWS; i++) {
         int k = windows[i].client ? fgwin_idle_ms(&windows[i]) : -1;
         if (k >= 0 && (t < 0 || k < t)) t = k;
@@ -541,11 +610,11 @@ int sharpen_win_show(struct window *w, int buf)
         /* frame generation needs the pass's GLES instance also where nothing is resampled (the app's own pixels, or the filter off; apklayer patch) */
         if (ow > 0 && oh > 0 && (!sharpen_win_own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh) || fgwin_want(w))) prepare_start(w, sw, buf, ow, oh);
     }
-    if (w->filter && !fgwin_want(w) && sw && sw->state == S_PREPARING && !w->turn && w->plain_buf >= 0 && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
+    if (w->filter && !fgwin_want(w) && sw && sw->state == S_PREPARING && !sw->p_behind && !w->turn && w->plain_buf >= 0 && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
         /* the helper is still starting the pass and the window already shows something: only the newest frame waits (the others go back at once), so the
          * compositor never holds a pile of the app's buffers (the sink wedges at seven acquired). It is drawn through the pass when that is ready. Not with frame
          * generation: its setup takes 0.5 s, up to 5 the first time (NVIDIA, no shader cache yet), and the window must not stand still for it: the app's frames are
-         * shown as they are until then */
+         * shown as they are until then. Nor behind an instance being made ahead for another app */
         int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
         window_output_px(w, lw, lh, &ow, &oh);
         if (ow > 0 && oh > 0 && !sharpen_win_own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh)) {
@@ -605,6 +674,14 @@ int sharpen_win_show(struct window *w, int buf)
 
 void sharpen_win_new_frame(struct window *w, int buf) { (void)w; (void)buf; }
 
+/* MSG_PREPARE: an app that uses frame generation starts; its window comes in a second or more */
+void sharpen_win_ahead(int neural)
+{
+    if (!dmabuf_mgr) return;
+    wake_open();
+    sharpen_ahead(dmabuf_have_main_device ? &dmabuf_main_device : NULL, dmabuf_xrgb_mods, dmabuf_xrgb_n, neural);
+}
+
 void sharpen_win_forget(struct window *w, int buf)
 {
     struct swin *sw = w->sharp;
@@ -613,7 +690,10 @@ void sharpen_win_forget(struct window *w, int buf)
     if (sw->queued == buf) sw->queued = -1;
     if (sw->wstarted && sw->wstate != 0 && sw->jbuf == buf) sw->jdead = 1;  /* its job is in flight: the result is dropped */
     if (sw->fence_fd >= 0 && sw->f_buf == buf) sw->f_dead = 1;
+    pthread_mutex_lock(&sw->km);
     kept_close(&sw->kept[buf]);
+    sw->kept[buf].serial++;
+    pthread_mutex_unlock(&sw->km);
     if (sw->state == S_READY) { sharpen_forget(sw->s, buf); sw->w[buf] = sw->h[buf] = 0; }
 }
 
@@ -623,9 +703,7 @@ void sharpen_win_destroy(struct window *w)
     if (!sw) return;
     w->sharp = NULL;
     if (sw->state == S_PREPARING) {
-        pthread_t th = sw->thread;                          /* read first: the helper may free sw once it is told */
-        if (__atomic_exchange_n(&sw->thread_done, 2, __ATOMIC_ACQ_REL) == 0) { pthread_detach(th); return; }  /* not waited for: the other windows would stand still */
-        pthread_join(th, NULL);
+        if (__atomic_exchange_n(&sw->thread_done, 2, __ATOMIC_ACQ_REL) == 0) return;  /* not waited for: the other windows would stand still. The helper frees sw */
         kept_close(&sw->sample);
     }
     worker_stop(sw);
@@ -640,6 +718,7 @@ int sharpen_win_timeout(void) { return -1; }
 int sharpen_win_fd(void) { return -1; }
 int sharpen_win_show(struct window *w, int buf) { (void)w; (void)buf; return 0; }
 void sharpen_win_new_frame(struct window *w, int buf) { (void)w; (void)buf; }
+void sharpen_win_ahead(int neural) { (void)neural; }
 void sharpen_win_forget(struct window *w, int buf) { (void)w; (void)buf; }
 void sharpen_win_destroy(struct window *w) { (void)w; }
 struct sharpen *sharpen_win_ready(struct window *w, int a, int b) { (void)w; (void)a; (void)b; return 0; }

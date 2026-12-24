@@ -34,7 +34,7 @@ static struct sflow *flow_ensure(struct sharpen *s)
     if (!s->flow_tried) {  /* APKLAYER_FRAMEGEN_FLOW=0: the plain blend (a test knob) */
         const char *e = getenv("APKLAYER_FRAMEGEN_FLOW");
         s->flow_tried = 1;
-        if (!(e && !strcmp(e, "0"))) { s->flow = sflow_create(sh_program, sh_program_2d); if (!s->flow) fprintf(stderr, "[sharpen] frame generation: no motion pass (a shader did not build): plain blends\n"); }
+        if (!(e && !strcmp(e, "0"))) { s->flow = sflow_create(sh_program_start, sh_program_start_2d, sh_program_built); if (!s->flow) fprintf(stderr, "[sharpen] frame generation: no motion pass (a shader did not build): plain blends\n"); }
     }
     return s->flow;
 }
@@ -104,14 +104,19 @@ static int zfg_stage(struct sharpen *s, int buf, long long id, int ow, int oh, s
 
 /* the engine for picture b's size: started with framegen's first picture (a real frame: before the first pair is there) and made on a thread, as is another
  * size's. 1 ready, 0 not yet (the caller shows the nearer real frame), -1 no ZeroFG. APKLAYER_FRAMEGEN_ZFG_WAIT=1 waits for it (sharpen-test) */
+static uint32_t zfg_source(const struct sharpen *s, int b, int src_slots, int *w, int *h)
+{
+    const struct zfg_buf *z = &s->zin[src_slots ? 0 : b];
+    *w = src_slots ? s->out[b].w : s->in[b].w; *h = src_slots ? s->out[b].h : s->in[b].h;
+    return src_slots || z->modifier == 0x00ffffffffffffffull || z->fd < 0 ? DRM_FORMAT_XRGB8888 : z->fourcc;  /* the former: a picture in a buffer of ours (zfg_stage's copy) */
+}
+
 static int zfg_want(struct sharpen *s, int b, struct slot *o, int src_slots)
 {
     static int wait = -1;
     if (wait < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_WAIT"); wait = e && !strcmp(e, "1"); }
-    const struct zfg_buf *z = &s->zin[src_slots ? 0 : b];
-    int own = src_slots || z->modifier == 0x00ffffffffffffffull || z->fd < 0;  /* a picture in a buffer of ours (zfg_stage's copy) */
-    int w = src_slots ? s->out[b].w : s->in[b].w, h = src_slots ? s->out[b].h : s->in[b].h;
-    uint32_t fourcc = own ? DRM_FORMAT_XRGB8888 : z->fourcc;
+    int w, h;
+    uint32_t fourcc = zfg_source(s, b, src_slots, &w, &h);
     if (!s->zfg && s->zfg_fail >= 3 && sh_now() >= s->zfg_until) { s->zfg_tried = 0; s->zfg_until = sh_now() + 1800; }  /* it worked and then failed: once more */
     if (!s->zfg_tried) {
         s->zfg_tried = 1;
@@ -121,6 +126,26 @@ static int zfg_want(struct sharpen *s, int b, struct slot *o, int src_slots)
     int r = s->zfg ? zfg_ready(s->zfg, w, h, fourcc, wait || !s->async) : -1;
     if (r < 0 && s->zfg) { zfg_close(s->zfg); s->zfg = NULL; }
     return r;
+}
+
+static float hybrid_weight(struct sharpen *s)
+{
+    float hyb = s->zfg_hybw;
+    if (hyb < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_HYBRID"); hyb = e && *e ? (float)atof(e) : zfg_device(s->zfg) == 1 ? 0.5f : 0.0f; hyb = hyb < 0 ? 0 : hyb > 1 ? 1 : hyb; s->zfg_hybw = hyb; }
+    return hyb;
+}
+
+/* the two halves of the setup side by side (framegen_prepare): ZeroFG's device and engine on its thread, the motion pass's programs here; the first picture made them one
+ * after the other. o: a buffer of ours */
+static void both_start(struct sharpen *s, int b, const struct slot *o, int src_slots)
+{
+    struct zfg_buf probe = slot_zbuf(o);
+    int w, h;
+    uint32_t fourcc = zfg_source(s, b, src_slots, &w, &h);
+    if (s->zfg_tried || probe.fd < 0) return;
+    s->zfg_tried = 1;
+    s->zfg = zfg_start(&probe, w, h, fourcc);
+    if (zfg_device(s->zfg) < 0 || hybrid_weight(s) > 0) flow_ensure(s);  /* no ZeroFG: our motion pass alone */
 }
 
 /* Frame generation by ZeroFG (sharpen_zfg.h) into slot o (an output slot, or gmid): the pictures are the app's buffers or (src_slots) the filter's output slots, whose GL work it waits
@@ -144,8 +169,7 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
     }
     /* APKLAYER_FRAMEGEN_HYBRID: the weight of our motion pass's picture averaged into ZeroFG's (0 off). Default 0.5 on a dedicated GPU, our
      * pass in its light form (sharpen_flow.c), off on an integrated one (our pass alone takes ~3 ms on mp100's Vega 8, its budget is 3.3) */
-    float hyb = s->zfg_hybw;
-    if (hyb < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_HYBRID"); hyb = e && *e ? (float)atof(e) : zfg_discrete(s->zfg) ? 0.5f : 0.0f; hyb = hyb < 0 ? 0 : hyb > 1 ? 1 : hyb; s->zfg_hybw = hyb; }
+    float hyb = hybrid_weight(s);
     static float amt_env = -2;  /* APKLAYER_FRAMEGEN_ZFG_SHARP=0..1: CAS on the generated picture. Default 0, none (owner, 2026-12-22): without the hybrid the pass is skipped and ZeroFG
                                   * draws into the slot itself. 0.6 (0.5 with the hybrid) was the default before: 0.95-0.98 of the real frames' detail */
     if (amt_env < -1) { const char *e = getenv("APKLAYER_FRAMEGEN_ZFG_SHARP"); amt_env = e && *e ? (float)atof(e) : -1; }
@@ -501,33 +525,59 @@ int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int ow, i
     return rc;
 }
 
+/* the picture of a and b at t (a == b: the real frame) as the window's will be drawn: its slot, or below 0. The context is released after it */
+static int unseen(struct sharpen *s, int a, int b, float t, enum framegen_how how, int ow, int oh, float sharp)
+{
+    int k = -1, fresh, rc = -1;
+    if (how == FRAMEGEN_UP) LOCKED(s, rc = up_impl(s, a, b, t, ow, oh, sharp, &k, &fresh));
+    else LOCKED(s, (rc = framegen_impl(s, a, b, t, ow, oh, &k, &fresh, how == FRAMEGEN_SLOTS), gt_end(&s->fg_time)));
+    return rc < 0 ? rc : k;
+}
+
+/* Pictures nobody sees from the imported app buffers bufs (n, 2 or more): the driver's work at each buffer's, each output slot's and each program's first draw, and the
+ * motion pass's memory for both pairs it keeps. On the main thread that work made the first real pairs take 8 to 40 ms */
+void framegen_warm(struct sharpen *s, const int *bufs, int n, enum framegen_how how, int ow, int oh, float sharp)
+{
+    static int calls;
+    long long id = (1LL << 40) + 16LL * __atomic_fetch_add(&calls, 1, __ATOMIC_RELAXED);  /* numbers no frame of the window has */
+    int src[BUFS], held[BUFS + 2], nh = 0, fresh, fence = -1;
+    if (!s || !s->ready || n < 2) return;
+    if (n > BUFS) n = BUFS;
+    if (how == FRAMEGEN_SLOTS && n > 3) n = 3;  /* the filter's pictures: framegen holds as many */
+    for (int i = 0; i < n; i++) {
+        src[i] = bufs[i];
+        if (how == FRAMEGEN_SLOTS && sharpen_render(s, bufs[i], ow, oh, sharp, &src[i], &fresh) < 0) { for (int k = 0; k < i; k++) sharpen_slot_release(s, src[k]); return; }
+    }
+    if (how == FRAMEGEN_SLOTS) { s->nn_ms = 0; s->nn_slow = 0; }  /* the network's first frames say nothing about its pace */
+#ifdef HAVE_SHARPEN_ZFG
+    LOCKED(s, eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx); int k = sh_pick_slot(s, ow, oh, &fresh); if (k >= 0) both_start(s, src[1], &s->out[k], how == FRAMEGEN_SLOTS));
+#endif
+    for (int i = 0; i <= n; i++) {  /* each pair, the last one going round; then a real frame */
+        int a = src[i < n ? i : 0], b = src[(i + 1) % n];
+        framegen_set_pair(s, id + i, id + i + 1);
+        int k = unseen(s, i < n ? a : b, b, i < n ? 0.5f : 1.0f, how, ow, oh, sharp);
+        if (k >= 0 && nh < 4) held[nh++] = k;  /* held to the end: that many slots are made */
+        else if (k >= 0) sharpen_slot_release(s, k);
+    }
+    if (framegen_still_async(s, src[0], src[1], how == FRAMEGEN_SLOTS, &fence) == 0) {
+        if (fence >= 0) { struct pollfd p = { fence, POLLIN, 0 }; poll(&p, 1, 1000); close(fence); }
+        framegen_still_take(s);
+    }
+    framegen_set_pair(s, -1, -1);
+    while (nh > 0) sharpen_slot_release(s, held[--nh]);
+    if (how == FRAMEGEN_SLOTS) for (int i = 0; i < n; i++) sharpen_slot_release(s, src[i]);
+}
+
 /* Everything a window's first pictures need, made and used once on the helper thread that prepares the pass (sharpen_win.c), from two imports of the sample buffer:
  * ZeroFG's device and engine, our motion pass's programs, the driver's work at each one's first draw. All of it on the main thread, or beside its GL calls (NVIDIA's
  * driver makes them wait while it compiles), stopped the window and the app for up to 2 s. Nothing here must succeed: what is missing is made by the first picture */
 void framegen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, const int *fds, const uint32_t *strides, const uint32_t *offsets, uint64_t mod,
                       enum framegen_how how, int ow, int oh, float sharp)
 {
-    int a = 0, b = 1, sa = -1, sb = -1, k = -1, fresh, fence = -1, rc = -1;
+    static const int two[2] = { 0, 1 };
     if (!s || !s->ready) return;
-    if (sharpen_import(s, 0, fourcc, w, h, n, fds, strides, offsets, mod) == 0 && sharpen_import(s, 1, fourcc, w, h, n, fds, strides, offsets, mod) == 0) {
-        if (how == FRAMEGEN_SLOTS) {
-            if (sharpen_render(s, 0, ow, oh, sharp, &sa, &fresh) == 0 && sharpen_render(s, 1, ow, oh, sharp, &sb, &fresh) == 0) { a = sa; b = sb; } else a = -1;
-            s->nn_ms = 0; s->nn_slow = 0;  /* the network's first frames say nothing about its pace */
-        }
-        framegen_set_pair(s, 1LL << 40, (1LL << 40) + 1);  /* numbers no frame of the window has */
-        if (a >= 0) {
-            if (how == FRAMEGEN_UP) LOCKED(s, rc = up_impl(s, a, b, 0.5f, ow, oh, sharp, &k, &fresh));
-            else LOCKED(s, (rc = framegen_impl(s, a, b, 0.5f, ow, oh, &k, &fresh, how == FRAMEGEN_SLOTS), gt_end(&s->fg_time)));
-            if (framegen_still_async(s, a, b, how == FRAMEGEN_SLOTS, &fence) == 0) {
-                if (fence >= 0) { struct pollfd p = { fence, POLLIN, 0 }; poll(&p, 1, 1000); close(fence); }
-                framegen_still_take(s);
-            }
-        }
-        framegen_set_pair(s, -1, -1);
-        if (rc == 0) sharpen_slot_release(s, k);
-        if (sa >= 0) sharpen_slot_release(s, sa);
-        if (sb >= 0) sharpen_slot_release(s, sb);
-    }
+    if (sharpen_import(s, 0, fourcc, w, h, n, fds, strides, offsets, mod) == 0 && sharpen_import(s, 1, fourcc, w, h, n, fds, strides, offsets, mod) == 0)
+        framegen_warm(s, two, 2, how, ow, oh, sharp);
     sharpen_forget(s, 0);
     sharpen_forget(s, 1);
 }

@@ -250,6 +250,9 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
     case MSG_GAMEMODE:
         if (len >= 4) window_gamemode(v[0]);
         break;
+    case MSG_PREPARE:
+        if (len >= 4) sharpen_win_ahead(v[0]);
+        break;
     case MSG_ACTIVATE:
         activate_message(c, p, len);
         break;
