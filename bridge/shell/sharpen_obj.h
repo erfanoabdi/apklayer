@@ -4,8 +4,8 @@
 #include <GLES2/gl2.h>
 #include "sharpen_smaa.h"  /* struct rt */
 struct sobj;
-struct sobj_in { int ext; GLuint a, b, la, lb, mv, gmv, gk, sm, zf, of; int lw, lh; long long ida, idb; };
-struct sobj *sobj_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs));
+struct sobj_in { int ext; GLuint a, b, la, lb, mv, gmv, gk, sm, zf, of; int lw, lh; long long ida, idb; int window; };
+struct sobj *sobj_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs), GLuint (*built)(GLuint prog));
 void sobj_trim(struct sobj *o);
 int sobj_pair(struct sobj *o, GLuint (*rt_ensure)(struct rt *, int, int), const struct sobj_in *in, int ow, int oh);
 int sobj_draw(struct sobj *o, GLuint (*rt_ensure)(struct rt *, int, int), const struct sobj_in *in, float t, int ow, int oh, GLuint fbo);

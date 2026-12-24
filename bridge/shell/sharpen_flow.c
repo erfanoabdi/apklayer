@@ -58,7 +58,7 @@ struct sflow {
     struct { long long a, b; struct rt mv, sm, cm, gk, gmv, gf, oc; int ok; } c[2];  /* the last two pairs: field, static mask, brightness gain (blue: 1 = a cut), global model */
     int next;
     struct sobj *obj;  /* the hybrid's small objects, made at its first picture */
-    GLuint (*prog)(const char *fs), (*prog_2d)(const char *fs);  /* NULL: they did not build */
+    GLuint (*prog)(const char *fs), (*prog_2d)(const char *fs), (*built)(GLuint prog);  /* NULL: they did not build */
 };
 
 #include "sharpen_flow_fs.h"
@@ -80,7 +80,7 @@ struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(con
 {
     struct sflow *f = calloc(1, sizeof *f);
     if (!f) return NULL;
-    f->prog = prog; f->prog_2d = prog_2d;
+    f->prog = prog; f->prog_2d = prog_2d; f->built = built;
     f->down[1] = prog(FS_DOWN); f->down[0] = prog_2d(FS_DOWN);
     f->half = prog(FS_HALF); f->search = prog(FS_SEARCH); f->refine = prog(FS_REFINE2); f->refine1 = prog(FS_REFINE1); f->prop = prog(FS_PROP);
     f->propsub = prog(FS_PROPSUB); f->smooth = prog(FS_SMOOTH); f->snap = prog(FS_SNAP);
@@ -325,14 +325,14 @@ void sflow_motion(struct sflow *f, long long ida, long long idb, GLuint *mv, GLu
     for (int i = 0; i < 2; i++) if (f->c[i].ok && f->c[i].a == ida && f->c[i].b == idb) { *mv = f->c[i].mv.tex; *gmv = f->c[i].gf.tex; return; }
 }
 
-int sflow_objects(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long ida, long long idb, float t, int ow, int oh, GLuint fbo, GLuint o1, GLuint o2)
+int sflow_objects(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long ida, long long idb, float t, int ow, int oh, GLuint fbo, GLuint o1, GLuint o2, int window)
 {
     int k = -1, pa = -1, pb = -1;
     for (int i = 0; i < 2; i++) if (f->c[i].ok && f->c[i].a == ida && f->c[i].b == idb) k = i;
     for (int i = 0; i < 3; i++) { if (f->py[i].id == ida) pa = i; if (f->py[i].id == idb) pb = i; }
     if (k < 0 || pa < 0 || pb < 0 || !f->prog) return -1;
-    if (!f->obj && !(f->obj = sobj_create(f->prog, f->prog_2d))) { f->prog = NULL; return -1; }
-    struct sobj_in in = { ext, a, b, f->py[pa].l[0].tex, f->py[pb].l[0].tex, f->c[k].mv.tex, f->c[k].gf.tex, f->c[k].gk.tex, f->c[k].sm.tex, o1, o2, f->py[pa].l[0].w, f->py[pa].l[0].h, ida, idb };
+    if (!f->obj && !(f->obj = sobj_create(f->prog, f->prog_2d, f->built))) { f->prog = NULL; return -1; }
+    struct sobj_in in = { ext, a, b, f->py[pa].l[0].tex, f->py[pb].l[0].tex, f->c[k].mv.tex, f->c[k].gf.tex, f->c[k].gk.tex, f->c[k].sm.tex, o1, o2, f->py[pa].l[0].w, f->py[pa].l[0].h, ida, idb, window };
     return fbo ? sobj_draw(f->obj, rt_ensure, &in, t, ow, oh, fbo) : sobj_pair(f->obj, rt_ensure, &in, ow, oh);
 }
 

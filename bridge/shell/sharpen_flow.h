@@ -25,6 +25,8 @@ void sflow_trim(struct sflow *f);
 GLuint sflow_static(struct sflow *f, long long ida, long long idb);  /* the static-content mask (a HUD) of the pair sflow_draw drew last, at the output size */
 GLuint sflow_static_before(struct sflow *f, long long ida);  /* the mask of the pair before, the one that ended on frame ida; 0: not kept */
 void sflow_motion(struct sflow *f, long long ida, long long idb, GLuint *mv, GLuint *gmv);  /* that pair's motion field and camera model (GLOB, sharpen_flow_enc.h) */
-int sflow_objects(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long ida, long long idb, float t, int ow, int oh, GLuint fbo, GLuint o1, GLuint o2);
+/* the small objects and new windows over the hybrid's picture in fbo (sharpen_obj.c), o1 and o2 the two it was mixed from; fbo 0: only the pair's work.
+ * window: new windows alone */
+int sflow_objects(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long ida, long long idb, float t, int ow, int oh, GLuint fbo, GLuint o1, GLuint o2, int window);
 GLuint sflow_cut(struct sflow *f, long long ida, long long idb);  /* the same pair's cut test, 1 x 1: blue 1 where the two frames do not belong together (its pictures are b whole) */
 #endif
