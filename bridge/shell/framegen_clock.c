@@ -331,6 +331,28 @@ int fgc_pick_stride(struct fgwin *fg, double r)
     return fg->stride_k;
 }
 
+/* Cheaper pictures before fewer: with the hybrid a picture is ZeroFG's on a Vulkan queue, our motion pass's by GL and a GL pass that waits for both; on a full GPU each wait lets
+ * the game in for another turn (RTX 5060 Ti, passes of 8 ms: 34 to 65 ms a picture for 0.7 ms of work). Our half alone is one GL submission (16 ms, 0.6 of the work; a little less right, a little sharper).
+ * On once more than FG_LIGHT_LATE % of a second's pictures were late and a pair's first one waits (not for an uneven game or a compositor that skips: fgsim, 17 switches
+ * a run at 40 uneven fps on 60 Hz with GPU to spare); off after 10 s without, twice as long each time that fails within 3 s (at most 60 s), and only while the
+ * light pictures wait for next to nothing: on a GPU still full the hybrid's would be late again. 1: it was switched on just now. APKLAYER_FRAMEGEN_LIGHT=0: never, 1: always */
+static int fgc_light(struct fgwin *fg, long long t, int n, int late)
+{
+    static int env = -2;
+    if (env == -2) { const char *e = getenv("APKLAYER_FRAMEGEN_LIGHT"); env = e && *e ? atoi(e) != 0 : -1; }
+    double room = fmax(FG_LIGHT_FREE_US, fgc_period_us(fg) / 3);
+    int was = fg->light, bad = late * 100 > n * FG_LIGHT_LATE && fg->first_us >= room;
+    if (env >= 0 || !fg->can_light) fg->light = env == 1;
+    else if (bad) {
+        if (!was) fg->light_s = fg->light_try && t - fg->light_try < 3000 ? (fg->light_s * 2 > 60 ? 60 : fg->light_s * 2) : 10;
+        fg->light = 1;
+        fg->light_until = t + fg->light_s * 1000LL;
+    } else if (was && t >= fg->light_until && fg->first_us < room) { fg->light = 0; fg->light_try = t; }
+    if (fg->light != was && fgc_debug())
+        fprintf(stderr, "[shell] %s: framegen: %d of %d pictures late or missed: %s pictures\n", fg->w->title, late, n, fg->light ? "cheaper" : "full");
+    return fg->light > was;
+}
+
 /* the GPU cannot draw the pictures in time (over 30 % of a second's were late or never came): drawing them all anyway kept it full, the game waited behind them and every
  * picture came late (fgsim, 30 fps on 180 Hz, 10 ms a pair's first picture and 5.5 the others: 207 holds a 10 s, 42 ms more latency). So a picture every refresh more,
  * evenly spaced, down to two a frame. Tried finer again after 10 s, twice as long each time that fails within 3 s (at most 60 s). It goes by the refreshes
@@ -342,7 +364,7 @@ void fgc_backoff(struct fgwin *fg, double r)
     if (t - fg->due_ms < FG_LATE_WIN_MS) return;
     int n = fg->due, late = fg->due_late;
     fg->due_ms = t; fg->due = fg->due_late = 0;
-    if (n < 15) return;
+    if (n < 15 || fgc_light(fg, t, n, late)) return;
     int was = fg->back;
     if (late * 10 > n * 3) {
         if (fg->stride_k + 1 > r / 2 + 0.1) { if (fg->back) fg->back_until = t + fg->back_s * 1000LL; return; }  /* two pictures a frame already */

@@ -71,6 +71,8 @@ struct sharpen {
     int fg_untimed;                               /* framegen_set_timed(0): this picture goes without timer queries */
     struct gtimer fg_time;                        /* framegen pictures' GPU execution time (framegen_gpu_us) */
     long long fg_ida, fg_idb;                     /* the frame numbers of the next framegen draw's pair (framegen_set_pair; -1 unknown: no motion) */
+    int fg_light;                                 /* framegen_set_light: the hybrid leaves ZeroFG's half out; fg_lit: it did for the last picture */
+    int fg_lit;
     int fg_sharp;                                 /* the motion pass's samples sharp (framegen_set_sharp; on by default) */
     GLuint mix2d_prog;                            /* FS_MIX2D: the same blend of two output slots (filtered pictures; framegen_slots_render) */
     GLuint mix_prog;                              /* FS_MIX: mix(in[a], in[b], t), the frame-generation blend (framegen_render, GLES backend only; apklayer patch) */

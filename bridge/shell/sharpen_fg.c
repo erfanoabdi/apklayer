@@ -334,13 +334,18 @@ static int fg_into(struct sharpen *s, int a, int b, float t, struct slot *o, int
     if (ag < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ANTIGHOST"); ag = e && *e ? (float)atof(e) : 1.0f; ag = ag < 0 ? 0 : ag > 1 ? 1 : ag; }
 #ifdef HAVE_SHARPEN_ZFG
     int zw = zfg_want(s, b, o, src_slots);
-    int zr = zw > 0 && a != b && t > 0.0f && t < 1.0f ? zfg_impl(s, a, b, t, o, src_slots) : -1;
+    int lit = s->fg_light && zw > 0 && s->zfg_hyb && s->flow;  /* framegen_set_light: the hybrid's own half of the picture, its programs and this pair's motion are there */
+    s->fg_lit = lit;
+    int zr = zw > 0 && !lit && a != b && t > 0.0f && t < 1.0f ? zfg_impl(s, a, b, t, o, src_slots) : -1;
     if ((zw == 0 && s->zfg_fail < 3) || zr == -4) t = t < 0.5f ? 0.0f : 1.0f;  /* the engine is still being made (made again after failures: our motion pass goes on), or its GPU work hangs: the nearer real frame */
     if (zr == -3) return -3;  /* ZeroFG busy with pictures drawn ahead: the caller draws this one later */
     if (zr == 0) return 0;
 #endif
     if (!s->fg_untimed) gt_begin(&s->fg_time);  /* our own passes only (ZeroFG has its timestamps): a query around them cost each ZeroFG picture two GL submissions. Ended by fg_end */
     int sharp = s->fg_sharp && (src_slots || (s->in[a].w == ow && s->in[a].h == oh && s->in[b].w == ow && s->in[b].h == oh));  /* the sharp samples work on the source's texels */
+#ifdef HAVE_SHARPEN_ZFG
+    if (lit) sharp = sharp ? -2 : -1;
+#endif
     if (a != b && t > 0.0f && t < 1.0f && flow_ensure(s) &&
         sflow_draw(s->flow, sh_rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ag, sharp, ow, oh, o->fbo) == 0) {
         fg_end(s);
@@ -395,7 +400,7 @@ static int framegen_async(struct sharpen *s, int a, int b, float t, int ow, int 
 static double fg_gpu_us(struct sharpen *s)
 {
 #ifdef HAVE_SHARPEN_ZFG
-    if (s && s->zfg && zfg_name(s->zfg)[0]) {  /* (no name yet: still being made) ZeroFG's own timestamps (its work is on its Vulkan queue); the hybrid's: plus our pass's GL time (zfg_impl) */
+    if (s && s->zfg && !s->fg_lit && zfg_name(s->zfg)[0]) {  /* (no name yet: still being made) ZeroFG's own timestamps (its work is on its Vulkan queue); the hybrid's: plus our pass's GL time (zfg_impl) */
         double g = gt_take(&s->fg_time), z = zfg_gpu_us(s->zfg);
         return s->zfg_hyb && g > 0 && z >= 0 ? z + g : z;
     }
@@ -442,6 +447,14 @@ int framegen_trace_ends(struct sharpen *s, long long *submitted, long long *ende
     *submitted = s->ends.out_sub[--s->ends.n_out];
     *ended = s->ends.out_end[s->ends.n_out];
     return 1;
+}
+int framegen_set_light(struct sharpen *s, int on)
+{
+#ifdef HAVE_SHARPEN_ZFG
+    if (s) { s->fg_light = on; return s->zfg && s->zfg_hyb; }
+#endif
+    (void)s; (void)on;
+    return 0;
 }
 void framegen_set_timed(struct sharpen *s, int on) { if (s) s->fg_untimed = !on; }
 void framegen_set_sharp(struct sharpen *s, int on) { if (s) s->fg_sharp = on; }

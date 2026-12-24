@@ -82,6 +82,7 @@ static double buf_ct[16];
 static double buf_pos[16], slot_pos[64], pend_pos, shown_pos, still_p;  /* SIM_STILL: the content moves for that many seconds, then stands still as long, and so on; its place */
 static double pos_of(double ct) { double p = still_p * 1e6, k; if (p <= 0) return ct; k = floor(ct / (2 * p)); return k * p + fmin(ct - k * 2 * p, p); }
 static double gpu_free, first_ms, other_ms, copy_ms, still_diff; static long n_probe;
+static double light_x; static int lit;  /* SIM_LIGHT: the hybrid's cheap pictures cost so much of the others (0: no hybrid) */
 static double load = 1, load_at, load_s; static long fail_at, fails;  /* SIM_LOAD, SIM_LOAD_AT, SIM_LOAD_S; SIM_FAIL, SIM_FAILS */
 static int plain_next = -1, plain_on = -1;  /* the app buffer attached as it is: free again when another picture is on screen */
 static int last_a = -9, last_b = -9;
@@ -100,6 +101,7 @@ static int draw(int a, int b, float t, int *slot, int *fresh, int *fence)
     int copy = a == b, first = !copy && !(a == last_a && b == last_b); if (!copy) { last_a = a; last_b = b; }  /* one frame alone: no motion estimated */
     double ms = copy ? copy_ms : first ? first_ms : other_ms, start = fmax(vt, gpu_free);
     if (vt >= 1e6 + load_at * 1e6 && vt < 1e6 + (load_at + load_s) * 1e6) ms *= load;
+    if (lit && !copy) ms *= light_x;
     if (!g_on) gpu_free = start + 1000 * ms;
     nd++; npairs += first; ncopies += copy; gpu_ms += ms; slot_ms[s] = ms; slot_new[s] = 1;
     fdone[nfence] = g_on ? 1e18 : gpu_free; *fence = 1000 + nfence++;
@@ -117,9 +119,10 @@ int framegen_still_async(struct sharpen *s, int a, int b, int slots, int *fence)
     return 0;
 }
 double framegen_still_take(struct sharpen *s) { (void)s; return still_diff; }
+int framegen_trace_ends(struct sharpen *s, long long *submitted, long long *ended) { (void)s; (void)submitted; (void)ended; return 0; }
 void framegen_set_timed(struct sharpen *s, int on) { (void)s; (void)on; }
+int framegen_set_light(struct sharpen *s, int on) { (void)s; lit = on && light_x > 0; return light_x > 0; }
 double framegen_gpu_us(struct sharpen *s) { (void)s; return g_on ? 1000 * own_ms_last : 500; }
-int framegen_trace_ends(struct sharpen *s, long long *at, long long *end) { (void)s; (void)at; (void)end; return 0; }
 void sharpen_render_done(struct sharpen *s) { (void)s; }
 void sharpen_slot_release(struct sharpen *s, int slot) { (void)s; if (slot >= 0 && slot != shown_slot) { slot_used[slot] = 0; if (slot_new[slot]) { nunshown++; waste_ms += slot_ms[slot]; slot_new[slot] = 0; } } }
 int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int ow, int oh, float sh, int *slot, int *fresh, int *fence) { (void)s; (void)ow; (void)oh; (void)sh; return draw(a, b, t, slot, fresh, fence); }
@@ -168,7 +171,7 @@ int main(void)
     double hz = env("SIM_HZ", 120), per = 1e6 / hz, secs = env("SIM_SECS", 120);
     hz_mhz = (int)(env("SIM_SAYS", hz) * 1000);
     first_ms = env("SIM_FIRST", 4); other_ms = env("SIM_OTHER", 0.8); copy_ms = env("SIM_COPY", 0.3);
-    load = env("SIM_LOAD", 1); load_at = env("SIM_LOAD_AT", 4); load_s = env("SIM_LOAD_S", 4); fail_at = (long)env("SIM_FAIL", 0); fails = (long)env("SIM_FAILS", 1);
+    light_x = env("SIM_LIGHT", 0); load = env("SIM_LOAD", 1); load_at = env("SIM_LOAD_AT", 4); load_s = env("SIM_LOAD_S", 4); fail_at = (long)env("SIM_FAIL", 0); fails = (long)env("SIM_FAILS", 1);
     pass_ms = env("SIM_PASS", 0);
     const char *mode = getenv("SIM_MODE") ? getenv("SIM_MODE") : "combat";
     static struct window win; strcpy(win.title, "sim"); win.configured = 1; win.surface = (struct wl_surface *)&surf_dummy; win.w = 1280; win.h = 720; win.plain_buf = -1;

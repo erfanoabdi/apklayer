@@ -333,6 +333,7 @@ int main(int argc, char **argv)
                 double g = framegen_gpu_us(s);
                 if (g >= 0) { gsum += g; gn++; }
                 if (getenv("SHARPEN_FG_TIMED")) framegen_set_timed(s, i % atoi(getenv("SHARPEN_FG_TIMED")) == 0);  /* =n: timer queries on one picture in n, as framegen.c */
+                if (getenv("SHARPEN_FG_LIGHT")) framegen_set_light(s, 1);
                 framegen_set_pair(s, 1000 + i / per, 1001 + i / per);  /* consecutive frames: each one's luma pyramid is reused by the next pair */
                 if (framegen_render_async(s, 0, 1, (float)(i % per + 1) / (float)(per + 1), ow, oh, &s2, &f3, &fc) != 0) { fprintf(stderr, "framegen blend failed\n"); return 8; }
                 if (fc >= 0) { struct pollfd pf = { fc, POLLIN, 0 }; poll(&pf, 1, 1000); close(fc); sharpen_render_done(s); }
@@ -402,6 +403,7 @@ int main(int argc, char **argv)
             int i = j % nseq;
             framegen_set_pair(s, 1 + j, 2 + j);
             int sl = -1, f2 = 0, fence = -1;
+            if (getenv("SHARPEN_FG_LIGHT") && i) framegen_set_light(s, i >= atoi(getenv("SHARPEN_FG_LIGHT")));  /* =n: from picture n (1 or more) on the hybrid's cheap half */
             if (framegen_render_async(s, i % 8, (i + 1) % nseq, (float)atof(fgs), ow, oh, &sl, &f2, &fence) != 0) { fprintf(stderr, "framegen blend failed\n"); return 8; }
             if (fence >= 0) { struct pollfd pf = { fence, POLLIN, 0 }; poll(&pf, 1, 1000); close(fence); sharpen_render_done(s); }
             if (j >= warm && sharpen_readback(s, sl, out + (size_t)i * ow * oh * 4) < 0) { fprintf(stderr, "readback failed\n"); return 6; }
