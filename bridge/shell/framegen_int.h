@@ -87,6 +87,7 @@ struct fgwin {
     int due, due_late;        /* refreshes a picture was due for in this window, and those whose picture was late or never came */
     long long due_ms, back_until, back_try; int back_s;  /* the window's start; when to try a finer stride, the last such try (ms); the wait before the next (s) */
     int light, light_pair;    /* the pictures are the hybrid's cheap half (fgc_light); the same for the pair being drawn: a pair is of one kind */
+    int busy, busy_pair;      /* a pair's first picture waits for the GPU: no search for small objects (fgc_light); the same for the pair being drawn */
     double first_us;          /* a pair's first picture, submitted to done, smoothed; lat_us leaves out those over 50 ms */
     int can_light;            /* it makes a difference on this GPU (framegen_set_light) */
     long long light_until, light_try; int light_s;  /* as back_until, back_try, back_s */

@@ -342,6 +342,7 @@ static int fgc_light(struct fgwin *fg, long long t, int n, int late)
     static int env = -2;
     if (env == -2) { const char *e = getenv("APKLAYER_FRAMEGEN_LIGHT"); env = e && *e ? atoi(e) != 0 : -1; }
     double room = fmax(FG_LIGHT_FREE_US, fgc_period_us(fg) / 3);
+    fg->busy = fg->first_us >= (fg->busy ? room * 0.7 : room);  /* the search for small objects is left out meanwhile */
     int was = fg->light, bad = late * 100 > n * FG_LIGHT_LATE && fg->first_us >= room && (was || fg->first_us < FG_LIGHT_BOUND * fg->app_us);
     if (env >= 0 || !fg->can_light) fg->light = env == 1;
     else if (bad) {

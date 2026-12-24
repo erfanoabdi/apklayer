@@ -409,6 +409,23 @@ int main(int argc, char **argv)
             if (j >= warm && sharpen_readback(s, sl, out + (size_t)i * ow * oh * 4) < 0) { fprintf(stderr, "readback failed\n"); return 6; }
             sharpen_slot_release(s, sl);
         }
+        if (getenv("SHARPEN_FG_LOOPS")) {  /* timing with real neighbours: the frames to and fro, SHARPEN_FG_PAIR pictures a pair (SHARPEN_FG_LOOPS above repeats one pair, which has no history) */
+            int n = atoi(getenv("SHARPEN_FG_LOOPS")), per = getenv("SHARPEN_FG_PAIR") ? atoi(getenv("SHARPEN_FG_PAIR")) : 1, gn = 0, m = nseq - 1;
+            struct timespec t0, t1;
+            double gsum = 0;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            for (int i = 0; i < n; i++) {
+                int p = i / per, u = p % (2 * m), v = (p + 1) % (2 * m), sl = -1, f2, fc = -1;
+                double g = framegen_gpu_us(s);
+                if (g >= 0) { gsum += g; gn++; }
+                framegen_set_pair(s, 1000 + p, 1001 + p);
+                if (framegen_render_async(s, u > m ? 2 * m - u : u, v > m ? 2 * m - v : v, (float)(i % per + 1) / (float)(per + 1), ow, oh, &sl, &f2, &fc) != 0) { fprintf(stderr, "framegen blend failed\n"); return 8; }
+                if (fc >= 0) { struct pollfd pf = { fc, POLLIN, 0 }; poll(&pf, 1, 1000); close(fc); sharpen_render_done(s); }
+                sharpen_slot_release(s, sl);
+            }
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            fprintf(stderr, "framegen sequence timing: %.3f ms per picture (%d pictures, %dx%d), GPU time by timer query %.3f ms (%d measured)\n", ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / n, n, ow, oh, gn ? gsum / gn / 1000.0 : -1.0, gn);
+        }
         nseq--;
     }
     if (fge) {

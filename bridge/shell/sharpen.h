@@ -62,6 +62,8 @@ void framegen_set_sharp(struct sharpen *s, int on);
 /* 1: where the hybrid runs, the next pictures are our motion pass's half alone: one GL submission, no wait of one API for the other (a full GPU lets the game in
  * between any two that wait for each other). 1: it makes a difference here */
 int framegen_set_light(struct sharpen *s, int on);
+/* 1: the hybrid does not search for small moving objects (new windows are still shown whole), for a full GPU */
+void framegen_set_window_only(struct sharpen *s, int on);
 /* The GPU execution time of a recent framegen picture in us (timer queries: without the wait behind the app's work), then forgotten; -1 none. */
 void framegen_set_timed(struct sharpen *s, int on);  /* 0: the next pictures go without GL timer queries (framegen_gpu_us then has nothing new of them) */
 double framegen_gpu_us(struct sharpen *s);

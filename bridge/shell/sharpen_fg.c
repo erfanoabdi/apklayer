@@ -242,6 +242,7 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
         if (!s->fg_untimed) gt_begin(&s->fg_time);
         ours = sflow_draw(s->flow, sh_rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ag, cr ? -2 : -1,  /* light */
                           o->w, o->h, s->omid.fbo) == 0;
+        if (ours) sflow_objects(s->flow, sh_rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, o->w, o->h, 0, 0, 0, s->fg_window_only);
         gt_end(&s->fg_time);  /* the GL timer holds our pass alone (not the wait for ZeroFG below): framegen_gpu_us adds it to ZeroFG's time */
         if (s->fg_untimed) glFlush();  /* as gt_end does: our pass runs beside ZeroFG's work, not after the wait below */
         s->zfg_hyb = 1;
@@ -299,6 +300,7 @@ static int zfg_impl(struct sharpen *s, int a, int b, float t, struct slot *o, in
         glUniform2f(glGetUniformLocation(s->zcas_prog, "px"), 1.0f / (float)zm->w, 1.0f / (float)zm->h);
         glUniform1f(glGetUniformLocation(s->zcas_prog, "amt"), amt);
         sh_draw();
+        if (ours) sflow_objects(s->flow, sh_rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, o->w, o->h, o->fbo, zm->tex, s->omid.tex, s->fg_window_only);
         fg_end(s);  /* s->fence for the async callers, else waited for */
         if (!s->fg_chain) zrd_keep(s);
         return 0;
@@ -463,6 +465,7 @@ int framegen_trace_ends(struct sharpen *s, long long *submitted, long long *ende
     *ended = s->ends.out_end[s->ends.n_out];
     return 1;
 }
+void framegen_set_window_only(struct sharpen *s, int on) { if (s) s->fg_window_only = on; }
 int framegen_set_light(struct sharpen *s, int on)
 {
 #ifdef HAVE_SHARPEN_ZFG

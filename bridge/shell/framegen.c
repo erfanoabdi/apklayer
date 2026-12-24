@@ -325,7 +325,8 @@ static int draw_one(struct fgwin *fg, const struct pick *p, long long idx)
     float t = p->a == p->b ? 1.0f : (float)p->t;
     int timed = fgc_debug() && !fg->gpu_fence_only && (fg->gpu_us <= 0 || fg->tick % FG_TIMED == 0 || fgc_tracing());  /* all until the first result */
     framegen_set_timed(s, timed);
-    if (p->a != p->b && !(p->a == fg->dpa && p->b == fg->dpb)) fg->light_pair = fg->light;
+    if (p->a != p->b && !(p->a == fg->dpa && p->b == fg->dpb)) { fg->light_pair = fg->light; fg->busy_pair = fg->busy; }
+    framegen_set_window_only(s, fg->busy_pair);
     fg->can_light = framegen_set_light(s, fg->light_pair);
     int rc = fg->slots ? framegen_slots_render_async(s, p->a, p->b, t, fg->ow, fg->oh, &slot, &fresh, &fence)
            : fg->up ? framegen_up_render_async(s, p->a, p->b, t, fg->uw, fg->uh, fg->up_sharp, &slot, &fresh, &fence)

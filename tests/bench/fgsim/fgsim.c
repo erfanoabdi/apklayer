@@ -121,6 +121,7 @@ int framegen_still_async(struct sharpen *s, int a, int b, int slots, int *fence)
 double framegen_still_take(struct sharpen *s) { (void)s; return still_diff; }
 int framegen_trace_ends(struct sharpen *s, long long *submitted, long long *ended) { (void)s; (void)submitted; (void)ended; return 0; }
 void framegen_set_timed(struct sharpen *s, int on) { (void)s; (void)on; }
+void framegen_set_window_only(struct sharpen *s, int on) { (void)s; (void)on; }
 int framegen_set_light(struct sharpen *s, int on) { (void)s; lit = on && light_x > 0; return light_x > 0; }
 double framegen_gpu_us(struct sharpen *s) { (void)s; return g_on ? 1000 * own_ms_last : 500; }
 void sharpen_render_done(struct sharpen *s) { (void)s; }
