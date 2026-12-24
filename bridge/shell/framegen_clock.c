@@ -2,6 +2,7 @@
  * grid locked to the frame callbacks, the measured rate for virtual displays), the margin the timeline runs behind the arrivals, the stride, and the
  * pacing line in shell.log. Split from framegen.c, which keeps the queue of pictures and their lifetimes. */
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,32 @@ int fgc_debug(void)
     static int v = -1;
     if (v < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_DEBUG"); v = !(e && !strcmp(e, "0")); }
     return v;
+}
+
+/* APKLAYER_FRAMEGEN_TRACE=<file>: what happened to each picture, for tests/vm/framegen-load.py (times in us of CLOCK_MONOTONIC):
+ *   A <now>            an app frame came
+ *   C <now>            a frame callback: the compositor took the commit before it
+ *   P <idx> <refresh> <submitted> <done> <seen> <committed> <GPU us> <place on the app's clock> <first of its pair> <due>
+ *                      a picture was committed: drawn for refresh idx, committed for <refresh>, which is <due>; done: its fence signalled, seen: the main loop knew
+ *   G <submitted> <ended>   GPU timestamps: when the GPU ended the pass submitted just before a picture's <submitted> (its own clock)
+ *   D <idx> <submitted> <drawn already>   a picture left the queue unshown
+ * Every picture has GPU timers then, not one in FG_TIMED; nothing else changes */
+static FILE *trace_file(void)
+{
+    static FILE *f;
+    static int tried;
+    if (!tried) { const char *e = getenv("APKLAYER_FRAMEGEN_TRACE"); tried = 1; if (e && *e && (f = fopen(e, "we"))) setvbuf(f, NULL, _IOLBF, 0); }
+    return f;
+}
+int fgc_tracing(void) { return trace_file() != NULL; }
+void fgc_trace(const char *fmt, ...)
+{
+    FILE *f = trace_file();
+    if (!f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
 }
 
 long long fgc_mono_us(void)
