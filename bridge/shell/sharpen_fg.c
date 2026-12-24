@@ -361,7 +361,7 @@ static int fg_into(struct sharpen *s, int a, int b, float t, struct slot *o, int
     if (!s->fg_untimed) gt_begin(&s->fg_time);  /* our own passes only (ZeroFG has its timestamps): a query around them cost each ZeroFG picture two GL submissions. Ended by fg_end */
     int sharp = s->fg_sharp && (src_slots || (s->in[a].w == ow && s->in[a].h == oh && s->in[b].w == ow && s->in[b].h == oh));  /* the sharp samples work on the source's texels */
 #ifdef HAVE_SHARPEN_ZFG
-    if (lit) sharp = sharp ? -2 : -1;
+    if (lit) sharp = sharp ? -4 : -3;
 #endif
     if (a != b && t > 0.0f && t < 1.0f && flow_ensure(s) &&
         sflow_draw(s->flow, sh_rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ag, sharp, ow, oh, o->fbo) == 0) {
