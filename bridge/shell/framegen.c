@@ -425,6 +425,7 @@ static int commit_due(struct fgwin *fg, long long T)
     flush_rel(fg, 0);
     fg->shown = 1; fg->shown_a = p.a; fg->shown_b = p.b; fg->shown_t = p.t;
     fg->c_idx = fg->pic_idx = T;
+    fg->due_c = fg->vs_us > 0 && fg->vs_us + (double)(T - fg->vs_n) * fgc_period_us(fg) - (double)fgc_mono_us() < fgc_period_us(fg) / 2 ? T : -1;
     fg->commits++;
     fgc_stats_motion(fg, p.pos, T);
     fgc_stats_picture(fg, fg->vs_us > 0 ? (long long)(fg->vs_us + (double)(T - fg->vs_n) * fgc_period_us(fg)) : fgc_mono_us());  /* its refresh: a commit's own time says nothing of the pace */
@@ -451,7 +452,7 @@ static void step(struct fgwin *fg, long long now)
     /* this refresh needs the next frame, which is due in time to be drawn for it: leave the refresh open (arrive steps again), at most until a picture of
      * cur alone could still be drawn. Committed now, the frame's first picture had to wait a refresh, so the margin had to be one longer */
     if (!waited && np.over && !fg->nq && fg->shown && T > fg->c_idx && T % (fg->stride_k > 0 ? fg->stride_k : 1) == 0 && !(fg->shown_a == fg->cur && fg->shown_b == fg->cur)) {
-        double end = disp - fgc_draw_us(fg) - fgc_slack_us(per) / 2;  /* half the slack: for a frame a little late */
+        double end = disp - fgc_draw_us(fg) - fgc_slack_us(fg, per) / 2;  /* half the slack: for a frame a little late */
         if (end > (double)now + 500 && fg->arr_us + fg->app_us < end) { fg->wait_us = (long long)end; return; }
     }
     if (fgc_debug() && np.over) fg->st_hold++;
@@ -502,6 +503,8 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
     int next = fg->cb_last != 0;                           /* no idle or slept refresh between */
     fgc_measure_refresh(fg, now);
     fgc_lock_grid(fg, now, next);
+    fgc_calm(fg, now, fg->due_c < 0 || fg->vs_n <= fg->due_c ? 0 : fg->vs_n == fg->due_c + 1 ? 2 : 1);  /* committed shortly before its refresh, called back one later: the compositor had closed already (more: it stood still, a hidden window) */
+    fg->due_c = -1;
     harvest(fg);
     if (!fg->late && fgc_rate_changed(fg)) drop_from(fg, 0);
     if (!fg->late) step(fg, now);                          /* late: a picture is still being drawn, its commit arms the next callback */
@@ -585,7 +588,7 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
     if (!fg) {
         fg = w->fg = calloc(1, sizeof *fg);
         if (!fg) return NULL;
-        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots; fg->dpa = fg->dpb = -2; fg->c_idx = fg->pic_idx = -1; fg->spa = fg->spb = fg->sfence = -1;
+        fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots; fg->dpa = fg->dpb = -2; fg->c_idx = fg->pic_idx = -1; fg->spa = fg->spb = fg->sfence = -1; fg->due_c = -1;
         fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced, drawn ahead)\n", w->title, n);
     }
     if (fg->slots != slots) {
@@ -756,8 +759,8 @@ void fgwin_poll(struct window *w)
     if (fg->late && fg->nq && fg->q[0].ready) {
         long long now = fgc_mono_us(), T;
         double disp = fgc_next_display(fg, now, &T), per = fgc_period_us(fg);
-        if (fg->shown && disp - (double)(T - fg->q[0].idx) * per - (double)now < fgc_slack_us(per)) { fg->due_late++; if (fgc_debug()) fg->st_miss++; }  /* done too late: in the slack, or past its refresh */
-        if (fg->shown && T > fg->q[0].idx) fg->missed = fmin(1, fg->missed + FG_MISS_UP);  /* past its refresh (fgc_margin_us) */
+        if (fg->shown && disp - (double)(T - fg->q[0].idx) * per - (double)now < fgc_slack_us(fg, per)) { fg->due_late++; if (fgc_debug()) fg->st_miss++; }  /* done too late: in the slack, or past its refresh */
+        if (fg->shown && T > fg->q[0].idx) { fg->missed = fmin(1, fg->missed + FG_MISS_UP); fgc_calm(fg, now, 1); }  /* past its refresh (fgc_margin_us) */
         if (T < fg->q[0].idx) T = fg->q[0].idx;            /* late: shown at the next refresh, whatever its number */
         /* past its refresh, or one went by without a commit: the callback comes when we commit (hidden KWin, nothing else to show: 0.5-2 ms after it), so the time
          * since the last one is no refresh interval. Behind a GPU-bound game these agreed on the game's rate, and the pacing took a 60 Hz display for one of 24 Hz */
