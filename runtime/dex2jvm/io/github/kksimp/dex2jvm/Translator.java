@@ -985,7 +985,8 @@ public final class Translator {
             allTries = tries;
             if (ConstReadingElision.armed()) {
                 deadConstReadings = ConstReadingElision.plan(norm, types, tries,
-                        branchTargets(tries), elisionBarriers(), decoded);
+                        branchTargets(tries), elisionBarriers(), decoded,
+                        MethodSplitter.liveAfterConst(norm, types, tries, locals));
             }
 
             if (split != null) { runSplit(norm, tries); return; }
