@@ -10,6 +10,9 @@ PC: RTX 5060 Ti, hidden KWin, 1280x720 game (`tests/vm/framegen-load.py`, new; `
 - Tried, not taken: a longer margin (better in fgsim only), moving the timeline after late pictures (older pictures for nothing), other back-off rules, a high GPU priority for the shell (no gain on the RTX or an Adreno 732, branch `gpu-high`), the game's own frames while the GPU cannot keep up (no difference on the RTX, branch `ovl-fallback`).
 - Not measured: AMD, Intel, Adreno, a real game, a real screen.
 
+## 2026-12-24: the Java startup cache comes back after being removed
+- A create of one key's `.aot` removes the other keys' caches but left their `.log`, which counted as "tried": those never trained again, and each launch wrote a 105 MB recording nothing used (600 MB found on the Droidian phone). A log of a successful create no longer blocks training.
+
 ## 2026-12-24: choppy scrolling on Droidian (phoc)
 - The phone reports a 120 Hz mode but the panel shows 60 (phosh's own scrolling too), so apps drew off the screen's beat. The shell now notices it (16 callback intervals of 16.7 ms while the app draws faster, none near 8 ms) and tells the windows 60, from the next app start on; remembered until the reboot (vsync.c).
 - The frame callback comes from the app's buffer commits on every compositor, as Mir already did; a pending one is no longer thrown away after 16.6 ms.

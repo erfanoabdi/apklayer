@@ -1,6 +1,7 @@
 package apklayer.host;
 
 import java.lang.management.ManagementFactory;
+import java.nio.charset.StandardCharsets;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.file.DirectoryStream;
@@ -43,8 +44,14 @@ final class CdsDump {
         if (file == null || !file.endsWith(".aot") || !ManagementFactory.getRuntimeMXBean().getInputArguments().contains("-XX:AOTMode=record")) return;
         // one attempt per cache (its key: the runtime build and the JVM options): the log of an earlier key's create said "tried" for every later key, so after
         // a runtime update the cache was never made again and every spare recorded for nothing (2026-11-25: spares took 9 s to prepare, a cold start 5.3 s)
-        if (Files.exists(Path.of(file + ".log"))) return;
+        if (tried(Path.of(file + ".log"))) return;
         dump(Path.of(file), true);
+    }
+
+    /** A create that failed is not tried again. One that succeeded is: its cache is gone (another key's create removed it, or someone did). */
+    private static boolean tried(Path log) {
+        try { return Files.exists(log) && !new String(Files.readAllBytes(log), StandardCharsets.UTF_8).contains("AOTCache creation is complete"); }
+        catch (java.io.IOException e) { return true; }
     }
 
     private static void dump(Path file, boolean spare) {
