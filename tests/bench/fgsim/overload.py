@@ -69,7 +69,7 @@ def headers(inc):
 def run(job):
     exe, extra, var, seed, secs = job
     env = {k: v for k, v in os.environ.items() if not k.startswith(("SIM_", "APKLAYER_FRAMEGEN"))}
-    env.update(APKLAYER_FRAMEGEN_DEBUG="0", SIM_SEED=str(seed), SIM_SECS=str(secs), **dict(x.split("=", 1) for x in var.split() + extra))
+    env.update({"APKLAYER_FRAMEGEN_DEBUG": "0", "SIM_SEED": str(seed), "SIM_SECS": str(secs), **dict(x.split("=", 1) for x in var.split() + extra)})
     r = subprocess.run([exe], env=env, capture_output=True, text=True)
     m = re.search(r"holds ([\d.]+)/10s, jumps ([\d.]+)/10s, judder ([\d.]+), latency p50 ([\d.]+) ms p95 ([\d.]+)", r.stdout)
     g = re.search(r"game: ([\d.]+) fps, new pictures ([\d.]+)/s, unsteady ([\d.]+).* held although ready ([\d.]+)", r.stdout)
