@@ -276,6 +276,9 @@ public final class HubClient {
             request.writeString(pkg); request.writeStrongBinder(status == null ? null : status.getTarget().asBinder()); request.writeBoolean(now);
         }, reply -> null);
     }
+    void raiseApp(String pkg) {
+        HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.RAISE_APP, request -> request.writeString(pkg), reply -> null);
+    }
     void packageOp(String op, String pkg, android.content.pm.IPackageDataObserver observer) {
         HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.PACKAGE_OP, request -> {
             request.writeString(op); request.writeString(pkg); request.writeStrongBinder(observer == null ? null : observer.asBinder());

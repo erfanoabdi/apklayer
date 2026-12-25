@@ -10,6 +10,8 @@ import org.robolectric.shadows.ShadowActivity;
 public class ShadowHostActivity extends ShadowActivity {
     @RealObject private android.app.Activity real;
     String launchedFrom;
+    /** Another app whose window comes forward when this screen closes (ActivityTask). */
+    String returnsTo;
     /** ActivityClient answers nothing here (SearchResultTrampoline threw on the null). As ActivityClientController: a system app sees its launcher, others only
      *  themselves. shortcut: ActivityOptions.setShareIdentityEnabled is not carried, so a normal app never sees another one; carry it when an app needs that. */
     @Implementation protected String getLaunchedFromPackage() {

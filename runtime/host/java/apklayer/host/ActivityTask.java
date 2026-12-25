@@ -26,6 +26,8 @@ final class ActivityTask {
 
     /** The window's focus (AppHost's window state), which a started activity takes over. */
     private final BooleanSupplier windowActive;
+    /** The app the next screen returns to, handed on by a trampoline that closed in onCreate. */
+    private String returning;
     /** Until then an empty stack does not end the run (a launcher activity that finished itself, its real screen still to come). */
     long graceUntilMs;
 
@@ -188,6 +190,11 @@ final class ActivityTask {
         // included: an app forwards its intent (Settings' search result trampoline), and Android has no such extra
         String launcher = intent.getStringExtra(HubActivityClient.LAUNCHED_FROM);
         intent.removeExtra(HubActivityClient.LAUNCHED_FROM);
+        // another app's start without NEW_TASK is its own task's screen on Android, Back returning there: ours is in this window, so that app's is raised
+        // when the screen closes (Settings' search results). A trampoline passes it on to what it starts
+        String back = returning;
+        returning = null;
+        if (launcher != null && !launcher.equals(info.packageName) && (intent.getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK) == 0) back = launcher;
         // task rules: reuse an instance already on the stack, clear what is above it, or clear everything
         List<Class<?>> classes = task().stream().<Class<?>>map(a -> a == null ? null : a.getClass()).toList();
         if (LaunchRules.bringsForward(classes, cls, intent)) { System.out.println("[apklayer] brought forward " + cls.getName() + " depth=" + stack.size()); return; }
@@ -246,7 +253,7 @@ final class ActivityTask {
             Intent next = ((ShadowApplication) Shadow.extract(RuntimeEnvironment.getApplication())).getNextStartedActivity();  // what it started before (the intro screen)
             // resumed first: the next start pauses it again, and a second onPause threw (Settings' All apps page finishes into its Compose one)
             if (previous != null) previous.resume();
-            if (next != null) launchStarted(next);
+            if (next != null) { returning = back; launchStarted(next); }
             else if (previous == null) graceUntilMs = System.nanoTime() / 1_000_000 + 20000;  // a trampoline that starts the real screen from a coroutine (AnkiDroid's IntentHandler)
             return;
         }
@@ -260,6 +267,7 @@ final class ActivityTask {
             stopped.add(previous.get());
         }
         stack.push(c);
+        if (stack.size() > 1) ((ShadowHostActivity) Shadow.extract(c.get())).returnsTo = back;  // alone, its window closes with it
         // finish() and then startActivity() (an activity restarting itself): Android destroys the finished one once the new one is up
         for (ActivityController<? extends Activity> old : List.copyOf(stack))
             if (old != c && old.get().isFinishing()) { stack.remove(old); if (!stopped.remove(old.get())) old.stop(); old.destroy(); }
@@ -402,6 +410,8 @@ final class ActivityTask {
                 }
             }
             System.out.println("[apklayer] finished " + top.getClass().getName() + " depth=" + stack.size());
+            String returnsTo = ((ShadowHostActivity) Shadow.extract(top)).returnsTo;
+            if (returnsTo != null && HubActivityClient.enabled()) HubClient.current().raiseApp(returnsTo);
             if (!stack.isEmpty()) {
                 ActivityController<? extends Activity> c = stack.peek();
                 if (stopped.remove(c.get())) restart(c);
