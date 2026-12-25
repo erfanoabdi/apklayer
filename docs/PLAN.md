@@ -60,7 +60,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - 3DMark through its UI; frame generation in a real game, over 60 Hz, on GNOME and wlroots, on AMD and Intel.
 - Scaled single layer; fp16 filter speed on a phone.
 - videoview: assert which GPU ran.
-- NewPipe fullscreen player.
 - X23 recheck (codec list too); Lipstick with the new vsync source.
 - MacBook: 25 stale dbus sessions (owner's).
 - Input: real wheel, stylus; RTL and layouts; text-input-v3 and mouse capture on KWin, Phosh.
