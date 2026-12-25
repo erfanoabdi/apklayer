@@ -23,6 +23,9 @@
 #define FG_RATE_SLOW_MS 1000  /* ... after so long: a game that slowed down kept the finer stride for up to 8 s. At 0.14 and 500 ms uneven games changed stride more often (x2) */
 #define FG_EASE 0.5           /* a new frame time moves the timeline by at most this part of the time that passes (fgc_ease) */
 #define FG_SLACK_US 5000      /* a picture drawn after the callback is committed this long before the next one (fgc_slack_us) */
+#define FG_CALM_US 4000       /* ... and this long, plus twice the unevenness, while nothing comes late (fgc_calm) */
+#define FG_CALM_S 3           /* nothing late for so long first; after a picture drawn too late at the short slack twice as long each time, ... */
+#define FG_CALM_MAX_S 300     /* ... at most this (at once where the compositor took one a refresh later), and from the start once the short slack held for FG_RETRY_OK_MS */
 #define FG_MISS_UP 0.34       /* a picture drawn too late for its refresh adds this to fgwin.missed, a second takes FG_MISS_DOWN off: ... */
 #define FG_MISS_DOWN 0.08
 #define FG_MISS_LO 0.3        /* ... up to here the margin keeps the short slack (one miss now and then), ... */
@@ -30,6 +33,7 @@
 #define FG_LIGHT_LATE 10      /* more than so many of a hundred pictures of a second late, and FG_LIGHT_FREE_US passed: the cheap ones (fgc_light) */
 #define FG_LIGHT_FREE_US 3300 /* ... and back once a pair's first picture, the wait behind the game included, takes less than this, or a third of a refresh */
 #define FG_LIGHT_BOUND 1.5    /* ... but not when that wait is more than so many game frames */
+#define FG_LIGHT_MAX_S 240    /* the full ones are tried again after so long at the latest */
 #define FG_NEWEST_N 6         /* so many pairs in a row whose first picture waited for whole game frames (fgc_newest): the game's newest frame alone, ... */
 #define FG_NEWEST_FAR 2.5     /* ... or FG_NEWEST_FAR_N in a row that waited for so many game frames, however many pictures still come through: those are as old */
 #define FG_NEWEST_FAR_N 4
@@ -54,6 +58,7 @@ struct fgpic {
     long long idx, ms, us;    /* refresh; submitted (ms for the hung-GPU second, us for the GPU time without a timer) */
     int timed, watched;       /* its GPU time is asked for (one in FG_TIMED); its fence is in the main loop's epoll (watch) */
     int first;                /* the first picture of its pair: it carries the pair's motion estimate (its time from submit to done sets the margin) */
+    int of_own;               /* the GPU time read with it is the timed picture's before it: that was a cheap pair's first (fgwin.own_us) */
     double pos;               /* its place on the app's clock (between its pair's arrivals) */
     long long done, seen; double cost;  /* fgc_trace: its fence signalled, the main loop saw it, its GPU time (us; 0, -1: not known) */
 };
@@ -96,6 +101,8 @@ struct fgwin {
     int commits, newest_c[32]; /* new pictures committed; that count at each of the last pairs */
     double newest_us;         /* what those pictures wait, submitted to done, smoothed */
     double first_us;          /* a pair's first picture, submitted to done, smoothed; lat_us leaves out those over 50 ms */
+    double own_us; int own_n; /* of that, a cheap one's own GPU time (0: not known yet), smoothed; pairs since it was last measured */
+    int timed_own;            /* the last timed picture was such a one */
     int can_light;            /* it makes a difference on this GPU (framegen_set_light) */
     long long light_until, light_try; int light_s;  /* as back_until, back_try, back_s */
     double vs_us;             /* the display's clock: a refresh on the grid (0 = unknown) */
@@ -118,6 +125,9 @@ struct fgwin {
     int nz;
     int late;                 /* a refresh came before its picture was drawn: commit it when its fence signals (fgwin_poll) */
     double missed;            /* 0 to 1: how often a draw ended after its refresh lately (FG_MISS_UP): the margin grows with it (fgc_margin_us) */
+    int calm; long long calm_t; int calm_s;  /* the short slack is in use (fgc_calm); since when (us), or since when nothing was late; the wait before it (s) */
+    double cb_err;            /* mean |callback - grid| (us): how unevenly the compositor composes */
+    long long due_c;          /* the refresh the last new picture was committed for shortly before it (-1: none): its callback says whether it made it */
     int idled;                /* no new picture was due: cur was on screen and nothing newer here, or a still pair held (fgc_backoff) */
     int asleep, slept;        /* no commit until the next picture's refresh: the main loop's timeout wakes us (fgc_wake_us); how often (fgc_may_sleep) */
     long long wait_us;        /* the refresh needs a frame that is due before it: no commit until it is here, or until then (0: not waiting) */
@@ -152,7 +162,8 @@ double fgc_ease(const struct fgwin *fg, double disp);        /* added to the tim
 int fgc_rate_changed(struct fgwin *fg);                      /* a callback: 1 = the display runs at another rate now, the queue fits no more */
 int fgc_fast(struct fgwin *fg);                              /* after fgc_track: 1 while the game's own frames are as even as generated ones */
 double fgc_margin_us(struct fgwin *fg, double per);          /* once a refresh */
-double fgc_slack_us(double per);                             /* a commit is made at least so long before its refresh */
+double fgc_slack_us(const struct fgwin *fg, double per);     /* a commit is made at least so long before its refresh */
+void fgc_calm(struct fgwin *fg, long long now, int late);    /* a refresh; late: a picture came too late for its own (1: drawn too late, 2: the compositor took it a refresh later) */
 double fgc_draw_us(const struct fgwin *fg);                  /* what a pair's first picture takes at most, nearly always */
 int fgc_pick_stride(struct fgwin *fg, double r);             /* once a refresh */
 void fgc_backoff(struct fgwin *fg, double r);                /* once a step */

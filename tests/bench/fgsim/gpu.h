@@ -23,7 +23,7 @@ static double run_end = 1e18, run_from; static int last_own;
 static int g_on, g_sched, g_ring; static double g_gran, g_ms, g_sig, g_x, g_onms, g_every, g_cpu, g_cj, g_cap, g_secs, g_warm; static int g_kind, g_lim, g_flight, g_jobs;
 static double busy[2], g_ready, g_sub = 1e18, g_ct, g_slow; static int g_buf = -1, g_next;
 static struct { double ct; int buf; } g_out[GJ]; static int go_h, go_n;  /* drawn, on their way to the shell */
-static double waits[NF]; static int nwait; static double own_ms_last;
+static double waits[NF]; static int nwait;
 static long g_frames;
 static double gauss(void);
 static double env(const char *n, double d);

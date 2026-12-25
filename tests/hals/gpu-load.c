@@ -3,6 +3,7 @@
  *   gpu-load <rate> <share %> <draw ms> <seconds> [low]   passes of <draw ms> each. Under 100 %: a burst of the share of every 16.7 ms, as a game at 60 fps;
  *                                                        100 %: always two such frames queued. low: at the priority an app's own context has
  *   gpu-load probe <seconds> [low|high]                 the wait behind such a load: a tiny pass every 8 ms, "probe <priority> <median> <p95> <worst>" (ms, submit to done)
+ * FG_FLUSH=n: every n passes are a submission of their own (gpu-burn.h).
  * At most 45 s. Output: "priority <what the driver gave>", at the end "load <ms of work a second it got done> <a frame's time from submit to done: mean, worst, ms>" */
 #include "gpu-burn.h"
 
@@ -80,7 +81,7 @@ int main(int argc, char **argv)
             done++;
         }
         at[k] = now();
-        burn_draw(&b, (int)(ms * rate + 0.5), draws);
+        burn_pieces(&b, (int)(ms * rate + 0.5), draws);
         sync[k] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         glFlush();
         f++;
