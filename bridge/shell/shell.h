@@ -122,6 +122,7 @@ enum { MSG_HELLO = 1, MSG_WINDOW_CREATE, MSG_FRAME, MSG_WINDOW_DESTROY,
 #define MSG_PAD_DEVICE 119    /* shell -> app: {i32 dev, i32 added (0: removed, nothing follows), vendor, product, version, naxes, has rumble, {code, min, max, flat, value}[naxes]} utf8 name (gamepad.c) */
 #define MSG_PAD_EVENT 120     /* shell -> app: {i32 dev, {i32 evdev type, code, value}*}: EV_KEY, EV_ABS and SYN_REPORT of a gamepad, to the focused window's app */
 #define MSG_DROP 131          /* shell -> app: {i32 id, x, y px} + the body of 130: a drag and drop from the desktop was dropped on the window (clipboard.c) */
+#define MSG_DRAG 132          /* shell -> app: {i32 id, over, x, y px} utf8 mime type: a drag from the desktop is over the window (over 0: it left or dropped) */
 #define MSG_POINTER_CAPTURE 20 /* app -> shell: {own window id, on}: View.requestPointerCapture (pointerlock.c) */
 #define MSG_MOUSE 121         /* shell -> app: {id, MOUSE_*, a, b, x, y}: motion: a, b = captured deltas * 100; button: a = evdev code, b = pressed, x, y px */
 enum { MOUSE_MOTION = 0, MOUSE_BUTTON = 1, MOUSE_CAPTURE_LOST = 2 /* no capture on this compositor */ };

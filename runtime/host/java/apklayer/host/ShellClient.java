@@ -19,7 +19,7 @@ final class ShellClient {
     /** The title the display HAL gives its window (bridge/hals/graphics display, opened by the composer). */
     private static final byte[] DISPLAY_WINDOW = System.getProperty("apklayer.displaywindow", "apklayer").getBytes(StandardCharsets.UTF_8);
     private static final int INPUT = 101, CLOSE = 103, KEY = 105, SCROLL = 106, TABLET = 117,
-            CONFIGURE = 107, STATE = 108, CLIPBOARD = 109, CLIPBOARD_SET = 5, CLIPBOARD_RICH = 130, CLIPBOARD_SET_RICH = 60, DROP = 131, TEXT_INPUT = 6, IME = 110, TOUCH = 111,
+            CONFIGURE = 107, STATE = 108, CLIPBOARD = 109, CLIPBOARD_SET = 5, CLIPBOARD_RICH = 130, CLIPBOARD_SET_RICH = 60, DROP = 131, DRAG = 132, TEXT_INPUT = 6, IME = 110, TOUCH = 111,
             LAYOUT = 118, PAD_DEVICE = 119, PAD_EVENT = 120, PAD_RUMBLE = 19, DISPLAY = 112, VSYNC = 113, VSYNC_REQUEST = 7, DECOR_DARK = 13, WINDOW_MODE = 15, NAVBAR = 16, FULLSCREEN = 18;
     private static final int POINTER_CAPTURE = 20, MOUSE = 121;
     private static final int WINDOW_ID = 1;
@@ -31,6 +31,8 @@ final class ShellClient {
     /** A selection with HTML and/or an image (type 130): the text and the paths of the files the shell wrote (empty: absent). */
     record ClipRich(String text, String htmlPath, String imageMime, String imagePath, String textPath, String filesDir) {}
     private final ConcurrentLinkedQueue<ClipRich> clipboardRichIn = new ConcurrentLinkedQueue<>();
+    record Hover(boolean over, int x, int y, String mime) {}
+    private final ConcurrentLinkedQueue<Hover> hoverIn = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<Drop> dropIn = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<String> layoutIn = new ConcurrentLinkedQueue<>();
     private volatile boolean closed;
@@ -91,6 +93,10 @@ final class ShellClient {
 
     /** A drag and drop from the desktop: where (window pixels) and what. */
     record Drop(int x, int y, ClipRich clip) {}
+
+    Hover pollHover() {
+        return hoverIn.poll();
+    }
 
     Drop pollDrop() {
         return dropIn.poll();
@@ -317,6 +323,8 @@ final class ShellClient {
                             split + 1 <= len ? new String(raw, split + 1, len - split - 1, StandardCharsets.UTF_8) : ""});
                 } else if (type == CLIPBOARD) {
                     clipboardIn.add(new String(body.array(), 0, len, StandardCharsets.UTF_8));
+                } else if (type == DRAG && len >= 16) {
+                    hoverIn.add(new Hover(body.getInt(4) != 0, body.getInt(8), body.getInt(12), new String(body.array(), 16, len - 16, StandardCharsets.UTF_8)));
                 } else if (type == DROP && len >= 16) {
                     ClipRich clip = clipRich(body, 12, len);
                     if (clip != null) dropIn.add(new Drop(body.getInt(4), body.getInt(8), clip));

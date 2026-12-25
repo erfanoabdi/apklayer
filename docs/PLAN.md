@@ -25,7 +25,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Wanted: stop an instance when no app is running (#25; would end background notifications).
 - Droidian: with the screen off, the power saver freezes apklayer, so setup or an app install stalls until it wakes.
 - Droidian: no real sensors when sensorfwd does not answer (seen beside Waydroid's sensor service); apklayer uses the fake ones.
-- Drag and drop: no hover feedback, no app to desktop.
+- Drag and drop: no app to desktop.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
 - Native test `fault-chain` aborts on Debian 13 (x86_64).
 - Flaky tests: credentials, spare-race, native-surface.

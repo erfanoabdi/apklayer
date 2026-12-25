@@ -20,6 +20,7 @@ public class Main extends Activity {
         zone.setText("drop here");
         zone.setOnDragListener((v, e) -> {
             if (e.getAction() == DragEvent.ACTION_DRAG_STARTED) System.out.println("[hello-drop] started " + e.getClipDescription());
+            if (e.getAction() == DragEvent.ACTION_DRAG_LOCATION) System.out.println("[hello-drop] location " + (int) e.getX() + "," + (int) e.getY());
             if (e.getAction() == DragEvent.ACTION_DROP) log(e.getClipData());
             return true;
         });

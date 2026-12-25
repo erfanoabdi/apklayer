@@ -58,6 +58,7 @@ def drag(box, down, expect):
     instance.keys('drag:250,%d,750,%d' % (y0, 40 + int(960 * down)))
     until('the drag entering the app', lambda: log().count('dnd enter') > enters, 5)
     until('the app logging ' + expect, lambda: any(expect in l for l in seen[mark:]), 10)
+    return seen[mark:]
 
 
 try:
@@ -81,7 +82,9 @@ try:
     time.sleep(1)
     instance.keys('abs:500,500', 'click', 'combo:super+%d' % KEY_LEFT)  # a click on the source (centred, above the app) focuses it: the left half
     time.sleep(1.5)  # the tiling animation and the apps' resize
-    drag(0, 0.25, 'item 0 text=dragged text')
+    lines = drag(0, 0.25, 'item 0 text=dragged text')
+    assert sum('[hello-drop] location' in l for l in lines) > 1, 'no hover: the drop itself gives one location: %r' % lines
+    print('PASS desktop drag hovering -> DragEvent locations before the drop', flush=True)
     print('PASS desktop text -> OnDragListener', flush=True)
     drag(1, 0.25, 'len=70000 sha=' + hashlib.sha1(data.read_bytes()).hexdigest())
     print('PASS desktop file -> content Uri with the same bytes', flush=True)

@@ -37,7 +37,7 @@ static struct { int fd; struct source_clip *src; const char *data; size_t len, o
 
 /* The drag over one of our windows, until it leaves or drops (then the offer is incoming.offer). shortcut: a source that never writes keeps selection
  * updates waiting until the next drag; a timeout if that is ever seen */
-static struct { struct wl_data_offer *offer; struct window *w; int x, y; } drag;
+static struct { struct wl_data_offer *offer; struct window *w; int x, y, over; const char *mime; } drag;
 
 struct offer_info { const char *text; char *html, *image; int uris; };  /* user data of every wl_data_offer: what it offers (the mime names to ask for) */
 
@@ -340,15 +340,31 @@ static void dd_selection(void *d, struct wl_data_device *dev, struct wl_data_off
     if (o && keyboard_focus) clipboard_push(keyboard_focus);
 }
 
+static void drag_send(int over)  /* hover feedback: the app's DragEvent STARTED / LOCATION / ENDED while the pointer is over its window */
+{
+    if ((!over && !drag.over) || !drag.w || !drag.w->client) return;
+    drag.over = over;
+    char body[16 + 256];
+    int32_t head[4] = { W_ID(drag.w), over, drag.x, drag.y };
+    size_t n = strnlen(drag.mime ? drag.mime : "", sizeof body - 16);
+    memcpy(body, head, 16);
+    if (n) memcpy(body + 16, drag.mime, n);
+    send_bytes(W_TARGET(drag.w), MSG_DRAG, body, 16 + n);
+}
 static void drag_over(wl_fixed_t x, wl_fixed_t y)  /* as send_input: the app's pixels */
 {
     int a = wl_fixed_to_int(x), b = wl_fixed_to_int(y);
     window_to_app(drag.w, &a, &b);
-    drag.x = window_px(drag.w, a);
-    drag.y = window_px(drag.w, b);
+    b = window_px(drag.w, b);
+    a = window_px(drag.w, a);
+    if (drag.over && a == drag.x && b == drag.y) return;
+    drag.x = a;
+    drag.y = b;
+    drag_send(1);
 }
 static void drag_end(void)
 {
+    drag_send(0);
     if (drag.offer) { offer_free(drag.offer); wl_data_offer_destroy(drag.offer); }
     drag.offer = NULL;
 }
@@ -359,6 +375,7 @@ static void dd_enter(void *d, struct wl_data_device *dev, uint32_t serial, struc
     drag_end();
     if (incoming.drop) cancel_read();  /* the last drop's source never finished writing */
     drag.offer = o;
+    drag.over = 0;
     drag.w = s ? window_for_surface(s) : NULL;
     if (!o) return;
     struct offer_info *info = wl_data_offer_get_user_data(o);
@@ -369,6 +386,7 @@ static void dd_enter(void *d, struct wl_data_device *dev, uint32_t serial, struc
         uint32_t act = mime ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY : WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
         wl_data_offer_set_actions(o, act, act);
     }
+    drag.mime = mime;
     if (!mime) drag.w = NULL;
     else drag_over(x, y);
     if (debug_input) fprintf(stderr, "[shell] dnd enter %s\n", mime ? mime : "refused");
@@ -380,6 +398,7 @@ static void dd_drop(void *d, struct wl_data_device *dev)
 {
     (void)d; (void)dev;
     if (!drag.offer || !drag.w || !drag.w->client) return;  /* leave destroys the offer */
+    drag_send(0);  /* the drop is its own sequence, sent once the data is read */
     cancel_read();
     drop_files();
     incoming.offer = drag.offer;
