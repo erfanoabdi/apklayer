@@ -37,7 +37,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Flaky tests: autofill, credentials, spare-race, native-surface.
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
-- UT: `apklayer stop` leaves always-on dead until next login.
 - Video encoding is software only.
 - Old AOT configuration files stay in the cache; two builds delete each other's cache.
 - AIDA64 aborts at render scale 200 (NVIDIA PC).

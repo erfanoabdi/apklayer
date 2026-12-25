@@ -7,6 +7,8 @@ namespace apklayer {
 
 // the instance's marker file exists: its hub never exits when idle (HubDirectory.alwaysOn reads the same file)
 bool autostartOn(const Instance& instance);
+// always on with no hub up (after `apklayer stop`): start its unit again; true when the unit's hub is coming
+bool startAutostartUnit(const Instance& instance);
 // <id> [on [--no-start]|off]: no state prints on|off; on writes the marker and the unit and enables it (--no-start: not now, only at login),
 // off removes the marker and disables the unit
 int autostartCommand(const Layout& layout, const std::vector<std::string>& args);

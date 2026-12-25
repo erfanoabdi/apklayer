@@ -1,6 +1,7 @@
 #include "run.h"
 #include "adb.h"
 #include "apps.h"
+#include "autostart.h"
 
 #include "config.h"
 #include "game_memory.h"
@@ -243,7 +244,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
         own.push_back("-Dapklayer.applog=" + appLogPath(inst, process.empty() ? package : process));
     }
     int game = mode == RunMode::App && isGame(l, package) ? holdGame(inst) : -1;  // before the hub, whose start asks for a spare
-    if (mode == RunMode::App) {
+    if (mode == RunMode::App && !startAutostartUnit(inst)) {
         // the hub's JVM boots alongside the app's instead of after its Application.onCreate (HubStartup then finds it); an `apklayer hub` that finds
         // hub.lock taken (the hub is up) returns at once
         Spawn hub;

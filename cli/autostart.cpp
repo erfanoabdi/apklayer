@@ -3,6 +3,8 @@
 #include "stack.h"
 
 #include <cstdio>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 namespace apklayer {
@@ -58,6 +60,15 @@ int systemctl(std::vector<std::string> args) {
 }  // namespace
 
 bool autostartOn(const Instance& inst) { return exists(join(inst.stateDir, "autostart")); }
+
+bool startAutostartUnit(const Instance& inst) {
+    if (!autostartOn(inst)) return false;
+    int lock = open(join(inst.stateDir, "hub.lock").c_str(), O_RDWR | O_CLOEXEC);
+    bool down = lock < 0 || flock(lock, LOCK_EX | LOCK_NB) == 0;  // free: no hub (`apklayer stop` ended the unit too)
+    if (lock >= 0) close(lock);
+    // without it the hub would run outside the unit until the next login: not restarted after a crash
+    return down && systemctl({"start", unitName(inst.id)}) == 0;
+}
 
 void refreshAutostart(const Layout& l) {
     // a unit of an earlier install whose CLI is gone (the deb replaced by the click) is written again, as refreshDesktops does for launchers;
