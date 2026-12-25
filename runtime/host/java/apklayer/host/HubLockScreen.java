@@ -115,7 +115,8 @@ final class HubLockScreen {
 
     private static boolean ask(String pkg, String heading, String ask, long challenge) {
         for (int attempt = 0; attempt < TRIES; attempt++) {
-            String typed = HubInstallDialog.askSecret(heading, attempt == 0 ? ask : "Wrong password. Try again.", "Confirm", "Cancel");
+            String body = attempt == 0 ? ask : "Wrong password. Try again.";
+            String typed = HubInstallDialog.forApp(pkg, () -> HubInstallDialog.askSecret(heading, body, "Confirm", "Cancel"));
             if (typed == null) { System.out.println("[apklayer-hub] credential confirmation of " + pkg + ": cancelled"); return false; }
             if (!HubDesktopPassword.check(typed)) { System.out.println("[apklayer-hub] credential confirmation of " + pkg + ": wrong password"); continue; }
             boolean verified = verify(challenge);

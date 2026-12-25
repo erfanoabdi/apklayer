@@ -364,7 +364,7 @@ final class HubAccounts extends IAccountManager.Stub {
             if (!store.has(account)) { error(response, AccountManager.ERROR_CODE_BAD_ARGUMENTS, "no account " + account.name + " of type " + account.type); return; }
             String label = HubInstaller.labelOf(caller.name(), caller.name());
             Thread ask = new Thread(() -> {  // the person's answer takes its time: never on a binder thread of the hub
-                if (!HubInstallDialog.ask("Allow " + label + " to use your account?", label + " (" + caller.name() + ") asks for access to " + account.name + " (" + account.type + ").", "Allow", "Deny")) {
+                if (!HubInstallDialog.forApp(caller.name(), () -> HubInstallDialog.ask("Allow " + label + " to use your account?", label + " (" + caller.name() + ") asks for access to " + account.name + " (" + account.type + ").", "Allow", "Deny"))) {
                     error(response, AccountManager.ERROR_CODE_CANCELED, "canceled");
                     return;
                 }

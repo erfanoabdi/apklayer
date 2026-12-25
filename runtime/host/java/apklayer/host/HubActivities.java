@@ -64,7 +64,7 @@ final class HubActivities {
         HubHostSettings settings = directory.hostSettings;
         if (settings == null || !settings.blocking() || caller.name().equals("android") || (info.metaData != null && info.metaData.getBoolean("distractionOptimized"))) return false;
         System.out.println("[apklayer-hub] driving: " + caller.name() + " cannot start " + info.packageName + "/" + info.name);
-        Thread dialog = new Thread(() -> HubInstallDialog.ask("Not available while driving", "This screen is not designed for use while driving.", "OK", "Close"), "hub-driving-block");
+        Thread dialog = new Thread(() -> HubInstallDialog.forApp(caller.name(), () -> HubInstallDialog.ask("Not available while driving", "This screen is not designed for use while driving.", "OK", "Close")), "hub-driving-block");
         dialog.setDaemon(true);
         dialog.start();
         return true;

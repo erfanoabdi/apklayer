@@ -27,7 +27,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Droidian: no real sensors when sensorfwd does not answer (seen beside Waydroid's sensor service); apklayer uses the fake ones.
 - Drag and drop: no hover feedback, no app to desktop.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
-- Hub dialogs without a requesting package guess their owner.
 - First start: Settings' main thread sometimes blocks for over 5 s.
 - Sandbox: Settings shows 0 for another app's data and cache sizes.
 - Shell HELLO not verified: a client can name any package.

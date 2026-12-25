@@ -123,7 +123,7 @@ final class HubUsbAccessory {
         if (!ask || current == null) return false;
         String label = HubInstaller.labelOf(pkg, pkg);
         boolean yes;
-        try { yes = dialogs.submit(() -> HubInstallDialog.ask("Allow " + label + " to access the USB accessory " + current[1] + "?", "The app gets the car's USB connection until it is unplugged.", "Allow", "Deny")).get(); }
+        try { yes = dialogs.submit(() -> HubInstallDialog.forApp(pkg, () -> HubInstallDialog.ask("Allow " + label + " to access the USB accessory " + current[1] + "?", "The app gets the car's USB connection until it is unplugged.", "Allow", "Deny"))).get(); }
         catch (Exception interrupted) { return false; }
         if (yes && current != null) grants.add(pkg);
         System.out.println("[apklayer-hub] usb: " + pkg + (yes ? " may use " : " may not use ") + "the accessory");
@@ -179,7 +179,7 @@ final class HubUsbAccessory {
         String[] pick;
         if (found.size() == 1) {
             String label = HubInstaller.labelOf(found.get(0)[0], found.get(0)[0]);
-            pick = HubInstallDialog.ask("Open " + label + " to handle " + accessory.getModel() + "?", "The app gets the car's USB connection.", "OK", "Cancel") ? found.get(0) : null;
+            pick = HubInstallDialog.forApp(found.get(0)[0], () -> HubInstallDialog.ask("Open " + label + " to handle " + accessory.getModel() + "?", "The app gets the car's USB connection.", "OK", "Cancel")) ? found.get(0) : null;
         } else {
             String[] labels = found.stream().map(f -> HubInstaller.labelOf(f[0], f[0])).toArray(String[]::new);
             int[] picked = {0};

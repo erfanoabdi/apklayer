@@ -161,7 +161,7 @@ static int dialog_candidate(const struct window *candidate, const char *app)
 {
     if (!candidate || !candidate->client || !candidate->toplevel ||
         !strcmp(candidate->client->pkg, "apklayer.installer")) return 0;
-    if (!*app) return 1;  /* legacy or unscoped dialog */
+    if (!*app) return 0;  /* a question about no app (which one takes a USB device): a window of its own, not the first app's */
     if (candidate->proxy) return !strcmp(app, candidate->proxy->pkg);
     const char *pkg = appinfo_package(candidate->title);
     return !strcmp(app, pkg == candidate->title ? candidate->client->pkg : pkg);

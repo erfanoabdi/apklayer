@@ -98,10 +98,10 @@ final class HubBluetooth {
             asking.put(address.toUpperCase(), question);
             java.util.concurrent.CompletableFuture<?> died = ProcessHandle.of(caller.pid()).map(p -> p.onExit().thenRun(() -> HubInstallDialog.dismiss(asker))).orElse(null);
             try { return switch (variant) {
-                case 0, 1 -> HubInstallDialog.askSecret("Pair with " + device + "?", variant == 1 ? "Type the 6-digit passkey shown on " + device + "."
-                        : "Type the PIN of " + device + " (often 0000 or 1234).", "Pair", "Cancel");
-                case 2 -> HubInstallDialog.ask("Pair with " + device + "?", "Pair only if " + device + " shows the passkey " + key + ".", "Pair", "Cancel") ? "yes" : null;
-                case 4, 5 -> { HubInstallDialog.ask("Pair with " + device, "Type " + key + " on " + device + ", then press Enter there.", "OK", "Cancel"); yield null; }
+                case 0, 1 -> HubInstallDialog.forApp(caller.name(), () -> HubInstallDialog.askSecret("Pair with " + device + "?", variant == 1 ? "Type the 6-digit passkey shown on " + device + "."
+                        : "Type the PIN of " + device + " (often 0000 or 1234).", "Pair", "Cancel"));
+                case 2 -> HubInstallDialog.forApp(caller.name(), () -> HubInstallDialog.ask("Pair with " + device + "?", "Pair only if " + device + " shows the passkey " + key + ".", "Pair", "Cancel")) ? "yes" : null;
+                case 4, 5 -> { HubInstallDialog.forApp(caller.name(), () -> HubInstallDialog.ask("Pair with " + device, "Type " + key + " on " + device + ", then press Enter there.", "OK", "Cancel")); yield null; }
                 default -> throw new IllegalArgumentException("Bad pairing variant " + variant);
             }; } finally {
                 asking.remove(address.toUpperCase(), question);
