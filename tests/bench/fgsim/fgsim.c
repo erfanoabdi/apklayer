@@ -82,7 +82,8 @@ static double buf_ct[16];
 static double buf_pos[16], slot_pos[64], pend_pos, shown_pos, still_p;  /* SIM_STILL: the content moves for that many seconds, then stands still as long, and so on; its place */
 static double pos_of(double ct) { double p = still_p * 1e6, k; if (p <= 0) return ct; k = floor(ct / (2 * p)); return k * p + fmin(ct - k * 2 * p, p); }
 static double gpu_free, first_ms, other_ms, copy_ms, still_diff; static long n_probe;
-static double light_x; static int lit;  /* SIM_LIGHT: the hybrid's cheap pictures cost so much of the others (0: no hybrid) */
+static double light_x; static int lit; static double obj_ms; static int no_obj;  /* SIM_LIGHT: the hybrid's cheap pictures cost so much of the others (0: no hybrid) */
+/* SIM_OBJ: ms of each full picture for the search for small objects, left out while busy */
 static double load = 1, load_at, load_s; static long fail_at, fails;  /* SIM_LOAD, SIM_LOAD_AT, SIM_LOAD_S; SIM_FAIL, SIM_FAILS */
 static int plain_next = -1, plain_on = -1;  /* the app buffer attached as it is: free again when another picture is on screen */
 static int last_a = -9, last_b = -9;
@@ -102,6 +103,7 @@ static int draw(int a, int b, float t, int *slot, int *fresh, int *fence)
     int copy = a == b, first = !copy && !(a == last_a && b == last_b); if (!copy) { last_a = a; last_b = b; }  /* one frame alone: no motion estimated */
     double ms = copy ? copy_ms : first ? first_ms : other_ms, start = fmax(vt, gpu_free);
     if (vt >= 1e6 + load_at * 1e6 && vt < 1e6 + (load_at + load_s) * 1e6) ms *= load;
+    if (!lit && !copy && !no_obj) ms += obj_ms;
     if (lit && !copy) ms *= light_x;
     if (!g_on) gpu_free = start + 1000 * ms;
     nd++; npairs += first; ncopies += copy; gpu_ms += ms; slot_ms[s] = ms; slot_new[s] = 1;
@@ -123,7 +125,7 @@ int framegen_still_async(struct sharpen *s, int a, int b, int slots, int *fence)
 double framegen_still_take(struct sharpen *s) { (void)s; return still_diff; }
 int framegen_trace_ends(struct sharpen *s, long long *submitted, long long *ended) { (void)s; (void)submitted; (void)ended; return 0; }
 void framegen_set_timed(struct sharpen *s, int on) { (void)s; timed_on = on; }
-void framegen_set_window_only(struct sharpen *s, int on) { (void)s; (void)on; }
+void framegen_set_window_only(struct sharpen *s, int on) { (void)s; no_obj = on; }
 int framegen_set_light(struct sharpen *s, int on) { (void)s; lit = on && light_x > 0; return light_x > 0; }
 double framegen_gpu_us(struct sharpen *s) { (void)s; double us = timed_us; timed_us = -1; return us; }
 void sharpen_render_done(struct sharpen *s) { (void)s; }
@@ -174,7 +176,7 @@ int main(void)
     double hz = env("SIM_HZ", 120), per = 1e6 / hz, secs = env("SIM_SECS", 120);
     hz_mhz = (int)(env("SIM_SAYS", hz) * 1000);
     first_ms = env("SIM_FIRST", 4); other_ms = env("SIM_OTHER", 0.8); copy_ms = env("SIM_COPY", 0.3);
-    light_x = env("SIM_LIGHT", 0); load = env("SIM_LOAD", 1); load_at = env("SIM_LOAD_AT", 4); load_s = env("SIM_LOAD_S", 4); fail_at = (long)env("SIM_FAIL", 0); fails = (long)env("SIM_FAILS", 1);
+    light_x = env("SIM_LIGHT", 0); obj_ms = env("SIM_OBJ", 0); load = env("SIM_LOAD", 1); load_at = env("SIM_LOAD_AT", 4); load_s = env("SIM_LOAD_S", 4); fail_at = (long)env("SIM_FAIL", 0); fails = (long)env("SIM_FAILS", 1);
     pass_ms = env("SIM_PASS", 0);
     const char *mode = getenv("SIM_MODE") ? getenv("SIM_MODE") : "combat";
     static struct window win; strcpy(win.title, "sim"); win.configured = 1; win.surface = (struct wl_surface *)&surf_dummy; win.w = 1280; win.h = 720; win.plain_buf = -1;
@@ -195,7 +197,7 @@ int main(void)
     double alt = env("SIM_ALT", 0) * 1e6;  /* SIM_FPS2 for so long after SIM_FPS for as long, in turn */
     double b_c = -1, b_arr = 0, b_max = 0; long nburst = 0, nslow = 0;  /* the last burst's last frame until it is on screen */
     #define BURST_END() do { double d = (vt - b_arr) / 1000; nburst++; nslow += d > 100; b_max = fmax(b_max, d); b_c = -1; } while (0)
-    long nrefr_l = 0, nlight = 0; int nlsw = 0, was_light = 0;  /* SIM_LIGHT: refreshes with the cheap pictures on */
+    long nrefr_l = 0, nlight = 0, nbusy = 0; int nlsw = 0, was_light = 0;  /* SIM_LIGHT: refreshes with the cheap pictures on */
     int nback = 0, was_back = 0, nfast = 0, was_fast = 0;
     vt = 1e6;
     #define NEWFRAME() do { double dt; \
@@ -256,7 +258,7 @@ int main(void)
         } else if (t == next_vs) {
             grid += per; next_vs = grid;
             if (cj > 0) { cjn = 0.5 * cjn + 0.87 * cj * gauss(); next_vs = fmax(vt + 0.05 * per, grid + fmax(-0.9 * per, fmin(0.9 * per, cjn))); }
-            if (win.fg) { nrefr_l++; nlight += win.fg->light; nlsw += win.fg->light != was_light; was_light = win.fg->light; }
+            if (win.fg) { nrefr_l++; nlight += win.fg->light; nbusy += win.fg->light || win.fg->busy; nlsw += win.fg->light != was_light; was_light = win.fg->light; }
             if (pj > 0 && vt >= next_pj) { grid += per / 2; next_vs += per / 2; next_pj += pj; }  /* the display's phase jumps */
             /* held although ready: a picture due by this refresh was drawn a ms before it, and an older one is on screen */
             if (win.fg && vt > 3e6 && win.fg->vs_us > 0) for (int i = 0; i < win.fg->nq; i++) {
@@ -333,7 +335,7 @@ int main(void)
                (busy[0] + busy[1]) / secs / 1e4, busy[1] / secs / 1e4, nwait ? waits[nwait / 2] / 1000 : 0, nwait ? waits[nwait * 95 / 100] / 1000 : 0,
                nready * 10 / secs, win.fg ? fgc_period_us(win.fg) / 1000 : 0);
     }
-    if (light_x > 0 && nrefr_l) printf("  cheap %.1f %% of the time (%d switches, last %s)\n", nlight * 100.0 / nrefr_l, nlsw, was_light ? "on" : "off");
+    if (light_x > 0 && nrefr_l) printf("  cheap %.1f %% of the time (%d switches, last %s), no search for small objects %.1f %%\n", nlight * 100.0 / nrefr_l, nlsw, was_light ? "on" : "off", nbusy * 100.0 / nrefr_l);
     for (int i = 0; i < nphs; i++) {
         ph = &phs[i];
         printf("  %5.1f fps on %3.0f Hz: stride settled after %4.0f ms (at most %.0f), %.1f changes a phase;", ph->fps, ph->hz, ph->settle / ph->n, ph->settle_max, (double)ph->changes / ph->n);

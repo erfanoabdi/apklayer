@@ -32,6 +32,7 @@
 #define FG_MISS_HI 0.8        /* ... from here on a whole refresh (three misses within a few seconds, or lasting ones every 4 s) */
 #define FG_LIGHT_LATE 10      /* more than so many of a hundred pictures of a second late, and FG_LIGHT_FREE_US passed: the cheap ones (fgc_light) */
 #define FG_LIGHT_FREE_US 3300 /* ... and back once a pair's first picture, the wait behind the game included, takes less than this, or a third of a refresh */
+#define FG_LIGHT_OWN 1.5      /* ... and that is so many times its own GPU time: it waits, and is not just dear (a slow GPU) */
 #define FG_LIGHT_BOUND 1.5    /* ... but not when that wait is more than so many game frames */
 #define FG_LIGHT_MAX_S 240    /* the full ones are tried again after so long at the latest */
 #define FG_NEWEST_N 6         /* so many pairs in a row whose first picture waited for whole game frames (fgc_newest): the game's newest frame alone, ... */
@@ -58,7 +59,7 @@ struct fgpic {
     long long idx, ms, us;    /* refresh; submitted (ms for the hung-GPU second, us for the GPU time without a timer) */
     int timed, watched;       /* its GPU time is asked for (one in FG_TIMED); its fence is in the main loop's epoll (watch) */
     int first;                /* the first picture of its pair: it carries the pair's motion estimate (its time from submit to done sets the margin) */
-    int of_own;               /* the GPU time read with it is the timed picture's before it: that was a cheap pair's first (fgwin.own_us) */
+    int of_own;               /* the GPU time read with it is the timed picture's before it: that was a full (1) or cheap (2) pair's first (fgwin.own_us) */
     double pos;               /* its place on the app's clock (between its pair's arrivals) */
     long long done, seen; double cost;  /* fgc_trace: its fence signalled, the main loop saw it, its GPU time (us; 0, -1: not known) */
 };
@@ -93,7 +94,7 @@ struct fgwin {
     int stride_far, stride_slow;  /* how many refreshes in a row the frame time was far below it, far above it */
     int stride_b, stride_new; /* the multiplier's stride, and how many refreshes in a row another one was asked for (fgc_pick_stride) */
     int back;                 /* the back-off: at least this many refreshes a picture (0, 1: none), while the GPU cannot draw them in time (fgc_backoff) */
-    int due, due_late;        /* refreshes a picture was due for in this window, and those whose picture was late or never came */
+    int due, due_late, due_miss;  /* refreshes a picture was due for in this window, those whose picture was late or never came, and those that went by without it */
     long long due_ms, back_until, back_try; int back_s;  /* the window's start; when to try a finer stride, the last such try (ms); the wait before the next (s) */
     int light, light_pair;    /* the pictures are the hybrid's cheap half (fgc_light); the same for the pair being drawn: a pair is of one kind */
     int busy, busy_pair;      /* a pair's first picture waits for the GPU: no search for small objects (fgc_light); the same for the pair being drawn */
@@ -101,7 +102,7 @@ struct fgwin {
     int commits, newest_c[32]; /* new pictures committed; that count at each of the last pairs */
     double newest_us;         /* what those pictures wait, submitted to done, smoothed */
     double first_us;          /* a pair's first picture, submitted to done, smoothed; lat_us leaves out those over 50 ms */
-    double own_us; int own_n; /* of that, a cheap one's own GPU time (0: not known yet), smoothed; pairs since it was last measured */
+    double own_us; int own_n; /* of that, its own GPU time (0: not known yet; a full one's only while first_us is over fgc_room_us), smoothed; pairs since it was last measured */
     int timed_own;            /* the last timed picture was such a one */
     int can_light;            /* it makes a difference on this GPU (framegen_set_light) */
     long long light_until, light_try; int light_s;  /* as back_until, back_try, back_s */
@@ -171,6 +172,7 @@ double fgc_next_display(struct fgwin *fg, long long now, long long *idx);
 void fgc_gpu_measure(struct fgwin *fg, double us);
 void fgc_stats_motion(struct fgwin *fg, double pos, long long idx);  /* a commit: its picture's place on the app's clock, its refresh */
 void fgc_lat_measure(struct fgwin *fg, double us);
+double fgc_room_us(struct fgwin *fg);                        /* a pair's first picture done sooner than this: the GPU has room */
 void fgc_newest(struct fgwin *fg, double us, int first);            /* a pair's first picture, submit to done */
 int fgc_may_sleep(struct fgwin *fg);                         /* the refreshes before the next picture's may go without a commit */
 long long fgc_wake_us(struct fgwin *fg);                     /* then: when to commit it */
