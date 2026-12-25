@@ -23,7 +23,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Ubuntu Touch: apklayer's window can stay frozen after switching away during setup, until Lomiri restarts (#18).
 - Wanted: stop an instance when no app is running (#25; would end background notifications).
 - A screen another app opens keeps its own window: Back does not return to the caller (Settings search results).
-- Converting a large app takes ~4 GB of memory (WhatsApp); the Droidian phone stopped responding doing it.
 - Droidian: with the screen off, the power saver freezes apklayer, so setup or an app install stalls until it wakes.
 - Droidian: no real sensors when sensorfwd does not answer (seen beside Waydroid's sensor service); apklayer uses the fake ones.
 - Drag and drop: no hover feedback, no app to desktop.
