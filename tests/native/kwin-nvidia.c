@@ -67,7 +67,8 @@ static __eglMustCastToProperFunctionPointerType EGLAPIENTRY get_proc(const char 
     return (__eglMustCastToProperFunctionPointerType)import;
 }
 
-/* APKLAYER_TEST_HZ=<n>: the virtual output runs at n Hz; KWin 6.3's is fixed at 60 (VirtualOutput's mode and render loop, both called through the PLT) */
+/* APKLAYER_TEST_HZ=<n>: the virtual output runs at n Hz; KWin's is fixed at 60 (VirtualOutput's mode and render loop, both called through the PLT).
+ * KWin 6.8 makes the mode from an OutputModeline, and its new VsyncSource takes the rate from there: with the render loop's rate alone the output stayed at 60 */
 static int test_mhz(int mhz) { const char *v = getenv("APKLAYER_TEST_HZ"); return v && atoi(v) > 0 ? atoi(v) * 1000 : mhz; }
 void _ZN4KWin10RenderLoop14setRefreshRateEi(void *loop, int mhz)
 {
@@ -83,6 +84,8 @@ void _ZN4KWin10RenderLoop14setRefreshRateEi(void *loop, int mhz)
 }
 OUTPUT_MODE(_ZN4KWin10OutputModeC1ERK5QSizej6QFlagsINS0_4FlagEE)
 OUTPUT_MODE(_ZN4KWin10OutputModeC2ERK5QSizej6QFlagsINS0_4FlagEE)
+OUTPUT_MODE(_ZN4KWin14OutputModelineC1ERK5QSizej6QFlagsINS0_4FlagEE)
+OUTPUT_MODE(_ZN4KWin14OutputModelineC2ERK5QSizej6QFlagsINS0_4FlagEE)
 
 __attribute__((constructor)) static void hook(void)
 {
