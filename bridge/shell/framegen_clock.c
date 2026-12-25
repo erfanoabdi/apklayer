@@ -421,18 +421,22 @@ static int fgc_light(struct fgwin *fg, long long t, int n, int late)
 
 /* the GPU cannot draw the pictures in time (over 30 % of a second's were late or never came): drawing them all anyway kept it full, the game waited behind them and every
  * picture came late (fgsim, 30 fps on 180 Hz, 10 ms a pair's first picture and 5.5 the others: 207 holds a 10 s, 42 ms more latency). So a picture every refresh more,
- * evenly spaced, down to two a frame. Tried finer again after 10 s, twice as long each time that fails within 3 s (at most 60 s). It goes by the refreshes
+ * evenly spaced, down to two a frame. Also with fewer missed, once they come in runs of two and more (a compositor that waits for the GPU skips so: 24 fps on 144 Hz, 112
+ * pictures a second in steps of 1, 1, 1 and 3 refreshes, off an even motion by more than 72 a second in steps of 2). Tried finer again after 10 s, twice as long each time that fails within 3 s (at most 60 s). It goes by the refreshes
  * missed, not by GPU times (those of a fence hold the wait behind the game), and it neither pauses nor changes the pictures. */
 void fgc_backoff(struct fgwin *fg, double r)
 {
     long long t = now_ms();
-    if (!fg->due_ms || t - fg->due_ms > 3 * FG_LATE_WIN_MS) { fg->due_ms = t; fg->due = fg->due_late = 0; return; }  /* the first, or after a gap */
+    if (!fg->due_ms || t - fg->due_ms > 3 * FG_LATE_WIN_MS) { fg->due_ms = t; fg->due = fg->due_late = 0; fg->due_2 = fg->due_3 = 0; return; }  /* the first, or after a gap */
     if (t - fg->due_ms < FG_LATE_WIN_MS) return;
     int n = fg->due, late = fg->due_late;
-    fg->due_ms = t; fg->due = fg->due_late = 0;
+    /* how far a picture that stays up lies off an even motion, squared (1/12 for one every stride, in strides) */
+    const double off = n > 0 ? fg->due_3 / 3 / n - pow(fg->due_2 / 2 / n, 2) : 0, k = fg->stride_k > 0 ? fg->stride_k : 1;
+    const int uneven = off > FG_UNEVEN * pow((k + 1) / k, 2) / 12;
+    fg->due_ms = t; fg->due = fg->due_late = 0; fg->due_2 = fg->due_3 = 0;
     if (n < 15 || fgc_light(fg, t, n, late)) return;
     int was = fg->back;
-    if (late * 10 > n * 3) {
+    if (late * 10 > n * 3 || uneven) {
         if (fg->stride_k + 1 > r / 2 + 0.1) { if (fg->back) fg->back_until = t + fg->back_s * 1000LL; return; }  /* two pictures a frame already */
         fg->back_s = fg->back_try && t - fg->back_try < 3000 ? (fg->back_s * 2 > 60 ? 60 : fg->back_s * 2) : fg->back_s && fg->back > 1 ? fg->back_s : 10;
         fg->back = fg->stride_k + 1;

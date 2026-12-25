@@ -17,6 +17,7 @@
 #define FG_RETRY_OK_MS 60000  /* ... and from the start once it ran for so long */
 #define FG_STRAY 8            /* callbacks in a row off the refresh grid before it starts anew */
 #define FG_LATE_WIN_MS 1000   /* the back-off looks at the pictures of so long at a time (fgc_backoff) */
+#define FG_UNEVEN 1.2          /* the pictures are more uneven than so many times what one every refresh more would be: fewer (fgc_backoff) */
 #define FG_RATE_MS 2000       /* the frame time the stride is picked from is smoothed over so long */
 #define FG_RATE_DIP 0.14      /* ... but follows at once a frame time shorter by more than this, and ... */
 #define FG_RATE_SLOW 0.2      /* ... one longer by more than this */
@@ -94,6 +95,7 @@ struct fgwin {
     int stride_b, stride_new; /* the multiplier's stride, and how many refreshes in a row another one was asked for (fgc_pick_stride) */
     int back;                 /* the back-off: at least this many refreshes a picture (0, 1: none), while the GPU cannot draw them in time (fgc_backoff) */
     int due, due_late;        /* refreshes a picture was due for in this window, and those whose picture was late or never came */
+    double due_2, due_3;      /* the same gaps between pictures, each at most 4 (one hitch is no pattern), squared and cubed: how uneven they are (fgc_backoff) */
     long long due_ms, back_until, back_try; int back_s;  /* the window's start; when to try a finer stride, the last such try (ms); the wait before the next (s) */
     int light, light_pair;    /* the pictures are the hybrid's cheap half (fgc_light); the same for the pair being drawn: a pair is of one kind */
     int busy, busy_pair;      /* a pair's first picture waits for the GPU: no search for small objects (fgc_light); the same for the pair being drawn */

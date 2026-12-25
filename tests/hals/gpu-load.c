@@ -3,9 +3,15 @@
  *   gpu-load <rate> <share %> <draw ms> <seconds> [low]   passes of <draw ms> each. Under 100 %: a burst of the share of every 16.7 ms, as a game at 60 fps;
  *                                                        100 %: always two such frames queued. low: at the priority an app's own context has
  *   gpu-load probe <seconds> [low|high]                 the wait behind such a load: a tiny pass every 8 ms, "probe <priority> <median> <p95> <worst>" (ms, submit to done)
+ *   gpu-load scene <ms>...                              the work of a game's frame (gpu-scene.h) of so many ms: "scene <ms> <k> <measured ms>" each and its passes' times; on an idle GPU
+ *   gpu-load scene-vk <ms>...                           the same for the Vulkan one (gpu-scene-vk.h), without the passes' times
  * FG_FLUSH=n: every n passes are a submission of their own (gpu-burn.h).
  * At most 45 s. Output: "priority <what the driver gave>", at the end "load <ms of work a second it got done> <a frame's time from submit to done: mean, worst, ms>" */
 #include "gpu-burn.h"
+#include "gpu-scene.h"
+#ifdef HAVE_SCENE_VK
+#include "gpu-scene-vk.h"
+#endif
 
 #include <signal.h>
 #include <stdio.h>
@@ -21,9 +27,18 @@ static void on_term(int s) { (void)s; stop = 1; }
 
 int main(int argc, char **argv)
 {
-    int rate_only = argc == 2 && !strcmp(argv[1], "rate"), probe = argc > 2 && !strcmp(argv[1], "probe");
-    if (!rate_only && !probe && argc < 5) { fprintf(stderr, "usage: gpu-load rate | gpu-load probe <seconds> [low|high] | gpu-load <rate> <share %%> <draw ms> <seconds> [low]\n"); return 2; }
-    const char *prio = probe && argc > 3 ? argv[3] : !probe && argc > 5 ? argv[5] : "";
+    int rate_only = argc == 2 && !strcmp(argv[1], "rate"), probe = argc > 2 && !strcmp(argv[1], "probe"), fit = argc > 2 && !strcmp(argv[1], "scene");
+    if (!rate_only && !probe && !fit && argc < 5) { fprintf(stderr, "usage: gpu-load rate | gpu-load probe <seconds> [low|high] | gpu-load <rate> <share %%> <draw ms> <seconds> [low]\n"); return 2; }
+    const char *prio = probe && argc > 3 ? argv[3] : !probe && !fit && argc > 5 ? argv[5] : "";
+#ifdef HAVE_SCENE_VK
+    if (argc > 2 && !strcmp(argv[1], "scene-vk")) {
+        static struct vkscene v;
+        alarm(50);
+        if (vks_init(&v)) return 2;
+        for (int i = 2; i < argc; i++) { double k = scene_fit(vks_time, &v, atof(argv[i])); printf("scene %s %.2f %.1f\n", argv[i], k, vks_time(&v, k)); }
+        return 0;
+    }
+#endif
     alarm(50);  /* whatever happens, no load is left behind */
     signal(SIGTERM, on_term);
     EGLDeviceEXT dev[8];
@@ -45,6 +60,18 @@ int main(int argc, char **argv)
         for (int i = 0; i < 20; i++) { double a = now(); burn_draw(&b, it, 4); glFinish(); t = now() - a; if (!best || t < best) best = t; }
         printf("rate %.1f\n", 4.0 * it / (best * 1000));
         return 0;
+    }
+    if (fit) {
+        struct scene sc;
+        if (scene_init(&sc)) { printf("error scene\n"); return 2; }
+        for (int i = 2; i < argc; i++) {
+            double k = scene_fit(scene_time, &sc, atof(argv[i])), pass[SC_PASSES];
+            printf("scene %s %.2f %.1f:", argv[i], k, scene_time(&sc, k));
+            scene_draw(&sc, k, 0, pass);
+            for (int j = 0; j < SC_PASSES; j++) printf(" %s %.2f", scene_pass_name[j], pass[j]);
+            printf("\n");
+        }
+        return glGetError() == GL_NO_ERROR ? 0 : 2;
     }
     if (probe) {
         static double v[8192];

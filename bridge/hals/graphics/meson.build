@@ -26,9 +26,19 @@ if gbm_dep.found() and drm_dep.found()
   if egl_dep.found() and glesv2_dep.found()
     executable('egl-probe', '../../../tests/hals/egl-probe.c',
       include_directories: gfx_inc, dependencies: [drm_dep, gbm_dep, egl_dep, glesv2_dep], link_with: libgfx)
-    executable('framegen-client', '../../../tests/hals/framegen-client.c',  # the app of tests/vm/framegen-window.py
-      include_directories: gfx_inc, dependencies: [drm_dep, gbm_dep, egl_dep, glesv2_dep, dependency('threads')], link_with: libgfx)
-    executable('gpu-load', '../../../tests/hals/gpu-load.c', dependencies: [egl_dep, glesv2_dep])  # the load of tests/vm/framegen-load.py
+    scene_vk = []  # the tests' Vulkan game (tests/hals/gpu-scene-vk.h)
+    scene_deps = [cc.find_library('m', required: false)]
+    glslang = find_program('glslangValidator', required: false)
+    if vulkan_dep.found() and glslang.found()
+      scene_deps += declare_dependency(dependencies: vulkan_dep, compile_args: '-DHAVE_SCENE_VK')
+      foreach s : ['vert', 'frag']
+        scene_vk += custom_target('gpu-scene-vk-' + s, input: '../../../tests/hals/gpu-scene-vk.' + s, output: 'gpu-scene-vk.' + s + '.h',
+          command: [glslang, '-V', '--target-env', 'vulkan1.3', '-x', '-o', '@OUTPUT@', '@INPUT@'])
+      endforeach
+    endif
+    executable('framegen-client', ['../../../tests/hals/framegen-client.c', scene_vk],  # the app of tests/vm/framegen-window.py
+      include_directories: gfx_inc, dependencies: [drm_dep, gbm_dep, egl_dep, glesv2_dep, dependency('threads'), scene_deps], link_with: libgfx)
+    executable('gpu-load', ['../../../tests/hals/gpu-load.c', scene_vk], dependencies: [egl_dep, glesv2_dep, scene_deps])  # the load of tests/vm/framegen-load.py
     shared_module('kwin-nvidia', '../../../tests/native/kwin-nvidia.c',  # preloaded into the tests' own KWin (tests/lib/headless.py)
       dependencies: [drm_dep, gbm_dep, egl_dep, dependency('dl')])
   endif

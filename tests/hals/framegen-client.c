@@ -3,6 +3,8 @@
  *   framegen-client <name> <fps> <seconds> <width> <height> <buffers> <pixels a frame> [<iterations a pass> <passes a frame>]
  * With the last two it is a GPU-bound game (tests/vm/framegen-load.py): so much more GPU work a frame (gpu-burn.h), at an app's low priority, and the next
  * frame is queued before the last one is done, so the GPU never waits for it.
+ * FG_SCENE=<k>[,<vary>]: instead of those passes (given as 0 0) the render passes of a game (gpu-scene.h), k from "gpu-load scene <ms>"; the work of a frame goes up
+ *   and down by <vary> of it over 4 s (0.15), and <fps> is the game's own limit. FG_SCENE_VK=1: the Vulkan one (gpu-scene-vk.h), k from "gpu-load scene-vk <ms>".
  * FG_FLUSH=n: every n of those passes are a submission of their own, as a real game's render passes are.
  * The pattern: cells of 16 x 16 pixels, their colours from cell() below, moved left by <pixels a frame> each frame, and a still block of 96 x 48 in the top
  * left corner (a HUD). The test computes the same picture to tell which frame is on screen. Output, times in seconds of CLOCK_MONOTONIC:
@@ -24,6 +26,10 @@
 #include <stdlib.h>
 #include <time.h>
 #include "gpu-burn.h"
+#include "gpu-scene.h"
+#ifdef HAVE_SCENE_VK
+#include "gpu-scene-vk.h"
+#endif
 
 #define MAX_BUFFERS 8  /* the display HAL's slots */
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -68,6 +74,10 @@ static const char *FS = "#version 300 es\nprecision highp float; precision highp
     "    return vec3(float(h & 7u), float((h >> 3) & 7u), float((h >> 6) & 7u)) * 24.0 / 255.0 + 40.0 / 255.0; }\n"
     "void main() { ivec2 p = ivec2(gl_FragCoord.xy);\n"
     "    color = vec4(p.x < 96 && p.y < 48 ? vec3(1.0, 1.0, 0.0) : cell(uint((p.x + shift) >> 4), uint(p.y >> 4)), 1.0); }\n";
+/* a scene's last pass: tone mapping and bloom, over the same pattern (it must move) */
+static const char *POST = "#version 300 es\nprecision highp float; precision highp int; uniform int shift; uniform sampler2D t0; uniform sampler2D t1; out vec4 color;\n"
+    "void main() { ivec2 p = ivec2(gl_FragCoord.xy); vec2 uv = gl_FragCoord.xy / vec2(1280.0, 720.0); vec3 c = texture(t0, uv).xyz + texture(t1, uv).xyz * 0.3; c = c / (1.0 + c);\n"
+    "    uint h = uint((p.x + shift) >> 4) * 0x9E3779B1u ^ uint(p.y >> 4) * 0x85EBCA77u; color = vec4(c * 0.6 + float((h >> 13) & 7u) * 0.04, 1.0); }\n";
 
 static GLuint shader(GLenum type, const char *src)
 {
@@ -111,6 +121,9 @@ int main(int argc, char **argv)
     if (argc != 8 && argc != 10) { fprintf(stderr, "usage: framegen-client <name> <fps> <seconds> <width> <height> <buffers> <pixels a frame> [<iterations a pass> <passes a frame>]\n"); return 2; }
     const double fps = atof(argv[2]), secs = atof(argv[3]);
     const int w = atoi(argv[4]), h = atoi(argv[5]), n = atoi(argv[6]), step = atoi(argv[7]), iter = argc > 9 ? atoi(argv[8]) : 0, passes = argc > 9 ? atoi(argv[9]) : 0;
+    const char *sc = getenv("FG_SCENE");
+    const double scene_k = sc ? atof(sc) : 0, vary = sc && strchr(sc, ',') ? atof(strchr(sc, ',') + 1) : 0.15;
+    const int bound = passes > 0 || sc;  /* frames are queued ahead, at an app's priority */
     if (fps <= 0 || n < 2 || n > MAX_BUFFERS) return 2;
     setvbuf(stdout, NULL, _IOLBF, 0);
     pthread_condattr_t ca;
@@ -127,15 +140,25 @@ int main(int argc, char **argv)
     EGLConfig config;
     EGLint count = 0;
     eglChooseConfig(dpy, (EGLint[]){ EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, 0, EGL_NONE }, &config, 1, &count);
-    EGLContext ctx = count > 0 ? burn_context(dpy, config, passes > 0 ? EGL_CONTEXT_PRIORITY_LOW_IMG : 0, &(EGLint){ 0 }) : EGL_NO_CONTEXT;
+    EGLContext ctx = count > 0 ? burn_context(dpy, config, bound ? EGL_CONTEXT_PRIORITY_LOW_IMG : 0, &(EGLint){ 0 }) : EGL_NO_CONTEXT;
     if (!ctx || !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) die("GLES 3 context");
     struct burn burn;
     if (passes > 0 && burn_init(&burn)) die("load");
+    struct scene scene;
+    if (sc && !getenv("FG_SCENE_VK") && scene_init(&scene)) die("scene");
+#ifdef HAVE_SCENE_VK
+    static struct vkscene vk;
+    const int use_vk = sc && getenv("FG_SCENE_VK");
+    if (use_vk && vks_init(&vk)) die("Vulkan scene");
+#else
+    if (sc && getenv("FG_SCENE_VK")) die("built without the Vulkan scene");
+#endif
     GLuint program = glCreateProgram(), fbo[MAX_BUFFERS], vao;
     glAttachShader(program, shader(GL_VERTEX_SHADER, VS));
-    glAttachShader(program, shader(GL_FRAGMENT_SHADER, FS));
+    glAttachShader(program, shader(GL_FRAGMENT_SHADER, sc ? POST : FS));
     glLinkProgram(program);
     glUseProgram(program);
+    glUniform1i(glGetUniformLocation(program, "t1"), 1);
     glGenVertexArrays(1, &vao);
     glBindVertexArray(vao);
     glViewport(0, 0, w, h);
@@ -144,6 +167,9 @@ int main(int argc, char **argv)
     for (int i = 0; i < n; i++) {
         if (apklayer_gfx_alloc(gfx, (uint32_t)w, (uint32_t)h, DRM_FORMAT_ABGR8888, APKLAYER_GFX_SAMPLE | APKLAYER_GFX_RENDER, &buf[i])) die("alloc");
         fbo[i] = target(dpy, &buf[i]);
+#ifdef HAVE_SCENE_VK
+        if (use_vk && vks_image(&vk, &vk.out[i], VK_FORMAT_R8G8B8A8_UNORM, (uint32_t)w, (uint32_t)h, buf[i].fd[0], buf[i].modifier, buf[i].stride[0], buf[i].offset[0])) die("buffer import (Vulkan)");
+#endif
         is_free[i] = 1;
     }
     struct apklayer_display_callbacks cb = { NULL, on_vsync, on_refresh, on_released };
@@ -183,6 +209,22 @@ int main(int argc, char **argv)
         if (waited > 0.001) printf("buffer %.4f %.1f\n", from, waited * 1000);
         if (s < 0) break;
         slot = s;
+#ifdef HAVE_SCENE_VK
+        if (use_vk) {  /* as below: this frame is queued behind the one before, which goes on screen when it is done */
+            const int light = from < start + heavy_from || (heavy_s && from >= start + heavy_s), show = last;
+            if (vks_draw(&vk, light ? 0 : scene_k * (1 + vary * sin((from - start) * M_PI / 2)), drawn, drawn * step, &vk.out[s])) die("Vulkan draw");
+            last = s;
+            if (drawn++ && vks_wait(&vk, drawn)) die("Vulkan wait");
+            if (show < 0) continue;
+            s = show;
+            goto present;
+        }
+#endif
+        if (sc) {
+            if (from >= start + heavy_from && (!heavy_s || from < start + heavy_s)) scene_draw(&scene, scene_k * (1 + vary * sin((from - start) * M_PI / 2)), drawn, NULL);
+            scene_bind(0, scene.hdr); scene_bind(1, scene.bloom[0]);
+            glUseProgram(program); glBindVertexArray(vao); glViewport(0, 0, w, h);
+        }
         if (passes > 0) {
             if (from >= start + heavy_from && (!heavy_s || from < start + heavy_s)) burn_pieces(&burn, iter, passes);
             glUseProgram(program); glBindVertexArray(vao); glViewport(0, 0, w, h);
@@ -190,7 +232,7 @@ int main(int argc, char **argv)
         glBindFramebuffer(GL_FRAMEBUFFER, fbo[s]);
         glUniform1i(shift, drawn++ * step);
         glDrawArrays(GL_TRIANGLES, 0, 3);
-        if (passes > 0) {  /* the frame before this one goes on screen when it is done; this one is queued behind it */
+        if (bound) {  /* the frame before this one goes on screen when it is done; this one is queued behind it */
             GLsync mine = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
             glFlush();
             int show = last;
@@ -201,6 +243,9 @@ int main(int argc, char **argv)
             s = show;
         } else glFinish();
         if (glGetError() != GL_NO_ERROR) die("draw");
+#ifdef HAVE_SCENE_VK
+present:
+#endif
         if (apklayer_display_present(d, s, &buf[s], NULL)) die("present");
         printf("frame %d %.4f\n", f++, now());
         if (follow) continue;
