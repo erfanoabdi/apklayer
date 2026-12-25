@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apklayer <apklayer@localhost>
+Date: Thu, 24 Dec 2026 00:00:00 +0000
+Subject: [PATCH] apklayer: funopen without a seek function is ESPIPE
+
+ftell and fseek on such a stream fail with ESPIPE in bionic; glibc's fopencookie without a seek function gives EIO (bionic's stdio.fseek_ftell_unseekable).
+
+apklayer patch: see docs/PATCHES.md.
+---
+--- a/libc/libc-funopen.c
++++ b/libc/libc-funopen.c
+@@ -18,6 +18,7 @@
+ static int fun_seek(void *c, off64_t *off, int whence)
+ {
+ 	struct funcookie *f = c;
++	if (!f->seekfn) { errno = ESPIPE; return -1; } /* as bionic; without a seek function glibc reports EIO */
+ 	off64_t r = f->seekfn(f->cookie, *off, whence);
+ 	if (r < 0) return -1;
+ 	*off = r;
+@@ -38,7 +39,7 @@
+ 	struct funcookie *f = malloc(sizeof *f);
+ 	if (!f) return NULL;
+ 	*f = (struct funcookie){ (void *)cookie, readfn, writefn, seekfn, closefn };
+-	cookie_io_functions_t io = { readfn ? fun_read : NULL, writefn ? fun_write : NULL, seekfn ? fun_seek : NULL, fun_close };
++	cookie_io_functions_t io = { readfn ? fun_read : NULL, writefn ? fun_write : NULL, fun_seek, fun_close };
+ 	FILE *fp = fopencookie(f, readfn ? (writefn ? "r+" : "r") : "w", io);
+ 	if (!fp) free(f);
+ 	return fp;

@@ -77,7 +77,7 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
     endforeach
   endif
   test('window-mode', executable('window-mode-test', ['../../tests/native/window-mode.c', generated], include_directories: include_directories('.'),
-      dependencies: [cairo_dep, gio_shell_dep, wl_client_dep, wl_cursor_dep, xkb_dep, meson.get_compiler('c').find_library('m')], link_args: ['-Wl,--unresolved-symbols=ignore-all']),
+      dependencies: [cairo_dep, gio_shell_dep, wl_client_dep, wl_cursor_dep, xkb_dep, meson.get_compiler('c').find_library('m')], pie: false, link_args: ['-no-pie', '-Wl,--unresolved-symbols=ignore-all']),  # in a PIE ld makes R_*_NONE PLT relocations of them, which ld.so refuses
     suite: 'shell', timeout: 30)  # WM_AUTO by session and panel (issue #8), meson test -C b --suite shell
   executable('apklayer-shell',
     ['main.c', 'client.c', 'window.c', 'geometry.c', 'pointer.c', 'pointerlock.c', 'keyboard.c', 'registry.c', 'clipboard.c', 'clipboard_rich.c', 'lomiri_clip.c', 'textinput.c', 'touch.c', 'decor.c', 'decor_draw.c', 'navbar.c', 'mobile.c', 'appinfo.c', 'dmabuf.c', 'dmabuf_shm.c', 'feedback.c', 'splash.c', 'vsync.c', 'testinput.c', 'activation.c', 'decoration.c', 'wlegl.c', 'wlshell.c', 'maliit.c', 'tablet.c', 'gamepad.c', 'keymap.c', 'keymap_edit.c', 'keymap_overlay.c', 'perf.c', 'sharpen_win.c', 'framegen.c', 'framegen_clock.c', sharpen_src, generated],

@@ -26,7 +26,7 @@ static void chain(int sig, siginfo_t *info, void *uc)
     write(2, msg, sizeof msg - 1);
     if (++unhandled > 3) _exit(3);  /* the loop of the bug */
 }
-static void child(int sig)
+__attribute__((noinline)) static void child(int sig)  /* its own frame: main is the caller the test looks for (inlined at -O3 there is none) */
 {
     setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0});
     alarm(10);

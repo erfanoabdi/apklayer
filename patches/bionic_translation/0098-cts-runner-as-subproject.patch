@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apklayer <apklayer@localhost>
+Date: Thu, 24 Dec 2026 00:00:00 +0000
+Subject: [PATCH] apklayer: the CTS runner works in our build
+
+bionic_tests_from_cts never ran here: its script looks for cfg.d beside the build directory (true only for a build inside bionic_translation's own tree), and the runner lacked the property function that 0002 leaves to apklayer. cfg.d comes from the source tree, the runner has an empty property function, the sandbox has Android's /system/bin/sh (0069's system() runs it), and without the test cases' submodule the test is skipped.
+
+apklayer patch: see docs/PATCHES.md.
+---
+--- a/tests/_run_in_bwrap.sh
++++ b/tests/_run_in_bwrap.sh
+@@ -16,6 +16,12 @@
+ 	exit
+ fi
+ 
++# apklayer patch: skip without the CtsBionicTestCases submodule (133 MB; a wrap checkout does not fetch it)
++if ! [ -e "$2/${ARCH}/CtsBionicTestCases" ]; then
++	echo "skipped, no test cases: git -C $(dirname "$0")/.. submodule update --init --depth 1" >&2
++	exit 77
++fi
++
+ # note: CI doesn't like overlays, which is workable since we don't really need them there,
+ # but they are really nice outside CI to avoid clutter (also clutter in /etc without sudo
+ # results in permission denied)
+@@ -23,12 +29,13 @@
+ # define BUILDDIR_PATH if there are non-system dependencies
+ if ! [ -z ${BUILDDIR_PATH} ]; then
+ 	BUILDDIR_PATH=$(realpath ${BUILDDIR_PATH})
+-	# note: ../ is not ideal, maybe we need to pass source dir path too
++	# apklayer patch: cfg.d from the source tree (as a subproject the build directory is not inside it)
++	CFG_PATH=$(realpath "$(dirname "$0")/../cfg.d")
+ 	if [ -z ${CI_PROJECT_DIR} ]; then
+-		BIND_BUILDDIR_PATH="--overlay-src ${BUILDDIR_PATH} --tmp-overlay ${BUILDDIR_PATH} --bind ${BUILDDIR_PATH}/../cfg.d /etc/bionic_translation/cfg.d"
++		BIND_BUILDDIR_PATH="--overlay-src ${BUILDDIR_PATH} --tmp-overlay ${BUILDDIR_PATH} --bind ${CFG_PATH} /etc/bionic_translation/cfg.d"
+ 	else
+ 		# When running in CI, overlays are broken for some reason.
+-		BIND_BUILDDIR_PATH="--bind ${BUILDDIR_PATH} ${BUILDDIR_PATH} --bind ${BUILDDIR_PATH}/../cfg.d /etc/bionic_translation/cfg.d"
++		BIND_BUILDDIR_PATH="--bind ${BUILDDIR_PATH} ${BUILDDIR_PATH} --bind ${CFG_PATH} /etc/bionic_translation/cfg.d"
+ 	fi
+ fi
+ 
+@@ -84,5 +91,6 @@
+        --bind "${TEST_CASES_PATH}/${ARCH}/bionic-loader-test-libs" "${TEST_RUNNER_DIR}/bionic-loader-test-libs" \
+        --bind "${TEST_RUNNER_PATH}" "${TEST_RUNNER_PATH}" \
+        ${BIND_DATA_LOCAL_TMP} \
++       --symlink /bin/sh /system/bin/sh \
+        --unshare-pid --unshare-user \
+         ${GDB_PREFIX}"${TEST_RUNNER_PATH}" "${TEST_RUNNER_DIR}/CtsBionicTestCases" $@
+--- a/tests/test_runner.c
++++ b/tests/test_runner.c
+@@ -7,6 +7,14 @@
+ 
+ static char *argv0;
+ 
++/* apklayer patch: the property store is apklayer's (0002), not linked here; the test suite's own main reads one property */
++int __system_property_get(const char *name, char *value)
++{
++	(void)name;
++	*value = 0;
++	return 0;
++}
++
+ FILE * bionic_popen(const char* command, const char* mode)
+ {
+ 	char *new_command = malloc(strlen(argv0) + strlen(command) + 1 + 1);
