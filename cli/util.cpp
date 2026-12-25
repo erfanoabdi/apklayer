@@ -30,9 +30,19 @@ extern char** environ;
 
 namespace apklayer {
 
-void die(const std::string& message) {
+bool dieNotifies;
+
+void die(const std::string& message, int code) {
     std::cerr << "apklayer: " << message << std::endl;
-    std::exit(1);
+    if (dieNotifies) {
+        dieNotifies = false;
+        Spawn s;
+        s.argv = {"gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method",
+                  "org.freedesktop.Notifications.Notify", "apklayer", "0", "apklayer", "The app could not be opened", message, "[]", "{}", "10000"};
+        s.env = currentEnv();
+        runAndWait(s);
+    }
+    std::exit(code);
 }
 
 std::string join(const std::string& dir, const std::string& name) {
