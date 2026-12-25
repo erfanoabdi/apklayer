@@ -21,6 +21,11 @@ public class ShadowHostAutofillManager extends ShadowAutofillManager {
 
     private Context context() { return ReflectionHelpers.getField(real, "mContext"); }
 
+    /** Android's own registers nothing without the service connection (absent here), and apps never heard of the picker (HostAutofill.event). */
+    @Implementation protected void registerCallback(AutofillManager.AutofillCallback callback) { ReflectionHelpers.setField(real, "mCallback", callback); }
+    @Implementation protected void unregisterCallback(AutofillManager.AutofillCallback callback) {
+        if (ReflectionHelpers.getField(real, "mCallback") == callback) ReflectionHelpers.setField(real, "mCallback", null);
+    }
     @Implementation protected void requestAutofill(View view) { HostAutofill.request(view); }
     @Implementation protected void requestAutofill(View view, int virtualId, Rect bounds) { HostAutofill.request(view); }
     @Implementation protected void commit() { HostAutofill.commit(context(), false); }

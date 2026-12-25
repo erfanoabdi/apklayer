@@ -41,7 +41,13 @@ public class Main extends Activity {
         for (int i = 0; i < extra; i++) { EditText e = new EditText(this); e.setHint("extra" + i); e.setAutofillHints("name" + i); form.addView(e); }
         setContentView(form);
         String act = getIntent().getStringExtra("act");
-        if (act != null) main.postDelayed(() -> act(act), 3000);
+        if ("request".equals(act)) main.postDelayed(() -> act(act), 3000);
+        else if (act != null) getSystemService(AutofillManager.class).registerCallback(new AutofillManager.AutofillCallback() {
+            private boolean answered;
+            @Override public void onAutofillEvent(View view, int event) {  // the service's answer to the focused field: only then is there a SaveInfo to commit
+                if (!answered) { answered = true; main.postDelayed(() -> act(act), 500); }
+            }
+        });
         user.requestFocus();
         System.out.println("[af] enabled=" + getSystemService(AutofillManager.class).isEnabled());
         main.post(this::poll);
