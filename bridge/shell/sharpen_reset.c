@@ -10,13 +10,14 @@
 
 #define ROBUST "EGL_EXT_create_context_robustness"
 
-/* an ES major.minor context that reports resets where the driver can, else a plain one */
+/* an ES major.minor context that reports resets where the driver can, else a plain one. Not on NVIDIA: behind a full GPU such a context gets far fewer turns (RTX 5060 Ti,
+ * 620.70.10, another program's 8 ms passes: 60 -> 14 pictures/s; behind a game that fills it 24 -> 10), so a reset is not noticed there */
 EGLContext sh_context(EGLDisplay dpy, int major, int minor)
 {
     const EGLint at[] = { EGL_CONTEXT_MAJOR_VERSION, major, EGL_CONTEXT_MINOR_VERSION, minor, EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT, EGL_LOSE_CONTEXT_ON_RESET_EXT, EGL_NONE };
     const EGLint es2[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE }, es3[] = { EGL_CONTEXT_MAJOR_VERSION, major, EGL_CONTEXT_MINOR_VERSION, minor, EGL_NONE };
-    const char *ext = eglQueryString(dpy, EGL_EXTENSIONS);
-    EGLContext c = ext && strstr(ext, ROBUST) ? eglCreateContext(dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, at) : EGL_NO_CONTEXT;
+    const char *ext = eglQueryString(dpy, EGL_EXTENSIONS), *vendor = eglQueryString(dpy, EGL_VENDOR);
+    EGLContext c = ext && strstr(ext, ROBUST) && !(vendor && strstr(vendor, "NVIDIA")) ? eglCreateContext(dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, at) : EGL_NO_CONTEXT;
     return c != EGL_NO_CONTEXT ? c : eglCreateContext(dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, major > 2 ? es3 : es2);
 }
 
