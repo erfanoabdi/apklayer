@@ -158,6 +158,7 @@ int fgc_rate_changed(struct fgwin *fg)
     fg->per_was = per;
     if (was <= 0) return 0;
     fg->stride_r *= was / per;
+    fg->phase_n = 0;
     fg->stride_b = fg->stride_new = fg->back = 0;
     return 1;
 }
@@ -212,7 +213,7 @@ void fgc_track(struct fgwin *fg, long long now)
             memcpy(tmp, fg->ia, sizeof(long long) * (size_t)fg->ia_n);
             qsort(tmp, (size_t)fg->ia_n, sizeof(long long), cmp_ll);
             fg->app_us = (double)tmp[fg->ia_n / 2];
-        } else { fg->ia_n = 0; fg->ia_head = 0; fg->app_us = 0; }
+        } else { fg->ia_n = 0; fg->ia_head = 0; fg->app_us = 0; fg->phase_n = 0; }
     }
     fg->last_us = now;
     if (was <= 0 || fg->app_us <= 0) fg->ease_us = 0;
@@ -226,6 +227,10 @@ void fgc_track(struct fgwin *fg, long long now)
     }
     else fg->arr_us = (double)now;
     if (fg->arr_us > (double)now) fg->arr_us = (double)now;  /* never after the real arrival */
+    if (fg->vs_us > 0) {
+        fg->phase[fg->phase_n % FG_PHASE_N] = (double)fg->vs_n + (fg->arr_us - fg->vs_us) / fgc_period_us(fg);
+        if (++fg->phase_n == 2 * FG_PHASE_N) fg->phase_n = FG_PHASE_N;
+    }
 }
 
 double fgc_draw_us(const struct fgwin *fg) { return fg->lat_us + 2.0 * fg->lat_dev + 500.0; }
@@ -256,6 +261,22 @@ int fgc_fast(struct fgwin *fg)
     return fg->fast == 1;
 }
 
+/* A pair's first picture is shown at a refresh, not at the moment the margin ends: 30 fps on 60 Hz, frames 1 ms after a refresh, a margin of 6 ms: it is on screen
+ * 16 ms after the frame was due, whatever the margin says between 0 and 15. So the margin may be less by the way back to the refresh before, which it must not reach: every
+ * picture keeps its refresh and its time to be drawn, and shows a later moment. Over the last FG_PHASE_N frames the least of that; none of it for an uneven game, or a rate that
+ * meets the refreshes at other places each time. Before frames drift past a refresh it goes back to nothing (3 x as fast as they drift), else the motion would jump there */
+static double fgc_phase_cut(const struct fgwin *fg, double per, double margin)
+{
+    if (fg->phase_n < FG_PHASE_N || fg->newest) return 0;
+    const double k = fg->stride_k > 1 ? fg->stride_k : 1;
+    double lo = k, hi = 0;
+    for (int i = 0; i < FG_PHASE_N; i++) {
+        double u = fmod(fg->phase[i] + (fg->app_us + margin) / per, k);
+        lo = fmin(lo, u); hi = fmax(hi, u);
+    }
+    return fmax(0, fmin(lo * per - FG_PHASE_GUARD_US, 3 * (k - hi) * per));
+}
+
 /* how far the timeline runs behind the smoothed arrivals: 4 x the mean arrival jitter + 1 ms, at least 0.5 ms, at most three refreshes and 0.6 of an app
  * frame (three pictures are held), followed smoothly (30% of the way a refresh up, 3% down: a margin that moves shifts the timeline). One refresh was
  * the cap before: Endfield on mp100 (30 fps, CPU-bound, uneven frames) held the picture ~12 times a second. Simulated 30 fps on 100 Hz, +-5 / +-8 ms
@@ -283,8 +304,9 @@ double fgc_margin_us(struct fgwin *fg, double per)
         cap = fmax(cap, fmin(3.0 * per, lt));
     }
     tgt = fmin(cap, tgt);
-    fg->margin_s = fg->margin_s <= 0 ? tgt : fg->margin_s + (tgt - fg->margin_s) * (tgt > fg->margin_s ? 0.3 : 0.03);
-    return fg->margin_s;
+    fg->margin_f = fg->margin_f <= 0 ? tgt : fg->margin_f + (tgt - fg->margin_f) * (tgt > fg->margin_f ? 0.3 : 0.03);
+    fg->cut += fmax(-FG_PHASE_DOWN * per, fmin(FG_PHASE_UP * per, fgc_phase_cut(fg, per, fg->margin_f) - fg->cut));
+    return fg->margin_s = fg->margin_f - fg->cut;
 }
 
 /* the display time of a commit made now: the next refresh on the grid (1 ms margin for the commit), and its number */

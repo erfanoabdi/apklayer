@@ -38,6 +38,10 @@
 #define FG_NEWEST_FAR 2.5     /* ... or FG_NEWEST_FAR_N in a row that waited for so many game frames, however many pictures still come through: those are as old */
 #define FG_NEWEST_FAR_N 4
 #define FG_NEWEST_OUT 0.5     /* ... until that waits for less than this part of a game frame */
+#define FG_PHASE_N 32         /* where the last so many frames came between two pictures' refreshes (fgc_phase_cut) */
+#define FG_PHASE_GUARD_US 1000 /* so far a pair's first picture stays from the refresh before its own */
+#define FG_PHASE_UP 0.01      /* the cut grows by at most this part of the time that passes, ... */
+#define FG_PHASE_DOWN 0.1     /* ... and shrinks by this (a load that came: the time is needed) */
 #define FG_COARSE_MS 1000     /* a coarser stride is taken after so long of being asked for */
 #define FG_FAST_IN 0.05       /* a game's own frames are shown where they are at most this uneven (fgc_fast; in refreshes) for FG_FAST_MS, */
 #define FG_FAST_JIT 0.07      /* ... its frames come at most this unevenly (jit_us, in refreshes), and none is longer than a refresh */
@@ -85,7 +89,9 @@ struct fgwin {
     double fast_r;            /* the frame time in refreshes, a mean (fgc_fast) */
     long long fast_ms;        /* since when the frame time asks for the other state (0: it does not) */
     double jit_us;            /* mean |arrival - prediction| (the margin) */
-    double margin_s;          /* the margin in use (margin_us) */
+    double margin_s;          /* the margin in use (margin_us): margin_f less cut */
+    double margin_f, cut;     /* what the frames and draws need, smoothed; what of it the refreshes give anyway (fgc_phase_cut) */
+    double phase[FG_PHASE_N]; int phase_n;  /* the last frames' smoothed arrivals, in refreshes of the grid */
     int gpu_none, gpu_fence_only;  /* fences without a timer result; 1: the driver gives none, the fence time is measured */
     int per_cnt;              /* refresh callbacks in a row that disagree with the rate in use (the switch waits for 64) */
     int stride_k;             /* the stride in use: stride_b, or the back-off's where that is larger */
