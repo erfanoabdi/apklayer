@@ -105,6 +105,7 @@ int wipeInstance(const Layout& l, const std::string& id) {
     stopStack(l, inst);
     for (const std::string& app : listDir(join(root, "app-data"))) reclaim(join(root, "app-data/" + app));  // the sandbox's app uids own these
     for (const std::string& tmp : listDir(inst.tmpDir())) reclaim(join(inst.tmpDir(), tmp));
+    reclaim(join(inst.root, "data/system/users"));  // and SettingsProvider's directory there
     Spawn writable;  // apps leave read-only folders behind
     writable.argv = {"chmod", "-R", "u+w", root};
     writable.env = currentEnv();
@@ -221,6 +222,7 @@ int instanceCommand(const Layout& l, const std::string& action, const std::strin
     if (stackRunning(inst)) stopStack(l, inst);
     for (const std::string& app : listDir(join(inst.root, "app-data"))) reclaim(join(inst.root, "app-data/" + app));  // the sandbox's app uids own these
     for (const std::string& tmp : listDir(inst.tmpDir())) reclaim(join(inst.tmpDir(), tmp));
+    reclaim(join(inst.root, "data/system/users"));  // and SettingsProvider's directory there
     for (const std::string& dir : {inst.root, join(l.stateHome, "apklayer/" + id), inst.runtimeDir}) removeTree(dir);  // not $APKLAYER_LOGS: a test's own directory
     printf("apklayer: removed instance %s%s\n", id.c_str(), kernel ? " (its kernel binder devices stay until the next reboot)" : "");
     return 0;
