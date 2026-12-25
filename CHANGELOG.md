@@ -1,3 +1,9 @@
+## 2026-12-25: video frames as textures with ANGLE (NVIDIA)
+- Build log (server `aer_erfan_ubuntu`): vulkan.apklayer for gsi_x86_64 (x86_64 and x86_64 v3) and gsi_arm64, incremental.
+- Cause: vulkan.apklayer had no VkFormat for any YUV buffer, so ANGLE refused a decoded NV12 frame (eglCreateImage 0x300c) and SurfaceTexture.updateTexImage failed. The driver was never asked: the RTX 5060 Ti (620.70.10) samples and imports NV12 LINEAR and at five block-linear modifiers.
+- Fix (`aosp/hals/graphics/vulkan`: ExternalFormat.h, HardwareBuffer.cpp): YUV buffers are Android external formats; image, view and sampler conversion use the host's multi-planar format, matrix and range from the buffer's dataspace as in Egl.cpp.
+- `hello-native-surface` also draws each latched frame and checks its colour. With a locally compiled vulkan.apklayer over runtime 0.5.20's libraries: fails before, passes after (one run each); `hwbitmap.py` passes. Not run: a real video app, AMD, Intel, arm64.
+
 ## 2026-12-25: frame generation, nine open items (RTX 5060 Ti PC, hidden KWin; no phone, AMD, Intel, real game or real monitor)
 Frame generation
 - A game that starts to fill the GPU: the age of its pictures settles after 0.5 to 0.75 s (60, 144 and 180 Hz, 2 runs each), 144 Hz took 1.3 to 2.3 s. `fgc_newest` looks at a sliding window of 6 pairs, or 4 that waited 2.5 game frames, against the longer of the median and the last frame. fgsim overload as before the change.
