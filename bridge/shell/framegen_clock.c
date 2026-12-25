@@ -211,6 +211,7 @@ double fgc_ease(const struct fgwin *fg, double disp)
 /* the app's clock: median inter-arrival over the ring, and cur's arrival smoothed onto it (a gap over half a second restarts both) */
 void fgc_track(struct fgwin *fg, long long now)
 {
+    fg->frames++;
     double was = fg->app_us;
     if (fg->last_us) {
         long long d = now - fg->last_us;
@@ -374,22 +375,30 @@ static void light_on(struct fgwin *fg, long long t)
  * held back. So meanwhile that frame, filtered as ever, is the picture: one turn. No pause: the scheduler runs on, each picture's wait (us) says whether it still
  * holds, and the first ones that wait for less end it. Where the GPU lets our work pass (AMD, Intel, Adreno) it never begins. In: a pair's first picture waited
  * 1.5 game frames (our half alone, one turn: 0.9), FG_NEWEST_N pairs in a row (three times that), and in those
- * no more than one picture a game frame came on screen; or FG_NEWEST_FAR frames, FG_NEWEST_FAR_N in a row. APKLAYER_FRAMEGEN_NEWEST=0: never */
+ * no more than one picture a game frame came on screen; or FG_NEWEST_FAR frames, FG_NEWEST_FAR_N in a row. APKLAYER_FRAMEGEN_NEWEST=0: never,
+ * 2: also where long and short waits take turns (a test switch: see below) */
 void fgc_newest(struct fgwin *fg, double us, int first)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_NEWEST"); on = !(e && !strcmp(e, "0")); }
+    if (on < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_NEWEST"); on = e && *e ? atoi(e) : 1; }
     if (!on || fg->app_us <= 0) return;
     if (!fg->newest) {
         if (!first) return;
         const double frame = fmax(fg->app_us, fg->ia_n ? (double)fg->ia[(fg->ia_head + FG_WIN - 1) % FG_WIN] : 0);  /* or its last one: the median knows a slower game only some frames later (9 ms to 26 after a light scene: one turn read as three, and it stayed on) */
         fg->newest_n = us >= (fg->light_pair ? 0.9 : 1.5) * frame ? fg->newest_n + 1 : 0;
         fg->newest_far = us >= FG_NEWEST_FAR * frame ? fg->newest_far + 1 : 0;
+        /* AMD's ring (Vega 8, a game of one 40 ms job a frame): the first pictures wait two game frames and next to nothing in turn, never so long six times in a row. Half of the last
+         * FG_NEWEST_MIX pairs then, and no more pictures than frames. In the mode the Vega's pictures were 90 ms old, not 145, and evener; fgsim says less even. This way in has not run there */
+        const unsigned m = fg->newest_seen++ % FG_NEWEST_MIX;
+        const int more = fg->newest_seen > FG_NEWEST_MIX ? fg->commits - fg->frames - fg->newest_mc[m] : 1;
+        fg->newest_mc[m] = fg->commits - fg->frames;
+        fg->newest_mix = (fg->newest_mix << 1 | (us >= 1.5 * frame)) & ((1u << FG_NEWEST_MIX) - 1);
+        const int mixed = on == 2 && !fg->light_pair && more <= 0 && __builtin_popcount(fg->newest_mix) * 2 >= FG_NEWEST_MIX;
         if (!fg->newest_n) return;
         const int n = (fg->light_pair ? 3 : 1) * FG_NEWEST_N, k = fg->newest_n - 1;  /* the last n pairs, not n from the first one on: what was queued before the GPU was full still comes on screen, and began the count anew (144 Hz: 1 s more) */
         fg->newest_c[k % 32] = fg->commits;
-        if (fg->newest_far < FG_NEWEST_FAR_N && (k < n || (fg->commits - fg->newest_c[(k - n) % 32]) * 12 > n * 13)) return;  /* more than one a frame does come through (fgsim: one queue for all, a game of one job a frame) */
-        fg->newest = 1; fg->newest_n = fg->newest_far = 0; fg->newest_us = us;
+        if (!mixed && fg->newest_far < FG_NEWEST_FAR_N && (k < n || (fg->commits - fg->newest_c[(k - n) % 32]) * 12 > n * 13)) return;  /* more than one a frame does come through (fgsim: one queue for all, a game of one job a frame) */
+        fg->newest = 1; fg->newest_n = fg->newest_far = 0; fg->newest_seen = 0; fg->newest_mix = 0; fg->newest_us = us;
     } else {
         fg->newest_us += (fmin(us, 2 * fg->app_us) - fg->newest_us) * 0.3;
         if (fg->newest_us >= FG_NEWEST_OUT * fg->app_us) return;
