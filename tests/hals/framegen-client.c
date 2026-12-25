@@ -97,12 +97,15 @@ static GLuint target(EGLDisplay dpy, const struct apklayer_gfx_buffer *b)
     if (!create) create = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
     if (!bind) bind = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
     if (!create || !bind) die("no EGLImage");
-    EGLint a[17] = { EGL_WIDTH, (EGLint)b->width, EGL_HEIGHT, (EGLint)b->height, EGL_LINUX_DRM_FOURCC_EXT, (EGLint)b->fourcc, EGL_DMA_BUF_PLANE0_FD_EXT, b->fd[0],
-        EGL_DMA_BUF_PLANE0_OFFSET_EXT, (EGLint)b->offset[0], EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)b->stride[0], EGL_NONE };
-    if (b->modifier != DRM_FORMAT_MOD_INVALID) {
-        a[12] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT; a[13] = (EGLint)(b->modifier & 0xffffffff);
-        a[14] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT; a[15] = (EGLint)(b->modifier >> 32); a[16] = EGL_NONE;
+    EGLint a[6 + 4 * 10 + 1] = { EGL_WIDTH, (EGLint)b->width, EGL_HEIGHT, (EGLint)b->height, EGL_LINUX_DRM_FOURCC_EXT, (EGLint)b->fourcc };
+    int n = 6;
+    for (int i = 0; i < (int)b->num_planes && i < 4; i++) {  /* AMD's compressed layouts have more than one; their attributes come in threes, plane 3's elsewhere */
+        const EGLint fd = i < 3 ? EGL_DMA_BUF_PLANE0_FD_EXT + 3 * i : EGL_DMA_BUF_PLANE3_FD_EXT, mod = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT + 2 * i;
+        a[n++] = fd; a[n++] = b->fd[i]; a[n++] = fd + 1; a[n++] = (EGLint)b->offset[i]; a[n++] = fd + 2; a[n++] = (EGLint)b->stride[i];
+        if (b->modifier == DRM_FORMAT_MOD_INVALID) continue;
+        a[n++] = mod; a[n++] = (EGLint)(b->modifier & 0xffffffff); a[n++] = mod + 1; a[n++] = (EGLint)(b->modifier >> 32);
     }
+    a[n] = EGL_NONE;
     EGLImageKHR image = create(dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, a);
     if (!image) die("buffer import");
     GLuint tex, fbo;
