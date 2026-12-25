@@ -143,7 +143,7 @@ _keys = OUT / 'uinput-keys'
 
 def keys(*steps, **kw):
     """Real input through the kernel (tests/vm/uinput-keys.c): it goes to the focused window, so groups that use it run alone (tests/groups.toml)."""
-    if not _keys.exists():
+    if not _keys.exists() or _keys.stat().st_mtime < os.path.getmtime('tests/vm/uinput-keys.c'):
         subprocess.run(['gcc', '-O1', '-o', str(_keys), 'tests/vm/uinput-keys.c'], check=True)
     kw.setdefault('check', True)
     return subprocess.run(['sudo', '-n', str(_keys), *steps], **kw)
