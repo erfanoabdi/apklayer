@@ -22,8 +22,10 @@ public class Main extends Activity {
             if (e.getAction() == DragEvent.ACTION_DRAG_STARTED) System.out.println("[hello-drop] started " + e.getClipDescription());
             if (e.getAction() == DragEvent.ACTION_DRAG_LOCATION) System.out.println("[hello-drop] location " + (int) e.getX() + "," + (int) e.getY());
             if (e.getAction() == DragEvent.ACTION_DROP) log(e.getClipData());
+            if (e.getAction() == DragEvent.ACTION_DRAG_ENDED) System.out.println("[hello-drop] ended taken=" + e.getResult());
             return true;
         });
+        zone.setOnLongClickListener(v -> v.startDragAndDrop(android.content.ClipData.newPlainText("l", "local drag"), new android.view.View.DragShadowBuilder(v), "local", 0));
         EditText edit = new EditText(this);
         edit.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}

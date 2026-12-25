@@ -93,6 +93,12 @@ try:
     print('PASS desktop PNG -> content Uri with the same bytes', flush=True)
     drag(0, 0.75, '[hello-drop] edit=dragged text')
     print('PASS desktop text -> EditText (no listener)', flush=True)
+    mark = len(seen)  # a drag the app starts itself (long press, View.startDragAndDrop), dropped a little further on
+    instance.inject('hello.drop', 'press:60,60')
+    time.sleep(1)
+    instance.inject('hello.drop', 'move:140,120', 'release:140,120')
+    until('the app\'s own drag dropped and ended', lambda: any('item 0 text=local drag' in l for l in seen[mark:]) and any('ended taken=true' in l for l in seen[mark:]), 10)
+    print('PASS startDragAndDrop inside the app -> drop on its OnDragListener', flush=True)
 finally:
     instance.stop()
     for p in reversed(procs):

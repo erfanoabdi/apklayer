@@ -1,0 +1,90 @@
+package apklayer.host;
+
+import android.content.ClipData;
+import android.content.ClipDescription;
+import android.view.DragEvent;
+import android.view.MotionEvent;
+import android.view.View;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.util.List;
+import org.robolectric.util.ReflectionHelpers;
+
+/**
+ * View.startDragAndDrop inside the app (what Android's DragDropController does): Robolectric's window session only records the data, so the pointer that
+ * holds the drag is turned into DragEvents here. The app's touch is cancelled, views get STARTED, LOCATION, DROP and ENDED. Main thread only.
+ * shortcut: one window (the top one when the drag starts) and no drag shadow drawn; other windows and the desktop when an app needs them.
+ */
+final class HostDrag {
+    private static View root;  // non-null while a drag is on
+    private static ClipData clip;
+    private static ClipDescription description;
+    private static Object localState;
+    private static boolean cancelled;
+
+    /** Before the first window: every ViewRootImpl keeps the session it was made with. */
+    static void install() {
+        Class<?> shadow = org.robolectric.shadows.ShadowWindowManagerGlobal.class;
+        Object real = ReflectionHelpers.callStaticMethod(android.view.WindowManagerGlobal.class, "getWindowSession");
+        Class<?> session = ReflectionHelpers.loadClass(android.view.View.class.getClassLoader(), "android.view.IWindowSession");
+        ReflectionHelpers.setStaticField(shadow, "windowSession", Proxy.newProxyInstance(session.getClassLoader(), new Class<?>[] {session}, (proxy, method, args) -> {
+            Object result;
+            try { result = method.invoke(real, args); }
+            catch (InvocationTargetException e) { throw e.getCause(); }
+            if (method.getName().equals("performDrag") && result != null) {
+                ClipData data = null;
+                for (Object a : args) if (a instanceof ClipData c) data = c;
+                ClipData dragged = data;
+                // after View.startDragAndDrop has returned: only then ViewRootImpl holds the local state
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> start(dragged));
+            } else if (method.getName().equals("cancelDragAndDrop")) end(false);
+            return result;
+        }));
+    }
+
+    private static void start(ClipData data) {
+        List<View> views = ReflectionHelpers.getField(android.view.WindowManagerGlobal.getInstance(), "mViews");
+        end(false);
+        root = HostWindows.topWindow(views, -1, -1);
+        if (root == null) return;
+        clip = data;
+        description = data == null ? new ClipDescription("drag", new String[0]) : data.getDescription();
+        localState = ReflectionHelpers.getField(root.getViewRootImpl(), "mLocalDragState");
+        cancelled = false;
+        send(DragEvent.ACTION_DRAG_STARTED, 0, 0, false);
+    }
+
+    /** A pointer event on its way to the app: what the app is to get of it (null: nothing, the drag took it). */
+    static MotionEvent motion(MotionEvent e) {
+        if (root == null) return e;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) { end(false); return e; }  // the drag's own release never came
+        if (action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) return e;
+        int[] at = new int[2];
+        root.getLocationOnScreen(at);
+        float x = e.getX() - at[0], y = e.getY() - at[1];
+        MotionEvent cancel = null;
+        if (!cancelled) {
+            cancel = MotionEvent.obtain(e);
+            cancel.setAction(MotionEvent.ACTION_CANCEL);
+            cancelled = true;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) end(false);
+        else {
+            send(DragEvent.ACTION_DRAG_LOCATION, x, y, false);
+            if (action == MotionEvent.ACTION_UP) end(send(DragEvent.ACTION_DROP, x, y, false));
+        }
+        return cancel;
+    }
+
+    private static void end(boolean taken) {
+        if (root == null) return;
+        send(DragEvent.ACTION_DRAG_ENDED, 0, 0, taken);
+        root = null;
+    }
+
+    private static boolean send(int action, float x, float y, boolean result) {
+        return root.dispatchDragEvent(DragEvent.obtain(action, x, y, 0, 0, 0, 0, localState, action == DragEvent.ACTION_DRAG_ENDED ? null : description,
+                action == DragEvent.ACTION_DROP ? clip : null, null, null, result));
+    }
+}

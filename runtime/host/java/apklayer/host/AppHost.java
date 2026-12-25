@@ -215,6 +215,7 @@ public final class AppHost implements Runnable {
         text.followShowRequests();
         app.getSystemService(android.content.ClipboardManager.class).addPrimaryClipChangedListener(text::onAppClipboardChanged);
         HostKeyStore.install();
+        HostDrag.install();
         AppEnvironment.installSystemPackage(app);
         // the manifest providers were created before Application.onCreate (ShadowHostInstrumentation)
         if (System.getProperty("apklayer.webviewprovider") != null) { // Android's RuntimeInit installs a handler that logs and kills the process; Chromium's JniAndroid calls it
