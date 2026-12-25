@@ -13,16 +13,16 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter;
  */
 @Implements(View.DragShadowBuilder.class)
 public class ShadowHostDragShadowBuilder {
-    static View.DragShadowBuilder newest;
+    static java.lang.ref.WeakReference<View.DragShadowBuilder> newest;  // weak: it holds its View, and so the Activity
     @RealObject private View.DragShadowBuilder real;
 
     @Implementation protected void __constructor__(View view) {
         Shadow.invokeConstructor(View.DragShadowBuilder.class, real, ClassParameter.from(View.class, view));
-        newest = real;
+        newest = new java.lang.ref.WeakReference<>(real);
     }
 
     @Implementation protected void __constructor__() {
         Shadow.invokeConstructor(View.DragShadowBuilder.class, real);
-        newest = real;
+        newest = new java.lang.ref.WeakReference<>(real);
     }
 }

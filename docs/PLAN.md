@@ -28,7 +28,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Drag and drop: inside an app only the source window; no icon on a drag to the desktop.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
 - Native test `fault-chain` aborts on Debian 13 (x86_64).
-- Flaky tests: credentials, spare-race, native-surface, activities under load (a launch takes the ending spare).
+- Flaky tests: credentials, spare-race, native-surface.
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
 - Video encoding is software only (needs an Android-side build; the server is in the owner's use).

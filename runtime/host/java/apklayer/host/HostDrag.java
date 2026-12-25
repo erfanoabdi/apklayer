@@ -40,15 +40,17 @@ final class HostDrag {
                 ClipData data = null;
                 for (Object a : args) if (a instanceof ClipData c) data = c;
                 ClipData dragged = data;
+                var last = ShadowHostDragShadowBuilder.newest;
+                View.DragShadowBuilder builder = last == null ? null : last.get();  // held from here: the caller may drop it
                 boolean wide = args[1] instanceof Integer flags && (flags & View.DRAG_FLAG_GLOBAL) != 0;
                 // after View.startDragAndDrop has returned: only then ViewRootImpl holds the local state
-                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> start(dragged, wide));
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> start(dragged, wide, builder));
             } else if (method.getName().equals("cancelDragAndDrop")) end(false);
             return result;
         }));
     }
 
-    private static void start(ClipData data, boolean wide) {
+    private static void start(ClipData data, boolean wide, View.DragShadowBuilder builder) {
         List<View> views = ReflectionHelpers.getField(android.view.WindowManagerGlobal.getInstance(), "mViews");
         end(false);
         root = HostWindows.topWindow(views, -1, -1);
@@ -59,7 +61,7 @@ final class HostDrag {
         cancelled = false;
         global = wide;
         send(DragEvent.ACTION_DRAG_STARTED, 0, 0, false);
-        shadow = draw(ShadowHostDragShadowBuilder.newest);
+        shadow = draw(builder);
     }
 
     private static android.graphics.drawable.Drawable draw(View.DragShadowBuilder builder) {
