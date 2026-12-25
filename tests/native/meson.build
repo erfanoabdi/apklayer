@@ -39,6 +39,8 @@ endif
 # the path layer's LD_PRELOAD library (bridge/native/paths_preload.c): /storage mapped for the functions glibc does not route through open/stat
 if is_variable('apklayer_preload')
   test('path-layer', executable('path-layer-test', 'path-layer.c'), env: ['LD_PRELOAD=' + apklayer_preload.full_path()], suite: 'bionic', timeout: 30)
+  # several packages on one Android runtime, each with its own ANGLE (cli/env.cpp, paths.c): fake packages and runtimes, no GPU
+  test('angle-packages', find_program('angle-packages.sh'), args: [apklayer_cli, apklayer_preload], suite: 'bionic', timeout: 60)
   # the layer's cost per call, raw and as an app process: tests/native/path-bench.sh b/tests/native/path-bench <preload>
   executable('path-bench', 'path-bench.c')
   # the sandbox's file broker as the app's uid (tests/vm/sandbox.sh runs it in `apklayer sandbox-exec`)
