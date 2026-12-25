@@ -64,7 +64,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Scaled single layer; fp16 filter speed on a phone.
 - videoview: assert which GPU ran.
 - NewPipe fullscreen player.
-- `ut` to `default` handover on a phone.
 - X23 recheck (codec list too); Lipstick with the new vsync source.
 - MacBook: 25 stale dbus sessions (owner's).
 - Input: real wheel, stylus, mouse capture; RTL and layouts; text-input-v3 on GNOME, KWin, Phosh.
