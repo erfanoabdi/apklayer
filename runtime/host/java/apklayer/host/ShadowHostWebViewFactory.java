@@ -40,6 +40,10 @@ public class ShadowHostWebViewFactory {
     /** Known from the start, not from the package feature the host sets once the Application exists (apps call WebView statics in Application.onCreate). */
     @Implementation protected static boolean isWebViewSupported() { return System.getProperty("apklayer.webviewprovider") != null; }
 
+    /** The renderer preloads the provider's library by asking the webviewupdate service which it is; ours (ShadowHostServiceManager) names none and
+     * the framework reads the null answer. Chromium loads its library itself: say the preload is not for this package. */
+    @Implementation protected static int loadWebViewNativeLibraryFromPackage(String packageName, ClassLoader loader) { return 1; }  // LIBLOAD_WRONG_PACKAGE_NAME
+
     /** A class loader of its own, as WebViewFactory makes one on Android: Chromium, jni_zero and its bundled libraries never meet the app's copies (microG and Meet bundle Cronet). */
     private static ClassLoader providerLoader(String dir) {
         AppClassLoader loader = new AppClassLoader("webview", new java.nio.file.Path[] {new File(dir, "classes.jar").toPath(), new File(dir, "base.apk").toPath()},
