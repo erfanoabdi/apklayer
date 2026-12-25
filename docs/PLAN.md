@@ -11,8 +11,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Next release
-- New runtime bundle and version bump (old runtime hangs with the new package).
-- Ship the camera/codec libs (haydn), arm32 0.5.19 runtime, the Settings and SettingsIntelligence APKs and android-root's etc/aconfig files (owner's OK).
+- The haydn camera and codec fixes (av 0001-0009) are not in the prebuilts.
 
 ## Droidian
 - Vendor codec service can deadlock and needs a reboot.
