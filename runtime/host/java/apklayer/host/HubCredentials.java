@@ -44,7 +44,7 @@ import java.util.concurrent.TimeUnit;
  */
 final class HubCredentials extends ICredentialManager.Stub {
     static final String SERVICE = "credential", ACTION = CredentialProviderService.SERVICE_INTERFACE, PERMISSION = "android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE";
-    private static final long WAIT_S = 15;
+    private static final long WAIT_S = 45;
     private static final String GET_CANCELED = "android.credentials.GetCredentialException.TYPE_USER_CANCELED", GET_NONE = "android.credentials.GetCredentialException.TYPE_NO_CREDENTIAL",
             CREATE_CANCELED = "android.credentials.CreateCredentialException.TYPE_USER_CANCELED", CREATE_NONE = "android.credentials.CreateCredentialException.TYPE_NO_CREATE_OPTIONS";
 
