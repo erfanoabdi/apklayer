@@ -99,6 +99,10 @@ try:
     instance.inject('hello.drop', 'move:140,120', 'release:140,120')
     until('the app\'s own drag dropped and ended', lambda: any('item 0 text=local drag' in l for l in seen[mark:]) and any('ended taken=true' in l for l in seen[mark:]), 10)
     print('PASS startDragAndDrop inside the app -> drop on its OnDragListener', flush=True)
+    # the app's global drag, long-pressed with the real pointer (the app: right half) and released on the source window (its text box: top left)
+    instance.keys('abs:750,250', 'down', 'sleep:1000', 'abs:700,250', 'abs:520,240', 'abs:300,220', 'abs:250,200', 'sleep:500', 'up')
+    until('the desktop window receiving the app\'s drag', lambda: 'source got local drag' in src_out, 10)
+    print('PASS app drag (DRAG_FLAG_GLOBAL) -> dropped on a desktop window', flush=True)
 finally:
     instance.stop()
     for p in reversed(procs):

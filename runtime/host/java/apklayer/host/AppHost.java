@@ -213,6 +213,7 @@ public final class AppHost implements Runnable {
         text.shell = shell;
         text.clipboard.shell = shell;
         text.followShowRequests();
+        if (shell != null) HostDrag.toDesktop = text.clipboard::dragOut;
         app.getSystemService(android.content.ClipboardManager.class).addPrimaryClipChangedListener(text::onAppClipboardChanged);
         HostKeyStore.install();
         HostDrag.install();

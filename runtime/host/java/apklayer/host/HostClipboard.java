@@ -200,6 +200,21 @@ final class HostClipboard {
 
     /** The app's primary clip changed: true when it has HTML, an image or files (sent as a rich copy), false for the plain text path. */
     boolean out(ClipData clip) {
+        return out(clip, false);
+    }
+
+    /** A drag that left the app's window: the same files and bytes as a copy, text alone too. */
+    void dragOut(ClipData clip) {
+        if (out(clip, true) || shell == null) return;
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < clip.getItemCount(); i++) {
+            CharSequence t = clip.getItemAt(i).getText();
+            if (t != null) text.append(text.length() > 0 ? "\n" : "").append(t);
+        }
+        if (text.length() > 0) shell.sendClipboardRich(text.toString(), "", "", "", "", "", true);
+    }
+
+    private boolean out(ClipData clip, boolean drag) {
         android.content.ContentResolver cr = RuntimeEnvironment.getApplication().getContentResolver();
         String html = null, imageMime = null;
         Uri imageUri = null;
@@ -261,8 +276,10 @@ final class HostClipboard {
                 }
                 if (htmlBytes == null && imageBytes == null && count == 0 && textBytes.length == 0) return;
                 int sig = sig(plain, htmlText, imageBytes, fileSig.toString());
-                if (sig == lastSig) { drop(filesDir); return; }
-                lastSig = sig;
+                if (!drag) {
+                    if (sig == lastSig) { drop(filesDir); return; }
+                    lastSig = sig;
+                }
                 String htmlPath = "", imagePath = "", textPath = "", inline = plain;
                 if (htmlBytes != null) { Path p = Files.createTempFile(d, "out-", ".html"); Files.write(p, htmlBytes); open(p); htmlPath = p.toString(); }
                 if (imageBytes != null) { Path p = Files.createTempFile(d, "out-", ".img"); Files.write(p, imageBytes); open(p); imagePath = p.toString(); }
@@ -270,7 +287,7 @@ final class HostClipboard {
                 else if (textBytes.length == 0) inline = "";
                 System.out.println("[apklayer] clipboard to the system (rich: " + textBytes.length + " text bytes, html " + (htmlBytes == null ? 0 : htmlBytes.length)
                         + " bytes, image " + (imageBytes == null ? 0 : imageBytes.length) + " bytes, files " + count + ")");
-                if (shell != null) shell.sendClipboardRich(inline, htmlPath, imageBytes == null ? "" : mime, imagePath, textPath, filesDir);
+                if (shell != null) shell.sendClipboardRich(inline, htmlPath, imageBytes == null ? "" : mime, imagePath, textPath, filesDir, drag);
             } catch (IOException | RuntimeException e) {
                 System.out.println("[apklayer] clipboard copy not sent: " + e);
             }

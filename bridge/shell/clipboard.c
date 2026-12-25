@@ -470,11 +470,19 @@ static void src_cancelled(void *d, struct wl_data_source *s)
     source_destroy(s);
 }
 static void src_dnd_drop(void *d, struct wl_data_source *s) { (void)d; (void)s; }
-static void src_dnd_finished(void *d, struct wl_data_source *s) { (void)d; (void)s; }
+static void src_dnd_finished(void *d, struct wl_data_source *s) { (void)d; source_destroy(s); }  /* drags only: a selection's source never gets it */
 static void src_action(void *d, struct wl_data_source *s, uint32_t a) { (void)d; (void)s; (void)a; }
 static const struct wl_data_source_listener src_listener = {
     .target = src_target, .send = src_send, .cancelled = src_cancelled,
     .dnd_drop_performed = src_dnd_drop, .dnd_finished = src_dnd_finished, .action = src_action };
+
+static struct wl_surface *drag_from;  /* set while the publish below is a drag, not a copy */
+void clipboard_drag_out(struct client *c, const uint8_t *p, size_t len)
+{
+    drag_from = pointer_drag_origin(c);
+    if (drag_from) clipboard_set_rich(c, p, len);
+    drag_from = NULL;
+}
 
 /* The app copied something: become the selection owner. Takes the buffers. */
 void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, size_t hlen, char *img, size_t ilen, const char *img_mime, char *uris, size_t ulen, const char *files_dir)
@@ -485,9 +493,10 @@ void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, si
     uint64_t sig = clip_sig(h, n);
     struct source_clip *old = our_source ? wl_data_source_get_user_data(our_source) : NULL;
     struct source_clip *src = (data_dev && data_mgr && (tlen || html || img || uris)) ? calloc(1, sizeof *src) : NULL;
-    if (html || img || uris) c->last_rich_sig = sig;  /* suppress an echo to the source JVM only */
+    if (drag_from) old = NULL;  /* a drag is no copy: the selection stays */
+    else if (html || img || uris) c->last_rich_sig = sig;  /* suppress an echo to the source JVM only */
     else { c->last_rich_sig = 0; if (tlen) remember(c, text, tlen); }
-    lomiri_clip_publish(text, tlen, html, n[1], img, n[2], img_mime);
+    if (!drag_from) lomiri_clip_publish(text, tlen, html, n[1], img, n[2], img_mime);
     if (!src || (old && old->sig == sig)) {
         free(src); free(text); free(html); free(img); free(uris);
         if (files_dir) clip_rmdir(files_dir);
@@ -507,6 +516,13 @@ void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, si
     if (html) wl_data_source_offer(s, "text/html");
     if (img) wl_data_source_offer(s, src->img_mime);
     if (uris) wl_data_source_offer(s, "text/uri-list");
+    if (drag_from) {  /* destroyed when the compositor says finished or cancelled */
+        if (wl_data_source_get_version(s) >= WL_DATA_SOURCE_SET_ACTIONS_SINCE_VERSION) wl_data_source_set_actions(s, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+        wl_data_device_start_drag(data_dev, s, drag_from, NULL, last_input_serial);
+        pointer_drag_taken();
+        if (debug_input) fprintf(stderr, "[shell] drag from app (%zu bytes text)\n", tlen);
+        return;
+    }
     wl_data_device_set_selection(data_dev, s, last_input_serial);
     if (our_source) source_destroy(our_source);
     our_source = s;

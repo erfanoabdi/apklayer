@@ -19,7 +19,7 @@ final class ShellClient {
     /** The title the display HAL gives its window (bridge/hals/graphics display, opened by the composer). */
     private static final byte[] DISPLAY_WINDOW = System.getProperty("apklayer.displaywindow", "apklayer").getBytes(StandardCharsets.UTF_8);
     private static final int INPUT = 101, CLOSE = 103, KEY = 105, SCROLL = 106, TABLET = 117,
-            CONFIGURE = 107, STATE = 108, CLIPBOARD = 109, CLIPBOARD_SET = 5, CLIPBOARD_RICH = 130, CLIPBOARD_SET_RICH = 60, DROP = 131, DRAG = 132, TEXT_INPUT = 6, IME = 110, TOUCH = 111,
+            CONFIGURE = 107, STATE = 108, CLIPBOARD = 109, CLIPBOARD_SET = 5, CLIPBOARD_RICH = 130, CLIPBOARD_SET_RICH = 60, DRAG_OUT = 61, DROP = 131, DRAG = 132, TEXT_INPUT = 6, IME = 110, TOUCH = 111,
             LAYOUT = 118, PAD_DEVICE = 119, PAD_EVENT = 120, PAD_RUMBLE = 19, DISPLAY = 112, VSYNC = 113, VSYNC_REQUEST = 7, DECOR_DARK = 13, WINDOW_MODE = 15, NAVBAR = 16, FULLSCREEN = 18;
     private static final int POINTER_CAPTURE = 20, MOUSE = 121;
     private static final int WINDOW_ID = 1;
@@ -126,10 +126,11 @@ final class ShellClient {
     }
 
     /** The app copied HTML and/or an image: files in the shell's clip directory (HostClipboard); the shell reads and unlinks them. */
-    void sendClipboardRich(String text, String htmlPath, String imageMime, String imagePath, String textPath, String filesDir) {
+    /** drag: not a copy, the app's drag going on to the desktop. */
+    void sendClipboardRich(String text, String htmlPath, String imageMime, String imagePath, String textPath, String filesDir, boolean drag) {
         try {
             byte[] t = text.getBytes(StandardCharsets.UTF_8), rest = (htmlPath + "\0" + imageMime + "\0" + imagePath + "\0" + textPath + "\0" + filesDir + "\0").getBytes(StandardCharsets.UTF_8);
-            send(CLIPBOARD_SET_RICH, buf(4 + t.length + rest.length).putInt(t.length).put(t).put(rest));
+            send(drag ? DRAG_OUT : CLIPBOARD_SET_RICH, buf(4 + t.length + rest.length).putInt(t.length).put(t).put(rest));
         } catch (IOException e) {
             System.out.println("[apklayer] clipboard send failed: " + e);
         }

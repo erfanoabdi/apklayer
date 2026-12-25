@@ -13,14 +13,16 @@ import org.robolectric.util.ReflectionHelpers;
 /**
  * View.startDragAndDrop inside the app (what Android's DragDropController does): Robolectric's window session only records the data, so the pointer that
  * holds the drag is turned into DragEvents here. The app's touch is cancelled, views get STARTED, LOCATION, DROP and ENDED. Main thread only.
- * shortcut: one window (the top one when the drag starts) and no drag shadow drawn; other windows and the desktop when an app needs them.
+ * A DRAG_FLAG_GLOBAL drag with data that leaves the window becomes a desktop drag (the shell's wl_data_device).
+ * shortcut: one window (the top one when the drag starts) and no drag shadow drawn; other windows when an app needs them.
  */
 final class HostDrag {
     private static View root;  // non-null while a drag is on
     private static ClipData clip;
     private static ClipDescription description;
     private static Object localState;
-    private static boolean cancelled;
+    private static boolean cancelled, global;
+    static java.util.function.Consumer<ClipData> toDesktop;  // null without a shell
 
     /** Before the first window: every ViewRootImpl keeps the session it was made with. */
     static void install() {
@@ -35,14 +37,15 @@ final class HostDrag {
                 ClipData data = null;
                 for (Object a : args) if (a instanceof ClipData c) data = c;
                 ClipData dragged = data;
+                boolean wide = args[1] instanceof Integer flags && (flags & View.DRAG_FLAG_GLOBAL) != 0;
                 // after View.startDragAndDrop has returned: only then ViewRootImpl holds the local state
-                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> start(dragged));
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> start(dragged, wide));
             } else if (method.getName().equals("cancelDragAndDrop")) end(false);
             return result;
         }));
     }
 
-    private static void start(ClipData data) {
+    private static void start(ClipData data, boolean wide) {
         List<View> views = ReflectionHelpers.getField(android.view.WindowManagerGlobal.getInstance(), "mViews");
         end(false);
         root = HostWindows.topWindow(views, -1, -1);
@@ -51,6 +54,7 @@ final class HostDrag {
         description = data == null ? new ClipDescription("drag", new String[0]) : data.getDescription();
         localState = ReflectionHelpers.getField(root.getViewRootImpl(), "mLocalDragState");
         cancelled = false;
+        global = wide;
         send(DragEvent.ACTION_DRAG_STARTED, 0, 0, false);
     }
 
@@ -70,7 +74,10 @@ final class HostDrag {
             cancelled = true;
         }
         if (action == MotionEvent.ACTION_CANCEL) end(false);
-        else {
+        else if (action == MotionEvent.ACTION_MOVE && global && clip != null && toDesktop != null && (x < 0 || y < 0 || x >= root.getWidth() || y >= root.getHeight())) {
+            toDesktop.accept(clip);  // the compositor's drag from here: the app gets ENDED, not knowing the outcome
+            end(false);
+        } else {
             send(DragEvent.ACTION_DRAG_LOCATION, x, y, false);
             if (action == MotionEvent.ACTION_UP) end(send(DragEvent.ACTION_DROP, x, y, false));
         }

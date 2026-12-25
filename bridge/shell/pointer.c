@@ -133,6 +133,11 @@ static void ptr_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surfa
     pointer_focus = NULL;
     pointer_decor_win = pointer_nav_win = NULL;
 }
+struct wl_surface *pointer_drag_origin(struct client *c)
+{
+    return ptr_down && pointer_focus && W_TARGET(pointer_focus) == c ? pointer_focus->surface : NULL;
+}
+void pointer_drag_taken(void) { ptr_down = 0; }  /* no release will come, and the leave must not send the app one */
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
 {
     (void)d; (void)p; (void)t;

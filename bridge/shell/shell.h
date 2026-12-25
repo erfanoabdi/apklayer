@@ -144,6 +144,7 @@ enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, T
 #define MSG_CLIPBOARD_SET 5
 #define MSG_PREPARE 23       /* `apklayer run` -> shell: {i32 neural}: an app with frame generation starts, prepare it now (sharpen_win_ahead) */
 #define MSG_CLIPBOARD_SET_RICH 60  /* app -> shell: text, HTML and an image by files (clipboard_rich.c) */
+#define MSG_DRAG_OUT 61         /* app -> shell: the body of 60: the app's own drag left its window with the button held, it goes on as a desktop drag */
 #define MSG_CLIPBOARD_RICH 130     /* shell -> app: the same for the system selection */
 enum { EV_DOWN = 0, EV_UP = 1, EV_MOVE = 2, EV_HOVER = 3, EV_SECONDARY = 4, EV_KEY = 100 };
 #define MAX_CLIENTS 32
@@ -333,6 +334,9 @@ int clip_copy_in(const char *uris, size_t len, char *dir, size_t size);  /* the 
 void clip_rmdir(const char *dir);  /* a dir of the clip directory and its files (nothing outside it) */
 int clip_new_file(const char *ext, char *path, size_t size);  /* a new 0600 file in the clip directory: fd, its path in `path`; -1 */
 void clipboard_set_rich(struct client *c, const uint8_t *p, size_t len);
+void clipboard_drag_out(struct client *c, const uint8_t *p, size_t len);  /* clipboard.c */
+struct wl_surface *pointer_drag_origin(struct client *c);  /* pointer.c: c's window the left button is held on (NULL: none) */
+void pointer_drag_taken(void);  /* pointer.c: the compositor has the button from here on */
 /* clipboard.c: become the selection owner with these malloc'ed buffers (taken over; html and img may be NULL) */
 void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, size_t hlen, char *img, size_t ilen, const char *img_mime, char *uris, size_t ulen, const char *files_dir);
 void clipboard_pollfds(struct pollfd *p);

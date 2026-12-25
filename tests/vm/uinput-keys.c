@@ -3,6 +3,7 @@
  *   key:<evdev code>        press+release        combo:<mod>+<code>   mod = alt|super|ctrl|shift
  *   abs:<x>,<y>             absolute pointer, in permille of the screen (500,500 = centre)
  *   click | rclick          left / right button at the pointer      wheel:<notches> (+ = up)
+ *   down | up             press / release the left button
  *   drag:<x1>,<y1>,<x2>,<y2>      left-button drag (title bar move, edge resize)
  *   altdrag:<x1>,<y1>,<x2>,<y2>   hold Alt, right button down at (x1,y1), drag to (x2,y2), release
  *   res:<n>               the unit of abs/drag/altdrag coordinates from now on: 1/n of the screen (default 1000; 32767 = the device's own steps, a pixel on any screen)
@@ -98,6 +99,8 @@ int main(int argc, char **argv)
         else if (sscanf(a, "sleep:%d", &x) == 1) usleep((useconds_t)x * 1000);
         else if (sscanf(a, "abs:%d,%d", &x, &y) == 2) pabs(x, y);
         else if (sscanf(a, "res:%d", &x) == 1 && x > 0) res = x;
+        else if (!strcmp(a, "down")) pbtn(BTN_LEFT, 1);  /* a held left button: a long press, a drag in steps */
+        else if (!strcmp(a, "up")) pbtn(BTN_LEFT, 0);
         else if (!strcmp(a, "click")) { pbtn(BTN_LEFT, 1); usleep(50000); pbtn(BTN_LEFT, 0); usleep(100000); }
         else if (!strcmp(a, "rclick")) { pbtn(BTN_RIGHT, 1); usleep(50000); pbtn(BTN_RIGHT, 0); usleep(100000); }
         else if (sscanf(a, "wheel:%d", &x) == 1) {
