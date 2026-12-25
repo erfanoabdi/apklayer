@@ -655,6 +655,11 @@ final class HubDirectory extends Binder {
                 if (target != null) HubProtocol.call(target.endpoint(), HubProtocol.ENDPOINT, HubProtocol.ENDPOINT_RAISE, parcel -> {}, answer -> null);
                 reply.writeNoException(); return true;
             }
+            case HubProtocol.DATA_SIZES -> {
+                Peer caller = caller(); String[] names = request.createStringArray(); request.enforceNoDataAvail();
+                long[] sizes = installer.dataSizes(caller, names);
+                reply.writeNoException(); reply.writeLongArray(sizes); return true;
+            }
             case HubProtocol.PACKAGE_OP -> {
                 Peer caller = caller(); String op = request.readString(), pkg = request.readString(); IBinder observer = request.readStrongBinder(); request.enforceNoDataAvail();
                 installer.packageOp(caller, op, pkg, observer); reply.writeNoException(); return true;

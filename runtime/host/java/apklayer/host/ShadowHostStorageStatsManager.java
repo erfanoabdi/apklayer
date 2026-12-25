@@ -86,13 +86,22 @@ public class ShadowHostStorageStatsManager {
     /** installd's split: code = the APKs, data = the data directory (cache included), cache = its cache and code_cache. */
     private static StorageStats stats(List<ApplicationInfo> apps) {
         StorageStats stats = new StorageStats();
+        List<String> hidden = new java.util.ArrayList<>();
         for (ApplicationInfo app : apps) {
             stats.codeBytes += size(app.sourceDir);
             if (app.splitSourceDirs != null) for (String split : app.splitSourceDirs) stats.codeBytes += size(split);
             String data = dataDir(app);
             if (data == null) continue;
+            if (!app.packageName.equals(RuntimeEnvironment.getApplication().getPackageName()) && data.equals(app.dataDir) && HubClient.connected()) {
+                hidden.add(app.packageName);  // the sandbox mounts no other app's data here: the hub measures them, all in one go
+                continue;
+            }
             stats.dataBytes += size(data);
             for (String cache : cacheDirs(data)) stats.cacheBytes += size(cache);
+        }
+        if (!hidden.isEmpty()) {
+            long[] sizes = HubClient.current().dataSizes(hidden.toArray(String[]::new));
+            for (int i = 0; i < hidden.size(); i++) { stats.dataBytes += sizes[2 * i]; stats.cacheBytes += sizes[2 * i + 1]; }
         }
         return stats;
     }

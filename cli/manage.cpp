@@ -185,6 +185,15 @@ int clearCache(const Layout& l, const Instance& inst, const std::string& package
     return 0;
 }
 
+int dataSizes(const Instance& inst, const std::vector<std::string>& packages) {
+    std::vector<std::pair<std::string, std::string>> apps;
+    for (const std::string& package : packages) {
+        if (package.empty() || package[0] == '.' || package.find('/') != std::string::npos) die("not a package: " + package);
+        apps.emplace_back(package, inst.appData(package));
+    }
+    return printDataSizes(apps) ? 0 : 1;
+}
+
 void listInstances(const Layout& l) {
     for (const std::string& name : listDir(join(l.dataHome, "apklayer"))) {
         std::string root = join(l.dataHome, "apklayer/" + name);

@@ -148,6 +148,26 @@ final class HubInstaller {
     }
 
     /** Settings' App info: forceStopPackage, clearApplicationUserData, deleteApplicationCacheFiles; a package may do all three to itself. */
+    /** StorageStats of other apps under the sandbox: `apklayer data-size` reads what the caller's mount namespace does not hold. Two numbers per name. */
+    long[] dataSizes(HubDirectory.Peer caller, String[] names) {
+        if (caller == null || !packages.holds(caller.name(), "android.permission.PACKAGE_USAGE_STATS")) throw new SecurityException("app sizes need PACKAGE_USAGE_STATS");
+        long[] sizes = new long[2 * names.length];
+        List<String> command = new ArrayList<>(List.of(System.getProperty("apklayer.cli"), "data-size"));
+        for (String name : names) if (packages.get(name) != null) command.add(name);  // installed ones: nothing else becomes a path
+        if (command.size() == 2) return sizes;
+        Map<String, String[]> found = new HashMap<>();
+        try {
+            Process measure = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            for (String line : new String(measure.getInputStream().readAllBytes()).split("\n")) { String[] part = line.split(" "); if (part.length == 3) found.put(part[0], part); }
+            if (measure.waitFor() != 0) System.out.println("[apklayer-hub] app sizes: data-size failed");
+        } catch (IOException | InterruptedException failure) { System.out.println("[apklayer-hub] app sizes: " + failure); }
+        for (int i = 0; i < names.length; i++) {
+            String[] part = found.get(names[i]);
+            if (part != null) { sizes[2 * i] = Long.parseLong(part[1]); sizes[2 * i + 1] = Long.parseLong(part[2]); }
+        }
+        return sizes;
+    }
+
     void packageOp(HubDirectory.Peer caller, String op, String pkg, IBinder observer) {
         String permission = switch (op) {
             case "force-stop" -> "android.permission.FORCE_STOP_PACKAGES";

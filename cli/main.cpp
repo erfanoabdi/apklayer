@@ -241,6 +241,7 @@ int main(int argc, char** argv) {
     if (cmd == "report") return reportCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "clear-data" && n == 2) return clearData(layout, inst, args[1]);
     if (cmd == "clear-cache" && n == 2) return clearCache(layout, inst, args[1]);
+    if (cmd == "data-size" && n >= 2) return dataSizes(inst, std::vector<std::string>(args.begin() + 1, args.end()));  // for the hub (StorageStats under the sandbox)
     if (cmd == "stop" && n == 2) return stopApp(layout, inst, args[1]);
     if (cmd == "remove-all") return removeAllCommand(layout, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "instances") { listInstances(layout); return 0; }

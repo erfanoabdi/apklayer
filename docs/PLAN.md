@@ -27,7 +27,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Droidian: no real sensors when sensorfwd does not answer (seen beside Waydroid's sensor service); apklayer uses the fake ones.
 - Drag and drop: no hover feedback, no app to desktop.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
-- Sandbox: Settings shows 0 for another app's data and cache sizes.
 - Native test `fault-chain` aborts on Debian 13 (x86_64).
 - Flaky tests: credentials, spare-race, native-surface.
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.

@@ -36,5 +36,7 @@ std::vector<std::string> driveRoots();
 uid_t appUidOf(uid_t hostUid);
 // The user owns dir again (an app's data after the sandbox ran it as its own uid): before it is removed, or used without the sandbox.
 void reclaim(const std::string& dir);
+// Prints "<name> <bytes> <cache bytes>" for each {name, directory}, whoever of the sandbox's uids owns the files.
+bool printDataSizes(const std::vector<std::pair<std::string, std::string>>& apps);
 
 }  // namespace apklayer

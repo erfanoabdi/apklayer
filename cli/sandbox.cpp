@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <ftw.h>
 #include <grp.h>
 #include <pwd.h>
@@ -585,19 +586,17 @@ bool grantPath(const Instance& inst, int pid, const std::string& path) {
     return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
-void reclaim(const std::string& dir) {
-    struct stat st{};
-    if (lstat(dir.c_str(), &st) != 0 || st.st_uid == getuid()) return;
+// Runs `work` in a user namespace of its own (the instance's may be down): there the app uids are mapped and the user may read and chown them.
+static bool asSandboxRoot(const std::function<bool()>& work) {
     int go[2], done[2];
     if (pipe2(go, O_CLOEXEC) != 0 || pipe2(done, O_CLOEXEC) != 0) die("pipe failed");
     pid_t worker = fork();
-    if (worker == 0) {  // a user namespace of its own (the instance's may be down): there the app uids are mapped and the user may chown them
+    if (worker == 0) {
         char byte;
         if (unshare(CLONE_NEWUSER) != 0) _exit(1);
         (void)!write(go[1], "x", 1);
         if (read(done[0], &byte, 1) != 1 || byte != 'y') _exit(1);
-        chownTree(dir, 1000);
-        _exit(0);
+        _exit(work() ? 0 : 1);
     }
     char byte = 0;
     bool mapped = read(go[0], &byte, 1) == 1 && writeMaps(worker);
@@ -605,7 +604,35 @@ void reclaim(const std::string& dir) {
     int status = 0;
     waitpid(worker, &status, 0);
     for (int fd : {go[0], go[1], done[0], done[1]}) close(fd);
-    if (!mapped || !WIFEXITED(status) || WEXITSTATUS(status) != 0) fprintf(stderr, "apklayer: cannot take %s back from the sandbox's uids\n", dir.c_str());
+    return mapped && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+void reclaim(const std::string& dir) {
+    struct stat st{};
+    if (lstat(dir.c_str(), &st) != 0 || st.st_uid == getuid()) return;
+    if (!asSandboxRoot([&] { chownTree(dir, 1000); return true; })) fprintf(stderr, "apklayer: cannot take %s back from the sandbox's uids\n", dir.c_str());
+}
+
+static void addSizes(const std::string& dir, bool cache, int depth, uint64_t out[2]) {
+    for (const std::string& name : listDir(dir)) {
+        const std::string path = dir + "/" + name;
+        struct stat st{};
+        if (lstat(path.c_str(), &st) != 0) continue;  // links are not followed: an app's own could point anywhere
+        bool cached = cache || (depth < 2 && (name == "cache" || name == "code_cache"));  // app/cache, device/code_cache, ...
+        if (S_ISDIR(st.st_mode)) addSizes(path, cached, depth + 1, out);
+        else if (S_ISREG(st.st_mode)) { out[0] += (uint64_t)st.st_size; if (cached) out[1] += (uint64_t)st.st_size; }
+    }
+}
+
+bool printDataSizes(const std::vector<std::pair<std::string, std::string>>& apps) {
+    return asSandboxRoot([&] {
+        for (const auto& [name, dir] : apps) {
+            uint64_t sizes[2] = {0, 0};
+            addSizes(dir, false, 0, sizes);
+            printf("%s %llu %llu\n", name.c_str(), (unsigned long long)sizes[0], (unsigned long long)sizes[1]);
+        }
+        return fflush(stdout) == 0;
+    });
 }
 
 }  // namespace apklayer
