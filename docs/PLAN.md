@@ -22,7 +22,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## Bugs
 - Ubuntu Touch: apklayer's window can stay frozen after switching away during setup, until Lomiri restarts (#18).
-- Ubuntu Touch: keyboard fixes not yet checked on a phone (#24).
 - Wanted: stop an instance when no app is running (#25; would end background notifications).
 - UTM: the `webview` test group fails.
 - Settings: App info's buttons untested.
