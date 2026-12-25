@@ -47,7 +47,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Shell: a GPU reset is not noticed.
 - arm32 on x86_64: gamepads, large video.
 - Desktop: Android keyboard shows no window (only its text works; service processes cannot own windows yet).
-- Clipboard: no paste in manager on Lomiri/GNOME (prebuilt Slint needs data-control there); UT copies HTML/images as text.
+- Clipboard: no paste in manager on Lomiri; UT copies HTML/images as text.
 - Android Auto: wired rerun, usb-moded handover, fastboot resets, wireless.
 - Build server: stale `.find-ignore`; codec2 crop patch only on the server.
 

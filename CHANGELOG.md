@@ -10,8 +10,8 @@
 ## 2026-12-25: plan cleanup: VP9 already decodes asynchronously
 - The "VP9 async decoder" line predates 2026-12-10, when VP8/VP9 moved to ReorderedDecoder (entry of that day); removed.
 
-## 2026-12-25: why the manager cannot paste on GNOME
-- UTM (GNOME), search field focused, real Ctrl+V: keys arrive, nothing is pasted, the manager creates no `wl_data_device`. Slint 1.18.1's winit backend uses `arboard` with `wayland-data-control`, which Mutter does not offer, so it reads the X11 clipboard, which XWayland does not get while a Wayland window has focus. Needs a change in Slint (we ship its prebuilt library); not fixed.
+## 2026-12-25: the manager's paste works on GNOME
+- UTM, real Ctrl+V into the search field pastes the Wayland clipboard. Slint's `arboard` has no data-control on Mutter and reads it through XWayland. An earlier entry today said it failed: that test started the manager without `DISPLAY`. Lomiri not retested.
 
 ## 2026-12-25: #18 (window frozen after switching away during setup), partly looked at
 - haydn on UT 24.04, 0.5.27, fresh data: Lomiri suspends the manager (state T) when another app is opened; `apklayer setup` under it keeps downloading and installing. The reporter's log shows the same.
