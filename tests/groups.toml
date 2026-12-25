@@ -773,7 +773,7 @@ run = ["tests/vm/newpipe-media.sh"]
 optional = true  # needs tools/host-setup/sandbox.sh once (uidmap, subordinate ids, the AppArmor profile, render nodes)
 apps = ["hello-sandbox"]
 needs = ["com.android.providers.settings"]  # the isolated service's Settings.Secure read (SSAID) goes to the real SettingsProvider
-run = ["tests/vm/sandbox.sh", "tests/vm/sandbox-shield.sh", "STORE=1 tests/vm/sandbox-shield.sh", "CHAIN=1 tests/vm/sandbox-shield.sh", "g++ -std=c++20 tests/native/nvidia-modprobe.cpp -o /tmp/nvidia-modprobe-$APKLAYER_INSTANCE && /tmp/nvidia-modprobe-$APKLAYER_INSTANCE; r=$?; rm -f /tmp/nvidia-modprobe-$APKLAYER_INSTANCE; exit $r"]  # the second: the NVIDIA node -> nvidia-modprobe arguments of the broker
+run = ["tests/vm/sandbox.sh", "tests/vm/shell-hello.py", "tests/vm/sandbox-shield.sh", "STORE=1 tests/vm/sandbox-shield.sh", "CHAIN=1 tests/vm/sandbox-shield.sh", "g++ -std=c++20 tests/native/nvidia-modprobe.cpp -o /tmp/nvidia-modprobe-$APKLAYER_INSTANCE && /tmp/nvidia-modprobe-$APKLAYER_INSTANCE; r=$?; rm -f /tmp/nvidia-modprobe-$APKLAYER_INSTANCE; exit $r"]  # the second: the NVIDIA node -> nvidia-modprobe arguments of the broker
 
 [otr2-probe]
 # the same with the window scale changed while the game runs (100 -> 200 -> 100 %), tap and click

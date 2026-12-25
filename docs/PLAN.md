@@ -21,7 +21,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## Bugs
 - Ubuntu Touch: apklayer's window can stay frozen after switching away during setup, until Lomiri restarts (#18).
-- Ubuntu Touch: a window cannot be raised (Lomiri has no xdg-activation), so Back to another app's screen does not switch back.
+- Ubuntu Touch: Lomiri has no window raise; Back to the caller's window is untested there.
 - Wanted: stop an instance when no app is running (#25; would end background notifications).
 - Droidian: with the screen off, the power saver freezes apklayer, so setup or an app install stalls until it wakes.
 - Droidian: no real sensors when sensorfwd does not answer (seen beside Waydroid's sensor service); apklayer uses the fake ones.
@@ -30,7 +30,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - First start: Settings' main thread sometimes blocks for over 5 s.
 - Sandbox: Settings shows 0 for another app's data and cache sizes.
 - Native test `fault-chain` aborts on Debian 13 (x86_64).
-- Flaky tests: spare-race, native-surface.
+- Flaky tests: credentials, spare-race, native-surface.
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
 - Video encoding is software only.
@@ -56,7 +56,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Build server: stale `.find-ignore`; codec2 crop patch only on the server.
 
 ## Checks still to run
-- Back from a screen another app opened: the caller's window comes to the front with real input (Droidian).
+- Back from a screen another app opened: the caller's window comes to the front with real input (phone, Droidian).
 - Droidian: install WhatsApp with the converter's 1 GB cap.
 - AV1 through VA; Intel Arc/Xe buffers and VP8.
 - Game A/B for berberis 0304 and 0306.

@@ -95,7 +95,10 @@ int appinfo_peer_is(int fd, const char *package)
 {
     uid_t uid;
     char value[32];
-    long start = first_subordinate();
-    if (!*package || strchr(package, '/') || !strcmp(package, "..") || start < 0 || !peer_uid(fd, &uid)) return 0;
-    return record(package, "uid=", value, sizeof value) && atol(value) >= 10000 && (long)uid == start + atol(value) - 10000;
+    if (!*package || strchr(package, '/') || !strcmp(package, "..") || !peer_uid(fd, &uid) || !record(package, "uid=", value, sizeof value)) return 0;
+    long app = atol(value);
+    if (app < 10000) return 0;
+    if ((long)uid == app) return 1;  /* a shell started inside the sandbox's user namespace sees Android's own uids */
+    long start = first_subordinate();  /* one outside it, the user's subordinate ids */
+    return start >= 0 && (long)uid == start + app - 10000;
 }
