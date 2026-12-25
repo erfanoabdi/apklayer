@@ -8,6 +8,12 @@ import org.robolectric.shadows.ShadowApplicationPackageManager;
 /** Robolectric's package manager lacks signing-certificate checks (apps use them to trust callers, e.g. media browsers). */
 @Implements(className = "android.app.ApplicationPackageManager")
 public class ShadowHostPackageManager extends ShadowApplicationPackageManager {
+    @org.robolectric.annotation.Implementation
+    protected void deleteApplicationCacheFiles(String packageName, android.content.pm.IPackageDataObserver observer) {
+        HubClient.attachEarly();
+        if (HubClient.connected()) HubClient.current().packageOp("clear-cache", packageName, observer);
+    }
+
     @org.robolectric.annotation.RealObject private android.app.ApplicationPackageManager real;
 
     /** As PackageManagerService: the package's signers and rotated-away keys, as getPackageInfo shows them (microG's spoofed one included), against a raw X.509 certificate or its SHA-256. */

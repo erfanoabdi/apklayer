@@ -27,8 +27,21 @@ final class StorageStatsCheck implements Check {
             catch (SecurityException expected) { /* as on Android */ }
             try { stats.queryStatsForUser(StorageManager.UUID_DEFAULT, Process.myUserHandle()); throw new AssertionError("the user's stats without PACKAGE_USAGE_STATS"); }
             catch (SecurityException expected) { /* as on Android */ }
+            // Settings' Clear cache and Clear storage: an app may clear its own cache; another's need the signature permissions
+            java.lang.reflect.Method clearCache = null, clearData = android.app.ActivityManager.class.getMethod("clearApplicationUserData", String.class, Class.forName("android.content.pm.IPackageDataObserver"));
+            for (java.lang.reflect.Method m : android.content.pm.PackageManager.class.getMethods()) if (m.getName().equals("deleteApplicationCacheFiles")) clearCache = m;
+            refused(clearCache, context.getPackageManager(), "cache");
+            refused(clearData, context.getSystemService(android.app.ActivityManager.class), "data");
+            clearCache.invoke(context.getPackageManager(), context.getPackageName(), null);
+            for (int i = 0; i < 100 && cached.exists(); i++) Thread.sleep(50);
+            Check.require(!cached.exists(), "own cache not cleared");
             return "volume " + total / (1 << 30) + " GB, " + free / (1 << 20) + " MiB free; app " + own.getAppBytes() / 1024 + " KiB code, "
                     + own.getDataBytes() / 1024 + " KiB data, " + own.getCacheBytes() / 1024 + " KiB cache";
         } finally { cached.delete(); }
+    }
+
+    private static void refused(java.lang.reflect.Method method, Object manager, String what) throws Exception {
+        try { method.invoke(manager, "hello.accounts", null); throw new AssertionError("another app's " + what + " cleared without permission"); }
+        catch (java.lang.reflect.InvocationTargetException refused) { Check.require(refused.getCause() instanceof SecurityException, what + ": " + refused.getCause()); }
     }
 }

@@ -21,6 +21,20 @@ public class ShadowHostActivityManager extends ShadowActivityManager {
         return HubActivityManager.service(ShadowActivityManager.getService());
     }
 
+    /** Robolectric's only notes the call: the hub removes the data (this instance's), ends the app and tells the observer. */
+    @Implementation
+    @Override
+    protected boolean clearApplicationUserData(String packageName, android.content.pm.IPackageDataObserver observer) {
+        HubClient.attachEarly();
+        if (!HubClient.connected()) return false;
+        HubClient.current().packageOp("clear-data", packageName, observer);
+        return true;
+    }
+
+    @Implementation
+    @Override
+    protected boolean clearApplicationUserData() { return clearApplicationUserData(org.robolectric.RuntimeEnvironment.getApplication().getPackageName(), null); }
+
     /** What the device reports (dalvik.vm.heapgrowthlimit, 256 in apklayer.prop); Robolectric's shadow answers a fixed 16. getLargeMemoryClass is not shadowed (heapsize). */
     @Implementation
     @Override

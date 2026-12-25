@@ -649,6 +649,10 @@ final class HubDirectory extends Binder {
                 Peer caller = caller(); String pkg = request.readString(); IBinder status = request.readStrongBinder(); boolean now = request.readBoolean(); request.enforceNoDataAvail();
                 installer.uninstall(caller, pkg, status, now); reply.writeNoException(); return true;
             }
+            case HubProtocol.PACKAGE_OP -> {
+                Peer caller = caller(); String op = request.readString(), pkg = request.readString(); IBinder observer = request.readStrongBinder(); request.enforceNoDataAvail();
+                installer.packageOp(caller, op, pkg, observer); reply.writeNoException(); return true;
+            }
             case HubProtocol.VPN -> {
                 String op = request.readString();
                 if (op.equals("protect")) {  // VpnService.protect(): the owner's socket

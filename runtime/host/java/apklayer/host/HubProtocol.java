@@ -51,6 +51,7 @@ final class HubProtocol {
     static final int AUDIO_ACTIVITY = 67;  // {on}: the caller's process has a player or recorder started (PlayerBase's trackPlayer/playerEvent for AudioService; HubCallAudio.activity)
     static final int ISOLATED_OWNER = 66;  // {isolated uid} -> the package of the process that runs as it, null for none (getPackagesForUid, getNameForUid)
     static final int TOAST_SLOT = 99;  // {duration ms}: returns when the caller's toast may go on screen (one at a time over the instance, in call order: HubDirectory.toastSlot)
+    static final int PACKAGE_OP = 76;  // {op, package, observer}: force-stop, clear-data or clear-cache of a package (HubInstaller.packageOp)
     static final int NOTIFICATION_SETTINGS = 65;  // {} -> the app's notification settings page, shown by the hub; returns when the person closed it (HubPermissionPrompt.notificationSettings)
     static final int CANCEL_CREDENTIAL = 63;  // {} -> the caller's open credential question closes (BiometricPrompt's CancellationSignal; HubLockScreen.cancel)
     static final int RESTART_ON_DEATH = 62;  // {intent}: the caller's window process is ending; the hub starts that activity in a new one once the app shows no other window (HubActivities)

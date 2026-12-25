@@ -22,7 +22,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 ## Bugs
 - Ubuntu Touch: apklayer's window can stay frozen after switching away during setup, until Lomiri restarts (#18).
 - Wanted: stop an instance when no app is running (#25; would end background notifications).
-- Settings: App info's buttons untested.
 - A screen another app opens keeps its own window: Back does not return to the caller (Settings search results).
 - Converting a large app takes ~4 GB of memory (WhatsApp); the Droidian phone stopped responding doing it.
 - An instance's first start: an app can read device_provisioned as 0 (Settings writes it itself; cause unknown).

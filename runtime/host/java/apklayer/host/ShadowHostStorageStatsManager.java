@@ -92,7 +92,7 @@ public class ShadowHostStorageStatsManager {
             String data = dataDir(app);
             if (data == null) continue;
             stats.dataBytes += size(data);
-            stats.cacheBytes += size(data + "/cache") + size(data + "/code_cache");
+            for (String cache : cacheDirs(data)) stats.cacheBytes += size(cache);
         }
         return stats;
     }
@@ -103,6 +103,13 @@ public class ShadowHostStorageStatsManager {
         String storage = System.getProperty("apklayer.storage");
         File kept = storage == null ? null : new File(new File(storage).getParentFile(), "app-data/" + app.packageName);
         return kept != null && kept.isDirectory() ? kept.getPath() : app.dataDir;
+    }
+
+    /** The cache directories below a data directory: an app's own, or those of both storages under the instance's directory of the app. */
+    static List<String> cacheDirs(String data) {
+        List<String> dirs = new java.util.ArrayList<>();
+        for (String storage : new String[] {"", "/app", "/device"}) for (String cache : new String[] {"/cache", "/code_cache"}) dirs.add(data + storage + cache);
+        return dirs;
     }
 
     private static long size(String path) {

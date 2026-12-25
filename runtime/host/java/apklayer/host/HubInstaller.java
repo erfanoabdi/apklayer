@@ -147,6 +147,33 @@ final class HubInstaller {
         else askLater(request);
     }
 
+    /** Settings' App info: forceStopPackage, clearApplicationUserData, deleteApplicationCacheFiles; a package may do all three to itself. */
+    void packageOp(HubDirectory.Peer caller, String op, String pkg, IBinder observer) {
+        String permission = switch (op) {
+            case "force-stop" -> "android.permission.FORCE_STOP_PACKAGES";
+            case "clear-data" -> "android.permission.CLEAR_APP_USER_DATA";
+            default -> "android.permission.DELETE_CACHE_FILES";
+        };
+        if (caller == null || !(caller.name().equals(pkg) || packages.holds(caller.name(), permission))) throw new SecurityException(op + " of " + pkg + " needs " + permission);
+        submit(() -> {
+            boolean done = packages.get(pkg) != null;
+            if (done && op.equals("clear-cache")) {
+                Path data = Path.of(System.getProperty("apklayer.storage")).resolveSibling("app-data").resolve(pkg);
+                for (String cache : ShadowHostStorageStatsManager.cacheDirs(data.toString())) delete(Path.of(cache));
+            } else if (done) {
+                directory.stopPackage(pkg);
+                if (op.equals("clear-data")) {
+                    int[] exit = {0};
+                    run(List.of(System.getProperty("apklayer.cli"), "clear-data", pkg), exit);  // this instance's: APKLAYER_INSTANCE
+                    done = exit[0] == 0;
+                }
+            }
+            if (observer == null) return;
+            try { android.content.pm.IPackageDataObserver.Stub.asInterface(observer).onRemoveCompleted(pkg, done); }
+            catch (android.os.RemoteException gone) { /* the caller cleared itself */ }
+        });
+    }
+
     /** PackageManager.canRequestPackageInstalls: the installer asks for REQUEST_INSTALL_PACKAGES and the person allowed it as a source; {@code ask}: ask now (ACTION_MANAGE_UNKNOWN_APP_SOURCES). */
     boolean source(HubDirectory.Peer caller, boolean ask) {
         if (allowed(caller.name())) return true;
