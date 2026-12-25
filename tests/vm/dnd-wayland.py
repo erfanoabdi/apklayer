@@ -96,7 +96,16 @@ try:
     mark = len(seen)  # a drag the app starts itself (long press, View.startDragAndDrop), dropped a little further on
     instance.inject('hello.drop', 'press:60,60')
     time.sleep(1)
-    instance.inject('hello.drop', 'move:140,120', 'release:140,120')
+    instance.inject('hello.drop', 'move:140,120')
+    time.sleep(1)
+    held = tmp / 'held.png'
+    subprocess.run(['bin/apklayer', 'screenshot', 'hello.drop', str(held)], env=ENV, check=True, capture_output=True)
+    from PIL import Image
+    rgb = Image.open(held).convert('RGB').tobytes()
+    magenta = sum(r > 150 and g < 90 and b > 150 for r, g, b in zip(rgb[0::3], rgb[1::3], rgb[2::3]))
+    assert magenta > 1000, 'no drag shadow on the window: %d magenta pixels' % magenta
+    print('PASS the drag shadow is drawn while dragging (%d px)' % magenta, flush=True)
+    instance.inject('hello.drop', 'release:140,120')
     until('the app\'s own drag dropped and ended', lambda: any('item 0 text=local drag' in l for l in seen[mark:]) and any('ended taken=true' in l for l in seen[mark:]), 10)
     print('PASS startDragAndDrop inside the app -> drop on its OnDragListener', flush=True)
     # the app's global drag, long-pressed with the real pointer (the app: right half) and released on the source window (its text box: top left)
