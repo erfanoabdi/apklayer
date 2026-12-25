@@ -2,9 +2,11 @@
 
 Read first: `CLAUDE.md` (rules), `goal.md`, this file. Open work: `docs/PLAN.md`. History: `CHANGELOG.md`.
 
-## Next task (2026-12-22)
-- Owner's goal, still open: Halium apps as fast and smooth as they should be. Left: cold start (13-18 s on haydn), 100-300 ms stalls on screen changes (docs/PLAN.md). Merged after v0.5.25 and unreleased: Lomiri vsync, fewer GCs, documents providers, the Sailfish link fix.
-- Server: `tools/aosp setup` applied 2026-12-22; the owner runs `tools/aosp off` before a phone ROM build. Waiting on the owner: removing `vendor/apklayer/.find-ignore` and `vendor/apklayer-wgpu`.
+## Next task (2026-12-25)
+- Released v0.5.26 (2026-12-24, runtime 0.5.26) without Sailfish packages (compile error, fixed on main). Also unreleased on main: the fake-sensors fallback (setup hung where sensorfwd does not answer).
+- Droidian lag: frames mostly in step now (CHANGELOG 2026-12-24); left: about 85 ms from a touch to the first frame, no single cause in the profile.
+- No builds on the server for now (owner is using it).
+- Owner's goal, still open: Halium apps as fast and smooth as they should be (cold start, stalls on screen changes; docs/PLAN.md).
 
 ## Build tree (2026-12-06)
 `~/los24` on `aer_erfan_ubuntu` was deleted on 2026-12-05 and rebuilt the same day (both products, `out/` 66 GB, berberis at lite 0289; CHANGELOG 2026-12-05). Builds are allowed again; never remove anything on that server (CLAUDE.md).
