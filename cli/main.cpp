@@ -63,6 +63,7 @@ int usage() {
           "  launcher show|hide <package>  the app's launcher in the desktop's app drawer (system apps are hidden by default)\n"
           "  info <package>         the app's description, sizes and directories (key<TAB>value)\n"
           "  clear-data <package>   remove the app's files in this instance\n"
+          "  clear-cache <package>  remove its cache directories only\n"
           "  uninstall <package>    remove an app and its data\n"
           "  ime enable|disable <package>  let the app's input method be used (from the instance's next start)\n"
           "  screenshot <package|stack> <out.png>  PNG of the app's window as SurfaceFlinger composes it\n"
@@ -239,6 +240,7 @@ int main(int argc, char** argv) {
     if (cmd == "logs") return logsCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "report") return reportCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "clear-data" && n == 2) return clearData(layout, inst, args[1]);
+    if (cmd == "clear-cache" && n == 2) return clearCache(layout, inst, args[1]);
     if (cmd == "stop" && n == 2) return stopApp(layout, inst, args[1]);
     if (cmd == "remove-all") return removeAllCommand(layout, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "instances") { listInstances(layout); return 0; }

@@ -179,11 +179,13 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
         struct stat logStat{};
         size_t logStart = stat(conv.logFile.c_str(), &logStat) == 0 ? logStat.st_size : 0;  // the log is appended to: only this conversion's lines
         // Java's default heap limit is a quarter of the memory, and the collector uses what it may: WhatsApp's conversion peaked at 4.2 GB and
-        // stopped a phone, with 1536 MB at 1.7 GB in the same time. Never above the default; a dex set that needs more converts again without
-        const bool capped = (unsigned long long)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE) / 4 > 1536ull << 20;
-        if (capped) conv.argv.insert(conv.argv.begin() + 1, "-Xmx1536m");
+        // stopped a phone, with 1 GB at 1.3 GB in the same time. Never above the default. A dex set that needs more converts again without: the
+        // converter may also exit 0 having left out the classes it had no memory for, so its log decides too
+        const bool capped = (unsigned long long)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE) / 4 > 1ull << 30;
+        if (capped) conv.argv.insert(conv.argv.begin() + 1, "-Xmx1g");
         int converted = runAndWait(conv);
-        if (converted != 0 && capped) {
+        if (capped && (converted != 0 || readFile(conv.logFile).value_or("").find("OutOfMemoryError", logStart) != std::string::npos)) {
+            printf("apklayer: %s needs more memory, converting again\n", name.c_str());
             conv.argv.erase(conv.argv.begin() + 1);
             logStart = stat(conv.logFile.c_str(), &logStat) == 0 ? logStat.st_size : 0;
             converted = runAndWait(conv);

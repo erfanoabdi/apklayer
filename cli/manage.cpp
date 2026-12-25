@@ -164,6 +164,26 @@ int clearData(const Layout& l, const Instance& inst, const std::string& package)
     return 0;
 }
 
+int clearCache(const Layout& l, const Instance& inst, const std::string& package) {
+    if (!isDir(appDir(l, package))) die("not installed: " + package);
+    // the sandbox's app uid owns the data and nobody else may look into it: taken back as for clear-data (the next start gives it again),
+    // which the running app would lose access by
+    struct stat st{};
+    if (lstat(inst.appData(package).c_str(), &st) == 0 && st.st_uid != getuid()) {
+        stopApp(l, inst, package);
+        reclaim(inst.appData(package));
+    }
+    int left = 0;
+    for (const char* dir : {"/app/cache", "/app/code_cache", "/device/cache", "/device/code_cache"}) {
+        const std::string cache = inst.appData(package) + dir;
+        removeTree(cache);
+        if (isDir(cache) && !listDir(cache).empty()) left++;
+    }
+    if (left) die("could not clear the cache of " + package);
+    printf("apklayer: cleared the cache of %s in instance %s\n", package.c_str(), inst.id.c_str());
+    return 0;
+}
+
 void listInstances(const Layout& l) {
     for (const std::string& name : listDir(join(l.dataHome, "apklayer"))) {
         std::string root = join(l.dataHome, "apklayer/" + name);

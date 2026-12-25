@@ -28,6 +28,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Drag and drop: no hover feedback, no app to desktop.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
 - Hub dialogs without a requesting package guess their owner.
+- First start: Settings' main thread sometimes blocks for over 5 s.
+- Sandbox: Settings shows 0 for another app's data and cache sizes.
 - Shell HELLO not verified: a client can name any package.
 - Native test `fault-chain` aborts on Debian 13 (x86_64).
 - Flaky tests: autofill, credentials, spare-race, native-surface.
@@ -56,6 +58,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Build server: stale `.find-ignore`; codec2 crop patch only on the server.
 
 ## Checks still to run
+- Droidian: install WhatsApp with the converter's 1 GB cap.
 - AV1 through VA; Intel Arc/Xe buffers and VP8.
 - Game A/B for berberis 0304 and 0306.
 - CPU-drawn tiled windows (NVIDIA PC).

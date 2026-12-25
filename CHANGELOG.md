@@ -1,13 +1,16 @@
 - 2026-12-25 (#24): no on-screen keyboard in apklayer-manager on Ubuntu Touch: Slint asks through text-input-v3 only. The text fields now drive Maliit (manager/src/osk.cpp); a keyboard swiped away takes the focus with it, so a tap brings it back. Checked on haydn (UT 24.04): search and New instance, typing, Backspace, swipe away and tap again. Also there: F-Droid search types with suggestions, and after a maliit-server restart the running shell connects again. The first tap on F-Droid's search box showed no keyboard 2 times in 3: a Compose field asks as it takes focus, before HostTextBridge had seen it, and the request was dropped. The request now waits its turn and picks up the field first: 3 of 3 fresh starts, and `tests/run input` passes.
 - 2026-12-25 (#24): Lomiri/Lipstick keyboard: the shell connected to Maliit once; after maliit-server restarted (or was not up at the first try) it stayed without a keyboard until the shell ended. It reconnects at the next focus or show (bridge/shell/maliit.c; checked against a fake server restarted under the real code, not yet on a phone).
 - 2026-12-25: setup hung for ever on a Droidian phone whose sensorfwd does not answer: the sensors HAL exited, was given up on, and SensorService (the stack's readiness) waited for it. A backend that exits 1 is now restarted as the fake one (cli/stack.cpp; checked on UTM with sensorfw, not on that phone).
-## 2026-12-25: converting a large app peaks at 1.8 GB instead of 4.2
-- The converter ran with Java's default heap limit (a quarter of the memory). Capped at 1536 MB where the default is higher; a set that does not fit converts again uncapped.
-- UTM, WhatsApp: dex2jvm peak 4247 MB uncapped, 1746 MB capped (1278 at 1 GB, 1034 at 768 MB), same output size and time (9-10 s); DenyInstrument 1.8 GB, VerifyInstall 1.0 GB as before. `tests/run installer` passes. Not tried on a phone.
+## 2026-12-25: Clear cache under the sandbox
+- It reported success and removed nothing: the app's uid owns its data and the user cannot look into it. `apklayer clear-cache` (the hub runs it) stops a sandboxed app and takes the data back first, as clear-data does. UTM with APKLAYER_SANDBOX=1: caches gone, the app relaunches; `tests/run system-apps sandbox` pass.
+
+## 2026-12-25: converting a large app takes less memory
+- The converter ran with Java's default heap limit (a quarter of the memory). Capped at 1 GB where the default is higher. Out of memory can leave classes out with exit 0, so any OutOfMemoryError in its log converts again uncapped, as a failure does.
+- UTM, WhatsApp: dex2jvm peak 4247 MB uncapped, 1278 MB at 1 GB, same output size and time; a forced 450 MB cap lost classes, converted again and installed. DenyInstrument (1.8 GB) is now the largest step. `tests/run installer` passes. Not tried on a phone.
 
 ## 2026-12-25: a first start's boot settings reach the settings provider
 - The hub hosts SettingsProvider, and its onCreate read a setting before the provider was registered: the resolver made a second instance, Settings' cache kept it, and on a new instance the boot's writes (provisioned, boot count, location, input methods) went to a copy apps never read. Registered before attach now; Settings' own workaround removed.
-- UTM: Settings opens on new instances (9 of 9, one only slow to answer `apklayer ui`); `tests/run providers system-apps hub-services view` pass.
+- UTM: no "not provisioned" exit in 12 new instances; in 3 of them the first `apklayer ui wait` timed out (the one looked at: the main thread did not answer in 5 s, then the page showed); `tests/run providers system-apps hub-services view` pass.
 
 ## 2026-12-25: Settings' App info: Force stop, Clear storage and Clear cache work
 - All three did nothing. The hub now does them (HubInstaller.packageOp): a package for itself, others with FORCE_STOP_PACKAGES / CLEAR_APP_USER_DATA / DELETE_CACHE_FILES.

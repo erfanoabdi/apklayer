@@ -380,6 +380,7 @@ final class AppEnvironment {
                     provider.attachInfo(app, info);
                     for (String authority : info.authority.split(";")) HubEndpoint.INSTALLED.put(authority, provider);
                 } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+                    for (String authority : info.authority.split(";")) org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(authority, null);
                     System.out.println("[apklayer] provider " + info.name + " not started: " + e);
                 }
             }

@@ -157,14 +157,11 @@ final class HubInstaller {
         if (caller == null || !(caller.name().equals(pkg) || packages.holds(caller.name(), permission))) throw new SecurityException(op + " of " + pkg + " needs " + permission);
         submit(() -> {
             boolean done = packages.get(pkg) != null;
-            if (done && op.equals("clear-cache")) {
-                Path data = Path.of(System.getProperty("apklayer.storage")).resolveSibling("app-data").resolve(pkg);
-                for (String cache : ShadowHostStorageStatsManager.cacheDirs(data.toString())) delete(Path.of(cache));
-            } else if (done) {
-                directory.stopPackage(pkg);
-                if (op.equals("clear-data")) {
+            if (done) {
+                if (!op.equals("clear-cache")) directory.stopPackage(pkg);
+                if (!op.equals("force-stop")) {
                     int[] exit = {0};
-                    run(List.of(System.getProperty("apklayer.cli"), "clear-data", pkg), exit);  // this instance's: APKLAYER_INSTANCE
+                    run(List.of(System.getProperty("apklayer.cli"), op, pkg), exit);  // this instance's (APKLAYER_INSTANCE); takes a sandboxed app's files back first
                     done = exit[0] == 0;
                 }
             }
