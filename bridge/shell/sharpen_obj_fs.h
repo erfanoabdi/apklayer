@@ -117,32 +117,30 @@ static const char *FS_OFIT =
     "  if (bc > 0.5) d = vec2(0.0); d *= opx; gl_FragColor = vec4(enc(d.x), enc(d.y)); }\n";
 
 /* the window b brings, or what one that a had uncovers: neither frame has it, and that place was explained the pair before. Per 1/16 cell, of its 2 x 2 points: how many are so (red), how much they
- * differ (green); that they stood still in the pair before while the camera moved (blue), or did not (alpha): FS_ODIR */
+ * differ (green) */
 static const char *FS_ONEW =
     "precision highp float;\n"
-    "uniform sampler2D la; uniform sampler2D lb; uniform sampler2D mv; uniform sampler2D gmv; uniform sampler2D gk; uniform sampler2D rs; uniform sampler2D ob; uniform sampler2D pv; uniform sampler2D lp; uniform sampler2D gp; uniform vec2 px; varying vec2 uv;\n"
+    "uniform sampler2D la; uniform sampler2D lb; uniform sampler2D mv; uniform sampler2D gmv; uniform sampler2D gk; uniform sampler2D rs; uniform sampler2D ob; uniform sampler2D pv; uniform sampler2D lp; uniform vec2 px; varying vec2 uv;\n"
     ENC GLOB GAINK RNG
-    "vec2 gq(float x) { vec4 e = texture2D(gp, vec2(x, 0.5)); return vec2(dec(e.xy), dec(e.zw)); }\n"
-    "void main() { vec4 e = texture2D(ob, uv); vec2 d = vec2(dec(e.xy), dec(e.zw)), m = vec2(0.0), g = glob(); if (dot(d, d) > 1e-7) { gl_FragColor = vec4(0.0); return; } float k = gain(), st = 0.0, cm = 0.0;\n"
-    "  vec2 za = gq(0.5) * 2.0, q = uv - 0.5, gb = gq(1.0 / 6.0) + vec2(za.x * q.x - za.y * q.y, dec(texture2D(gp, vec2(5.0 / 6.0, 0.5)).xy) * 2.0 * q.x + za.x * q.y);\n"  /* the camera of the pair before */
+    "void main() { vec4 e = texture2D(ob, uv); vec2 d = vec2(dec(e.xy), dec(e.zw)), m = vec2(0.0), g = glob(); if (dot(d, d) > 1e-7) { gl_FragColor = vec4(0.0); return; } float k = gain();\n"
     "  for (int i = 0; i < 4; i++) { vec2 p = uv + (2.0 * vec2(mod(float(i), 2.0), floor(float(i) * 0.5)) - 1.0) * px, f = fat(p); vec3 a0 = texture2D(la, p).rgb, a = kk(a0, k);\n"
-    "    float z = rng(lp, a0, p), r = texture2D(rs, p).g; if (z == 0.0) { r = max(r, min(min(rng(lb, a, p), rng(lb, a, p + g)), min(rng(lb, a, p + f), rng(lb, a, p + fat(p + 0.5 * f))))); st += rng(lp, a0, p - gb); } cm += z;\n"  /* what stood still in a and is gone counts too */
+    "    float r = texture2D(rs, p).g; if (rng(lp, a0, p) == 0.0) r = max(r, min(min(rng(lb, a, p), rng(lb, a, p + g)), min(rng(lb, a, p + f), rng(lb, a, p + fat(p + 0.5 * f)))));\n"  /* what stood still in a and is gone counts too */
     "    m += vec2(r > 0.03 && texture2D(pv, p).g < 0.1 ? 0.25 : 0.0, 0.25 * r); }\n"
-    "  gl_FragColor = vec4(m, min(st, 1.0), min(cm, 1.0)); }\n";
+    "  gl_FragColor = vec4(m, 0.0, 1.0); }\n";
 static const char *FS_OBOX =  /* 7 x 7 cells round it nearly all new, and strong */
     "precision highp float;\n"
     "uniform sampler2D tex; uniform vec2 px; varying vec2 uv;\n"
-    "void main() { vec4 m = vec4(0.0); for (int y = -3; y <= 3; y++) for (int x = -3; x <= 3; x++) m += texture2D(tex, uv + vec2(float(x), float(y)) * px); m /= 49.0; gl_FragColor = m.x > 0.9 && m.y > 0.2 ? vec4(1.0, 1.0, m.ba) : vec4(0.0); }\n";
+    "void main() { vec2 m = vec2(0.0); for (int y = -3; y <= 3; y++) for (int x = -3; x <= 3; x++) m += texture2D(tex, uv + vec2(float(x), float(y)) * px).rg; m /= 49.0; gl_FragColor = vec4(m.x > 0.9 && m.y > 0.2 ? 1.0 : 0.0); }\n";
 static const char *FS_OGRO =  /* the square back, a cell wider */
     "precision highp float;\n"
     "uniform sampler2D tex; uniform vec2 px; varying vec2 uv;\n"
     "void main() { float m = 0.0; for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec2 o = vec2(float(x), float(y)); m = max(m, texture2D(tex, uv + (2.0 * o - 0.5 * sign(o)) * px).r); } gl_FragColor = vec4(step(0.2, m)); }\n";
 
-static const char *FS_ODIR =  /* 1 x 1: whether the window stood still before while the camera moved: it closes (red); whether b is explained outside it: the pair is no cut but for the window (green; 0.2 to 0.4 beside a menu of 40 % of the picture) */
+static const char *FS_ODIR =  /* 1 x 1: whether b is explained outside it: the pair is no cut but for the window (green; 0.2 to 0.4 beside a menu of 40 % of the picture) */
     "precision highp float;\n"
-    "uniform sampler2D tex; uniform sampler2D nw; uniform sampler2D rs;\n"
-    "void main() { vec2 m = vec2(0.0), n = m; for (int y = 0; y < 18; y++) for (int x = 0; x < 32; x++) { vec2 p = (vec2(float(x), float(y)) + 0.5) / vec2(32.0, 18.0); m += texture2D(tex, p).ba; if (texture2D(nw, p).r < 0.5) n += vec2(step(0.1, texture2D(rs, p).g), 1.0); }\n"
-    "  gl_FragColor = vec4(m.x > 0.02 && m.x > 2.0 * m.y ? 1.0 : 0.0, n.x < 0.45 * n.y ? 1.0 : 0.0, 0.0, 1.0); }\n";
+    "uniform sampler2D nw; uniform sampler2D rs;\n"
+    "void main() { vec2 n = vec2(0.0); for (int y = 0; y < 18; y++) for (int x = 0; x < 32; x++) { vec2 p = (vec2(float(x), float(y)) + 0.5) / vec2(32.0, 18.0); if (texture2D(nw, p).r < 0.5) n += vec2(step(0.1, texture2D(rs, p).g), 1.0); }\n"
+    "  gl_FragColor = vec4(0.0, n.x < 0.45 * n.y ? 1.0 : 0.0, 0.0, 1.0); }\n";
 
 static const char *FS_OZONE =  /* 1/32: an object near (red), a new window (green) */
     "precision highp float;\n"
@@ -183,14 +181,14 @@ static const char *FS_OCLS =  /* 1/16, per picture: what FS_ODRAW has to look at
 static const char *FS_ODRAW =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
-    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D at; uniform sampler2D rs; uniform sampler2D rd; uniform sampler2D cl; uniform sampler2D cv; uniform sampler2D gmv; uniform sampler2D gk; uniform sampler2D sm; uniform sampler2D zf; uniform sampler2D of; uniform sampler2D dr;\n"
+    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D at; uniform sampler2D rs; uniform sampler2D rd; uniform sampler2D cl; uniform sampler2D cv; uniform sampler2D gmv; uniform sampler2D gk; uniform sampler2D sm; uniform sampler2D zf; uniform sampler2D of;\n"
     "uniform vec2 opx; uniform vec2 msz; uniform float t; varying vec2 uv; float kg;\n"
     ENC GLOB GAINK
     "vec3 A(vec2 p) { return texture2D(texA, p).rgb; } vec3 B(vec2 p) { return texture2D(texB, p).rgb; }\n"
     "float df(vec2 pa, vec2 pb) { return dot(abs(kg * A(pa) - B(pb)), vec3(1.0 / 3.0)); }\n"
     "vec3 ca, cb;\n"
     "float pat(vec2 pa, vec2 pb) { vec2 o = 1.5 * opx, q = vec2(o.x, -o.y); ca = A(pa); cb = B(pb); return 0.2 * (dot(abs(kg * ca - cb), vec3(1.0 / 3.0)) + df(pa + o, pb + o) + df(pa - o, pb - o) + df(pa + q, pb + q) + df(pa - q, pb - q)); }\n"
-    "void main() { vec4 w = texture2D(cl, uv); if (w == vec4(0.0)) discard; if (w.a > 0.5) { gl_FragColor = vec4(B(uv + (1.0 - t) * texture2D(dr, vec2(0.5)).r * glob()), 1.0); return; }\n"
+    "void main() { vec4 w = texture2D(cl, uv); if (w == vec4(0.0)) discard; if (w.a > 0.5) { gl_FragColor = vec4(B(uv), 1.0); return; }\n"
     "  float s = texture2D(sm, uv).r; if (s > 0.7) discard;\n"  /* a HUD that stays */
     "  if (w.r > 0.0) { kg = gain(); vec2 c = floor(uv * msz), best = vec2(0.0), last = best; float bc = 0.2, e = dot(abs(texture2D(zf, uv).rgb - texture2D(of, uv).rgb), vec3(1.0 / 3.0)); bool in1 = false; vec3 col = vec3(0.0);\n"
     "    for (int i = 0; i < 5; i++) { vec2 o = i == 0 ? vec2(0.0) : i == 1 ? vec2(-1.0, 0.0) : i == 2 ? vec2(1.0, 0.0) : i == 3 ? vec2(0.0, -1.0) : vec2(0.0, 1.0);\n"

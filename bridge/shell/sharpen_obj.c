@@ -9,9 +9,9 @@
  *   3. a vector stays only where about half of its neighbours agree, on a line across it only, or alone if it matches very well (FS_OVOTE): this keeps lists and
  *      posts, which match one period off too, as they were;
  *   4. the vector fitted on the full-size frames, or dropped (FS_OFIT);
- *   5. a window that b brings or that a had (FS_ONEW, FS_OBOX, FS_OGRO): shown whole from b, a dialogue does not come or go in halves. One that goes
- *      (FS_ODIR: it stood still in the pair before while the camera moved) uncovers the game: b's there where the camera has it at t. Also on a cut that
- *      only the window makes (a large menu: the rest of b is mostly explained). Alone (sobj_in.window) it takes a
+ *   5. a window that b brings or that a had (FS_ONEW, FS_OBOX, FS_OGRO): shown whole from b, a dialogue does not come or go in halves (the
+ *      game it uncovers stays where b has it: moved by the camera's model it was often wrong by far). Also on a cut that only the window makes
+ *      (FS_ODIR; a large menu: the rest of b is mostly explained). Alone (sobj_in.window) it takes a
  *      third of the time;
  * per picture: the vectors at their place at t (FS_OAT), what each cell needs (FS_OCLS), and FS_ODRAW over the picture. Pixels without a trusted motion
  * keep the mix. */
@@ -80,10 +80,10 @@ int sobj_pair(struct sobj *o, GLuint (*ens)(struct rt *, int, int), const struct
             pass(o->fit[i->ext ? 1 : 0], ob); bind("texA", 0, tg, i->a); bind("texB", 1, tg, i->b); T("ob", 3, o3->tex); T("gk", 4, i->gk); T("gmv", 5, i->gmv); T("pt", 6, pk->tex); v2("cpx", w2, h2); v2("lpx", w, h); v2("opx", ow, oh); tri();
         } else clear(ob, 1);
         if (pv) {
-            pass(o->isnew, n1); T("rs", 0, rs->tex); T("ob", 1, ob->tex); T("pv", 2, pt); T("la", 3, i->la); T("lb", 4, i->lb); T("mv", 5, i->mv); T("gmv", 6, i->gmv); T("gk", 7, i->gk); T("lp", 8, i->lp); T("gp", 9, i->gp); v2("px", w, h); tri();
+            pass(o->isnew, n1); T("rs", 0, rs->tex); T("ob", 1, ob->tex); T("pv", 2, pt); T("la", 3, i->la); T("lb", 4, i->lb); T("mv", 5, i->mv); T("gmv", 6, i->gmv); T("gk", 7, i->gk); T("lp", 8, i->lp); v2("px", w, h); tri();
             pass(o->box, n2); T("tex", 0, n1->tex); tri();
             pass(o->gro, nw); T("tex", 0, n2->tex); tri();
-            pass(o->dir, dr); T("tex", 0, n2->tex); T("nw", 1, nw->tex); T("rs", 2, rs->tex); tri();
+            pass(o->dir, dr); T("nw", 0, nw->tex); T("rs", 1, rs->tex); tri();
         } else { clear(nw, 0); clear(dr, 0); }
         pass(o->zone, zn); T("ob", 0, ob->tex); T("nw", 1, nw->tex); T("gk", 2, i->gk); T("dr", 3, dr->tex); v2("spx", w2, h2); tri();
         if (i->window) clear(cv, 0);
@@ -104,7 +104,7 @@ int sobj_draw(struct sobj *o, GLuint (*ens)(struct rt *, int, int), const struct
     pass(o->move, at); T("ob", 0, ob->tex); T("zn", 1, zn->tex); glUniform1f(glGetUniformLocation(P, "t"), t); tri();
     pass(o->cls, cl); T("at", 0, at->tex); T("cv", 1, cv->tex); T("nw", 2, o->c[k].nw.tex); T("zn", 3, zn->tex); T("gmv", 4, i->gmv); T("rd", 5, i->window ? o->c[k].nw.tex : rd->tex); glUniform1f(glGetUniformLocation(P, "t"), t); tri();
     glBindFramebuffer(GL_FRAMEBUFFER, fbo); glViewport(0, 0, ow, oh); glUseProgram(P = o->draw[i->ext ? 1 : 0]);
-    bind("texA", 0, tg, i->a); bind("texB", 1, tg, i->b); T("at", 2, at->tex); T("rs", 3, rs->tex); T("rd", 4, rd->tex); T("cl", 5, cl->tex); T("cv", 6, cv->tex); T("gmv", 7, i->gmv); T("gk", 8, i->gk); T("sm", 9, i->sm); T("zf", 10, i->zf); T("of", 11, i->of); T("dr", 12, o->c[k].dr.tex);
+    bind("texA", 0, tg, i->a); bind("texB", 1, tg, i->b); T("at", 2, at->tex); T("rs", 3, rs->tex); T("rd", 4, rd->tex); T("cl", 5, cl->tex); T("cv", 6, cv->tex); T("gmv", 7, i->gmv); T("gk", 8, i->gk); T("sm", 9, i->sm); T("zf", 10, i->zf); T("of", 11, i->of);
     v2("opx", ow, oh); glUniform2f(glGetUniformLocation(P, "msz"), (float)ob->w, (float)ob->h); glUniform1f(glGetUniformLocation(P, "t"), t); tri();
     glActiveTexture(GL_TEXTURE0);
     return 0;
