@@ -1,6 +1,10 @@
 - 2026-12-25 (#24): no on-screen keyboard in apklayer-manager on Ubuntu Touch: Slint asks through text-input-v3 only. The text fields now drive Maliit (manager/src/osk.cpp); a keyboard swiped away takes the focus with it, so a tap brings it back. Checked on haydn (UT 24.04): search and New instance, typing, Backspace, swipe away and tap again. Also there: F-Droid search types with suggestions, and after a maliit-server restart the running shell connects again. The first tap on F-Droid's search box showed no keyboard 2 times in 3: a Compose field asks as it takes focus, before HostTextBridge had seen it, and the request was dropped. The request now waits its turn and picks up the field first: 3 of 3 fresh starts, and `tests/run input` passes.
 - 2026-12-25 (#24): Lomiri/Lipstick keyboard: the shell connected to Maliit once; after maliit-server restarted (or was not up at the first try) it stayed without a keyboard until the shell ended. It reconnects at the next focus or show (bridge/shell/maliit.c; checked against a fake server restarted under the real code, not yet on a phone).
 - 2026-12-25: setup hung for ever on a Droidian phone whose sensorfwd does not answer: the sensors HAL exited, was given up on, and SensorService (the stack's readiness) waited for it. A backend that exits 1 is now restarted as the fake one (cli/stack.cpp; checked on UTM with sensorfw, not on that phone).
+## 2026-12-25: not reproduced on UTM
+- `APKLAYER_AOT=off` (the Droidian libjvm crash): hello.input started 3 of 3 times, no fatal error.
+- Groups credentials, spare-race, native-surface: 5 passes each, 2 of them beside five other groups. Still listed as flaky; none seen failing.
+
 ## 2026-12-25: two builds keep their own Java startup caches
 - Making a cache removed every other `.aot` in the shared directory, so two installs side by side undid each other. Now a launch marks its cache's time, and another build's cache is removed only after three unused days. UTM: a day-old other cache stayed, a four-day-old one went, the own one was re-marked. Group `cds` skips there (no UIBench). JDK 21's `.jsa` is unchanged.
 
