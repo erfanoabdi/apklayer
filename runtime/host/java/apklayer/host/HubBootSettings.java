@@ -42,7 +42,7 @@ final class HubBootSettings {
         try {
             int boots = Settings.Global.getInt(resolver, Settings.Global.BOOT_COUNT, 0) + 1;  // Device Info HW reads it with getInt and no default
             Settings.Global.putInt(resolver, Settings.Global.BOOT_COUNT, boots);
-            if (boots == 1) directory.providers().createDocumentProviders(null);
+            if (boots == 1) directory.providers().createDocumentProviders(null, false);
             if (Settings.Global.getInt(resolver, Settings.Global.DEVICE_PROVISIONED, 0) == 0) Settings.Global.putInt(resolver, Settings.Global.DEVICE_PROVISIONED, 1);
             if (Settings.Secure.getInt(resolver, Settings.Secure.USER_SETUP_COMPLETE, 0) == 0) Settings.Secure.putInt(resolver, Settings.Secure.USER_SETUP_COMPLETE, 1);
             String enabled = writeInputMethods(resolver, directory.packages());

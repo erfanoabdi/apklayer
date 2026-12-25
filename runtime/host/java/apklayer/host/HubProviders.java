@@ -47,20 +47,26 @@ final class HubProviders {
     IBinder system(String authority) { return find(new HubDirectory.Peer(android.os.Process.myPid(), 1000, "android", null, null, true, 1000, null, "system"), authority); }
 
     /**
-     * Every documents provider is created at once, each in its process (its database too). On a data home's first boot, as a device has them running
-     * before the Files app opens; and when a window app that manages documents registers (the Files app): DocumentsUI loads the providers' roots one
+     * Every documents provider is created, each in its process (its database too). On a data home's first boot, as a device has them running
+     * before the Files app opens, one after another: all at once they starved the app being opened (Settings' first screen took over 5 s). At once
+     * when a window app that manages documents registers (the Files app): DocumentsUI loads the providers' roots one
      * after another under one lock, so it waited for one process start after the other (~10 s on a phone), its window empty. The caller's own
      * package is left out: it is starting.
      */
-    void createDocumentProviders(String except) {
+    void createDocumentProviders(String except, boolean atOnce) {
+        java.util.List<String> authorities = new java.util.ArrayList<>();
         for (android.content.pm.PackageParser.Provider provider : components()) {
             if (provider.info.packageName.equals(except)) continue;
             if (provider.intents.stream().noneMatch(filter -> filter.hasAction(android.provider.DocumentsContract.PROVIDER_INTERFACE))) continue;
-            String authority = provider.info.authority.split(";")[0];
+            authorities.add(provider.info.authority.split(";")[0]);
+        }
+        for (java.util.List<String> turn : atOnce ? authorities.stream().map(java.util.List::of).toList() : java.util.List.of(authorities)) {
             Thread create = new Thread(() -> {
-                try { system(authority); }
-                catch (RuntimeException failed) { System.out.println("[apklayer-hub] documents provider " + authority + " not created: " + failed); }
-            }, "hub-documents-" + authority);
+                for (String authority : turn) {
+                    try { system(authority); }
+                    catch (RuntimeException failed) { System.out.println("[apklayer-hub] documents provider " + authority + " not created: " + failed); }
+                }
+            }, "hub-documents");
             create.setDaemon(true);
             create.start();
         }
