@@ -33,6 +33,8 @@ final class HostTextBridge {
             info.inputType = info.imeOptions = 0;
             if (editor != null) connection(editor);  // its type and options; ime() edits through the same connection
             shell.sendTextInput(editor == null ? 0 : 1, info.inputType, info.imeOptions);
+            if (editor != null && android.os.SystemClock.uptimeMillis() - showWanted < 1000) shell.sendTextInput(2, 0, 0);
+            if (editor != null) showWanted = 0;
             if (Boolean.getBoolean("apklayer.debugkeys"))
                 System.out.println("[apklayer] text input " + (editor != null ? "on, type 0x" + Integer.toHexString(info.inputType) + " options 0x" + Integer.toHexString(info.imeOptions) : "off"));
         }
@@ -135,10 +137,20 @@ final class HostTextBridge {
         ImeShadow.bridge = this;
         Shadows.shadowOf(RuntimeEnvironment.getApplication().getSystemService(InputMethodManager.class)).setSoftInputVisibilityHandler(visible -> {
             ReflectionHelpers.setStaticField(ShadowInputMethodManager.class, "softInputVisible", false);  // the shadow reports changes only: every call counts
-            if (shell == null || imeField == null) return;
-            shell.sendTextInput(visible ? 2 : 4, 0, 0);
-            if (Boolean.getBoolean("apklayer.debugkeys")) System.out.println("[apklayer] text input " + (visible ? "show" : "hide") + " request");
+            if (shell == null) return;
+            // after the current message: an app asks as its field takes focus (Compose), before followTextInput saw that field
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> showRequest(visible));
         });
+    }
+
+    private long showWanted;  // a show that came before its field was seen: followTextInput sends it with the field
+
+    private void showRequest(boolean visible) {
+        followTextInput();
+        showWanted = visible && imeField == null ? android.os.SystemClock.uptimeMillis() : 0;
+        if (imeField == null) return;
+        shell.sendTextInput(visible ? 2 : 4, 0, 0);
+        if (Boolean.getBoolean("apklayer.debugkeys")) System.out.println("[apklayer] text input " + (visible ? "show" : "hide") + " request");
     }
 
     /** Every hideSoftInputFromWindow reaches the visibility handler (the stock shadow reports only a change from visible, which the handler resets).
