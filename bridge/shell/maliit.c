@@ -10,7 +10,6 @@
 
 static GMainContext *ctx;
 static GDBusConnection *conn;
-static int tried;
 static struct window *mwin;  /* the window whose field has the keyboard */
 static GPollFD gfds[MALIIT_FDS];
 static int gn;
@@ -161,8 +160,10 @@ static int connect_server(void)
     }
     GVariant *v;
     g_variant_get(r, "(v)", &v);
-    ctx = g_main_context_new();
-    g_main_context_acquire(ctx);  /* this thread runs it (maliit_dispatch) */
+    if (!ctx) {
+        ctx = g_main_context_new();
+        g_main_context_acquire(ctx);  /* this thread runs it (maliit_dispatch) */
+    }
     g_main_context_push_thread_default(ctx);  /* the connection's callbacks go to it */
     conn = g_dbus_connection_new_for_address_sync(g_variant_get_string(v, NULL), G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT, NULL, NULL, &err);
     GDBusNodeInfo *node = conn ? g_dbus_node_info_new_for_xml(introspection, NULL) : NULL;
@@ -211,7 +212,14 @@ static void send_field_state(struct window *w, gboolean focus_changed)
 void maliit_enable(struct window *w, int enable)
 {
     if ((!enable || enable == 4) && mwin != w) return;
-    if (!conn && (tried++ || !connect_server())) return;
+    /* maliit-server restarted (it has a new address): connect again, at the next focus or show */
+    if (conn && g_dbus_connection_is_closed(conn)) {
+        if (mwin) set_area(mwin, 0);
+        area_win = mwin = NULL;
+        g_clear_pointer(&composing, g_free);
+        g_clear_object(&conn);
+    }
+    if (!conn && (!enable || enable == 4 || !connect_server())) return;
     if (enable == 1 || mwin != w) { g_free(surround); surround = NULL; cursor = anchor = 0; }
     if (enable == 1 || enable == 2) {
         mwin = w;
