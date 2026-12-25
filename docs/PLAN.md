@@ -31,13 +31,12 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Flaky tests: credentials, spare-race, native-surface.
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
-- Video encoding is software only.
+- Video encoding is software only (needs an Android-side build; the server is in the owner's use).
 - Two builds delete each other's Java startup cache.
 - AIDA64 aborts at render scale 200 (NVIDIA PC).
 - Minecraft: crashes in PairIP check.
 - Bilibili: MediaFormat crash (needs a real key).
 - Godot 4 game crashes compiling shaders (x86_64).
-- VP9 async decoder.
 - Scoped storage: old links in the app's own data.
 - Frame generation: about 10 ms of latency at 60 Hz on top of the one frame it holds.
 - Frame generation: with an empty shader cache, a window that opens within about 3 s of its app's launch is unfiltered at first.
