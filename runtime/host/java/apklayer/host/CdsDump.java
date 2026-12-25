@@ -102,7 +102,7 @@ final class CdsDump {
         String conf = args.stream().filter(a -> a.startsWith("-XX:AOTConfiguration=")).findFirst().orElseThrow().substring(21);
         java.util.List<String> cmd = new java.util.ArrayList<>(java.util.List.of("setsid", "sh", "-c",
                 "p=$1 c=$2 o=$3; shift 3; while kill -0 $p 2>/dev/null; do sleep 0.3; done; [ -s \"$c\" ] && \"$@\" -XX:AOTMode=create -XX:AOTConfiguration=\"$c\" "
-                + "-XX:AOTCache=\"$o.tmp\" >\"$o.log\" 2>&1 && mv \"$o.tmp\" \"$o\"; rm -f \"$o\"conf.* \"$o.tmp\"; for f in \"${o%/*}\"/*.aot; do [ \"$f\" = \"$o\" ] || rm -f \"$f\"; done",
+                + "-XX:AOTCache=\"$o.tmp\" >\"$o.log\" 2>&1 && mv \"$o.tmp\" \"$o\"; rm -f \"$o\"conf.* \"$o.tmp\"",  // other builds' caches stay while used (cli/cds.cpp)
                 "sh", String.valueOf(ProcessHandle.current().pid()), conf, aot.toString(), System.getProperty("java.home") + "/bin/java"));
         for (String arg : args)
             if (!arg.startsWith("-XX:AOTMode=") && !arg.startsWith("-XX:AOTConfiguration=") && !arg.startsWith("-Dapklayer.cdsdump=")) cmd.add(arg);

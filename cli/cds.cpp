@@ -113,6 +113,15 @@ void cdsArgs(const Layout& l, const Instance& inst, std::vector<std::string>& a)
                     if (own || (stat(old.gl_pathv[i], &st) == 0 && time(nullptr) - st.st_mtime >= 600)) unlink(old.gl_pathv[i]);
                 }
             globfree(&old);
+            // another runtime's or build's cache: a second install beside this one keeps its own for as long as it is used (each launch marks its cache),
+            // an updated runtime's old one goes after three days
+            utimensat(AT_FDCWD, jsa.c_str(), nullptr, 0);
+            if (glob((dir + "/*.aot").c_str(), 0, nullptr, &old) == 0)
+                for (size_t i = 0; i < old.gl_pathc; i++) {
+                    struct stat st{};
+                    if (old.gl_pathv[i] != jsa && stat(old.gl_pathv[i], &st) == 0 && time(nullptr) - st.st_mtime >= 3 * 86400) unlink(old.gl_pathv[i]);
+                }
+            globfree(&old);
         } else {  // no cache yet: only the idle spare records and trains (cli/spare.cpp runAppSpare adds the recording, CdsDump.trainSpare), never a user's launch
             makeDirs(dirName(jsa));
             a.push_back("-Dapklayer.cdsdump=" + jsa);
