@@ -406,6 +406,7 @@ static int framegen_async(struct sharpen *s, int a, int b, float t, int ow, int 
     s->async = 1;
     s->fence = -1;
     LOCKED(s, (rc = framegen_impl(s, a, b, t, ow, oh, slot, fresh, src_slots), gt_end(&s->fg_time)));
+    rc = sh_drawn(s, rc, slot);
     s->async = 0;
     if (rc == 0) *fence = s->fence;
     else if (s->fence >= 0) close(s->fence);
@@ -581,6 +582,7 @@ int framegen_up_render_async(struct sharpen *s, int a, int b, float t, int ow, i
     s->async = 1;
     s->fence = -1;
     LOCKED(s, rc = up_impl(s, a, b, t, ow, oh, sharp, slot, fresh));
+    rc = sh_drawn(s, rc, slot);
     s->async = 0;
     if (rc == 0) *fence = s->fence;
     else if (s->fence >= 0) close(s->fence);

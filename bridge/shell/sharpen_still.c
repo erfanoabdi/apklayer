@@ -39,7 +39,7 @@ static int still_draw(struct sharpen *s, int a, int b, int slots)
         GLint major = 0;
         glGetIntegerv(GL_MAJOR_VERSION, &major);  /* an ES 2 context: GL_INVALID_ENUM, 0 */
         if (major >= 3) *prog = slots ? sh_program_2d(FS_STILL) : sh_program(FS_STILL);
-        if (!*prog) { while (glGetError() != GL_NO_ERROR) {} s->still_off = 1; return -1; }
+        if (!*prog) { sh_errors_clear(); s->still_off = 1; return -1; }
         if (!s->still_pbo) glGenBuffers(1, &s->still_pbo);
     }
     int tw = (w + 63) / 64, th = (h + 15) / 16;

@@ -7,6 +7,7 @@ framegen's shaders while the game runs), then with the cache that run left. Chec
   the app gets a free buffer within WAIT_MS and keeps its frame rate; the shell lives
   framegen's own statistics (the shell's log, 10 s of pictures): no picture interval over INTERVAL_MS, the wanted pictures a second (its count of late
   pictures is only printed: at 60 fps x2 it counts pictures done just after the callback that still make their refresh)
+  the cases reset-*: the filter's GL context loses everything after a few seconds, as after a GPU reset (injected, no real one): the shell notices, and all the rest holds
   the screen (KWin's ScreenShot2, taken after the statistics: a capture costs GPU time): the pattern as one sharp picture, not blank, torn or two frames
   blended; the HUD block still; the picture at most AGE_MS old; the pictures go forward, and with framegen on a game slower than the display some lie between two of its frames
   BUILD=<meson build dir> (default b) framegen-window.py [-v] [case ...]      -v: the shell's log of every case
@@ -43,7 +44,10 @@ CASES = [('off',         'sgsr1',  None,     60,      (768, 480)),
          ('sgsr1-x4-15', 'sgsr1',  4,        15,      (768, 480)),
          ('neural-x2-30', 'neural', 2,       30,      (768, 480)),
          ('native-x2-30', 'sgsr1', 2,        30,      (W, H)),
-         ('sgsr1-x2-60', 'sgsr1',  2,        60,      (768, 480))]
+         ('sgsr1-x2-60', 'sgsr1',  2,        60,      (768, 480)),
+         ('reset-x2-30', 'sgsr1',  2,        30,      (768, 480)),   # the GL context is lost after a few seconds (injected: bridge/shell/sharpen_reset.c)
+         ('reset-filter', 'sgsr1', None,     60,      (768, 480))]
+RESET = os.environ.get('RESET', '250')  # APKLAYER_GPU_RESET_TEST of the reset cases
 STATS = re.compile(r'framegen: app ([\d.]+) fps .*? ([\d.]+) pictures/s, .*? (\d+) late pictures, .*?picture interval avg ([\d.]+) ms sd ([\d.]+) max ([\d.]+)')
 failed = []
 
@@ -135,7 +139,8 @@ def look(name, screen, client_log, size, between):
 
 def run(name, filt, fg, fps, size, cache):
     """One case in a session of its own; cache: the directory of the drivers' shader caches."""
-    session = headless.Session(BUILD, W, H, 'framegen', {'__GL_SHADER_DISK_CACHE_PATH': cache, 'MESA_SHADER_CACHE_DIR': cache})
+    reset = {'APKLAYER_GPU_RESET_TEST': RESET} if name.startswith('reset') else {}
+    session = headless.Session(BUILD, W, H, 'framegen', {'__GL_SHADER_DISK_CACHE_PATH': cache, 'MESA_SHADER_CACHE_DIR': cache, **reset})
     client = None
     try:
         env = dict(session.env, APKLAYER_WINDOW_OPEN='fullscreen', APKLAYER_NAVBAR='off', APKLAYER_RENDER_FILTER=filt)
@@ -144,11 +149,12 @@ def run(name, filt, fg, fps, size, cache):
         with open(client_log, 'w') as out:
             client = subprocess.Popen([str(CLIENT), 'fg.test', str(fps), '40', *map(str, size), str(BUFFERS), str(STEP)], env=env, stdout=out, stderr=subprocess.STDOUT)
         # 10 s of pictures after the filter's start; the statistics come with the first picture after that
-        end = time.monotonic() + (22 if fg else 12)
+        end = time.monotonic() + (30 if fg and reset else 22 if fg else 12)
         while time.monotonic() < end and client.poll() is None and session.shell.poll() is None and not STATS.search(session.log()): time.sleep(0.1)
         text = client_log.read_text()
         case(name + ' runs', client.poll() is None and session.shell.poll() is None, 'client %s, shell %s %s' % (client.poll(), session.shell.poll(), ''.join(re.findall('error.*', text))))
         if client.poll() is not None or session.shell.poll() is not None: return
+        if reset: case(name + ' reset', 'the GPU was reset: shown unfiltered' in session.log(), 'seen by the shell' if 'context is lost' in session.log() else 'not noticed')
         times = [float(t) for t in re.findall(r'^frame \d+ ([\d.]+)$', text, re.M)]
         waits = [(float(ms), float(t) - times[0]) for t, ms in re.findall(r'^wait ([\d.]+) ([\d.]+)$', text, re.M)] if times else []
         idle = (time.monotonic() - times[-1]) * 1000 if times else 0  # waiting right now

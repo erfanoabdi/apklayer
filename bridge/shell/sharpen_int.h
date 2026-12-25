@@ -40,6 +40,8 @@ struct sharpen {
     EGLDisplay dpy;
     EGLContext ctx;
     int ready;
+    int lost;                                     /* the GPU was reset: the context and all in it are gone (sharpen_reset.c); every call then draws nothing */
+    GLenum (*reset_status)(void);                 /* glGetGraphicsResetStatus, or NULL */
     PFNEGLCREATEIMAGEKHRPROC create_image;
     PFNEGLDESTROYIMAGEKHRPROC destroy_image;
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target;
@@ -139,6 +141,13 @@ double sh_now(void);                                               /* CLOCK_MONO
 void sh_up_pass(struct sharpen *s, GLenum tgt, GLuint tex, int sw, int sh, struct slot *o, int ow, int oh, float sharp);  /* sharpen_fg.c: SGSR 1 from a texture into o */
 void sh_draw(void);                                                /* the fullscreen triangle */
 
-/* the public calls: one at a time, the context released at the end so another thread can bind it */
-#define LOCKED(s, call) do { pthread_mutex_lock(&(s)->lock); call; if ((s)->ready) eglMakeCurrent((s)->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); pthread_mutex_unlock(&(s)->lock); } while (0)
+/* sharpen_reset.c */
+EGLContext sh_context(EGLDisplay dpy, int major, int minor);       /* a context that reports GPU resets where the driver can */
+void sh_reset_open(struct sharpen *s, const char *gl);
+void sh_reset_look(struct sharpen *s);                             /* the context current: sets s->lost after a reset */
+int sh_drawn(struct sharpen *s, int rc, const int *slot);          /* a render call's result: -1 and the slot back where the context is lost */
+void sh_errors_clear(void);
+
+/* the public calls: one at a time, nothing once the context is lost, the context released at the end so another thread can bind it */
+#define LOCKED(s, call) do { pthread_mutex_lock(&(s)->lock); if (!(s)->lost) { call; } if ((s)->ready) sh_reset_look(s); if ((s)->ready) eglMakeCurrent((s)->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); pthread_mutex_unlock(&(s)->lock); } while (0)
 #endif

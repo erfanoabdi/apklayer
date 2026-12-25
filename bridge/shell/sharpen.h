@@ -101,6 +101,11 @@ void sharpen_slot_release(struct sharpen *s, int slot);   /* the compositor is d
 uint32_t sharpen_trimmed(struct sharpen *s);              /* the output slots (bits) whose buffers were freed or made again since the last call: drop their wl_buffers */
 int sharpen_slots_free(struct sharpen *s);                 /* output slots not held (made or not yet): framegen leaves the filter some */
 
+/* The GPU was reset (sharpen_reset.c): 1, and for good: the instance draws nothing any more (every call -1); close it and open a new one, importing the app's
+ * buffers again. sharpen_check looks now, with the context (a picture submitted before may be lost); sharpen_lost only says what was seen. */
+int sharpen_lost(struct sharpen *s);
+int sharpen_check(struct sharpen *s);
+
 /* sharpen_ahead.c: work that must not hold the main thread. fn(arg) on the one worker thread, after the jobs before it; sharpen_jobs: those not done yet. */
 void sharpen_job(void (*fn)(void *), void *arg);
 int sharpen_jobs(void);

@@ -67,6 +67,11 @@ struct swin {
     /* the filtered frame in flight (apklayer patch): submitted on the main thread, committed when its fence signals (sharpen_win_poll), never waited for */
     int fence_fd, f_buf, f_slot, f_fresh, f_ow, f_oh, f_keep, f_dead;
     long long f_ms;
+    /* the GPU was reset (gpu_lost): how often, the last time, when a new instance may be made; the picture on screen, whose wl_buffer lives until it is replaced */
+    int lost_n;
+    long long lost_ms, again_ms;
+    int on_slot;                    /* the output slot the compositor shows (-1: none, or it let go of it) */
+    struct wl_buffer *old;
 };
 
 /* The render thread wakes the main loop through this eventfd when the GPU has copied the app's buffer and when a job is done (apklayer patch): the loop
@@ -129,8 +134,9 @@ static void slot_released(void *data, struct wl_buffer *b)
 {
     struct swin *sw = data;
     static int n_rel;
+    if (b == sw->old) { wl_buffer_destroy(b); sw->old = NULL; return; }  /* the last picture of an instance that went with a GPU reset */
     for (int i = 0; i < OUT_SLOTS; i++)
-        if (sw->wl[i] == b) { sharpen_slot_release(sw->s, i); if (debug_on()) fprintf(stderr, "[shell] %s: render filter: compositor released slot %d (%d)\n", sw->win->title, i, ++n_rel); }
+        if (sw->wl[i] == b) { sharpen_slot_release(sw->s, i); if (sw->on_slot == i) sw->on_slot = -1; if (debug_on()) fprintf(stderr, "[shell] %s: render filter: compositor released slot %d (%d)\n", sw->win->title, i, ++n_rel); }
     if (sw->snap_wait && sw->wstarted) {  /* a captured frame waits for an output buffer */
         if (sw->wstate == 0) { sw->snap_wait = 0; job_post(sw, -1, 1, sw->swow, sw->swoh, 0); }
         else sw->snap_retry = 1;
@@ -149,6 +155,7 @@ static void swin_free(struct swin *sw)
 {
     for (int i = 0; i < DBUF_MAX; i++) kept_close(&sw->kept[i]);
     for (int i = 0; i < OUT_SLOTS; i++) if (sw->wl[i]) wl_buffer_destroy(sw->wl[i]);
+    if (sw->old) wl_buffer_destroy(sw->old);
     sharpen_close_later(sw->s);
     pthread_mutex_destroy(&sw->km);
     free(sw);
@@ -162,7 +169,7 @@ static void adopt(struct swin *sw)
     if (!s) return;
     int ok = sharpen_import(s, 0, k->fourcc, k->w, k->h, k->n, k->fd, k->stride, k->offset, k->modifier) == 0;
     sharpen_forget(s, 0);
-    if (!ok) { sharpen_close(s); return; }  /* another GPU's */
+    if (!ok || sharpen_lost(s)) { sharpen_close(s); return; }  /* another GPU's, or the GPU was reset since */
     sharpen_accept(s, sw->p_mod, sw->p_mods);
     sharpen_close(sw->s);
     sw->s = s;
@@ -207,8 +214,8 @@ static int import_kept(struct swin *sw, int buf)
     struct kept *k = &sw->kept[buf];
     if (!k->valid) return -1;
     int rc = sharpen_import(sw->s, buf, k->fourcc, k->w, k->h, k->n, k->fd, k->stride, k->offset, k->modifier);
-    if (rc == 0) { sw->w[buf] = k->w; sw->h[buf] = k->h; }
-    kept_close(k);
+    if (rc == 0) { sw->w[buf] = k->w; sw->h[buf] = k->h; }  /* its dmabuf stays: the app sends it once, and a GPU reset makes another import of it necessary */
+    else kept_close(k);
     return rc;
 }
 
@@ -301,6 +308,7 @@ static int attach_slot(struct window *w, struct swin *sw, int slot, int fresh, i
     w->framed = 1;
     vsync_buffer_commit(w);
     wl_surface_attach(w->surface, sw->wl[slot], 0, 0);
+    sw->on_slot = slot;
     surface_damage(w->surface, 0, 0, ow, oh);
     wl_surface_commit(w->surface);
     return 0;
@@ -346,8 +354,10 @@ static void commit_slot(struct window *w, struct swin *sw, int buf, int slot, in
     if (!keep) give_back(w, buf, "drawn");  /* the pass is done: it no longer reads the app's buffer (the sink holds six acquired buffers at most) */
 }
 
-/* the frame in flight is drawn (its fence signalled, main loop): shown, its app buffer given back, the newest frame that came meanwhile drawn next */
-static void flight_done(struct window *w, struct swin *sw)
+#define LATE_MS 100  /* a frame that took so long is looked at (30 us) before it is shown: a reset has a hang before it. The others' loss is seen by the next draw */
+/* the frame in flight is drawn (its fence signalled, main loop): shown, its app buffer given back, the newest frame that came meanwhile drawn next; hung: its
+ * fence did not signal for a second, or the GPU was reset meanwhile: the app's own picture instead */
+static void flight_done(struct window *w, struct swin *sw, int hung)
 {
     static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
     ep_ctl(EPOLL_CTL_DEL, sw->fence_fd);
@@ -355,8 +365,9 @@ static void flight_done(struct window *w, struct swin *sw)
     sw->fence_fd = -1;
     sharpen_render_done(sw->s);
     if (sw->f_dead) sharpen_slot_release(sw->s, sw->f_slot);  /* the app destroyed the buffer meanwhile: nothing to show or give back */
+    else if (hung || (now_ms() - sw->f_ms > LATE_MS && sharpen_check(sw->s))) { sharpen_slot_release(sw->s, sw->f_slot); if (w->configured) window_dmabuf_attach(w, sw->f_buf, whole); }
     else commit_slot(w, sw, sw->f_buf, sw->f_slot, sw->f_fresh, sw->f_ow, sw->f_oh, sw->f_keep);
-    if (sw->queued >= 0 && !(sw->wstarted && sw->wstate != 0)) {
+    if (sw->queued >= 0 && !(sw->wstarted && sw->wstate != 0) && !sharpen_lost(sw->s)) {
         int b = sw->queued;
         sw->queued = -1;
         if (!sharpen_win_show(w, b) && w->configured && !fgwin_frame(w, b)) window_dmabuf_attach(w, b, whole);  /* framegen may have come back meanwhile */
@@ -393,7 +404,7 @@ static void job_done(struct window *w, struct swin *sw)
         commit_slot(w, sw, buf, slot, fresh, ow, oh, keep || (captured && gave));
         if (captured && !gave && !keep) { /* given back by commit_slot: keep == 0 here */ }
     }
-    if (sw->queued >= 0) {  /* the newest frame that came in meanwhile */
+    if (sw->queued >= 0 && !sharpen_lost(sw->s)) {  /* the newest frame that came in meanwhile (after a GPU reset: gpu_lost shows it) */
         int b = sw->queued;
         sw->queued = -1;
         if (!sharpen_win_show(w, b) && w->configured) window_dmabuf_attach(w, b, whole);
@@ -410,7 +421,7 @@ void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *
         sw->win = w;
         sw->pending = -1;
         sw->queued = -1;
-        sw->fence_fd = -1;
+        sw->fence_fd = sw->on_slot = -1;
         pthread_mutex_init(&sw->km, NULL);
         sw->s = sharpen_open();
         if (!sw->s) { sw->state = S_OFF; return; }
@@ -451,6 +462,51 @@ static void prepare_start(struct window *w, struct swin *sw, int buf, int ow, in
     sharpen_job(prepare, sw);
 }
 
+/* 1: the instance in use is lost, and no job of the render thread uses it (one that runs ends at once) */
+static int lost_ready(const struct swin *sw) { return sw->state == S_READY && !(sw->wstarted && sw->wstate != 0) && sharpen_lost(sw->s); }
+
+/* The GPU was reset: the pass and all it drew are gone. The newest frame is shown as the app's own at once, and the next one starts a new instance as a window's first
+ * does, not at once: the driver needs a moment. Ever later when it happens again (perhaps by our own work), and after LOST_MAX in ten minutes the window stays unfiltered */
+#define LOST_MAX 4
+static void gpu_lost(struct window *w, struct swin *sw)
+{
+    static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
+    long long t = now_ms();
+    int show = -1;
+    fgwin_reset(w);
+    if (sw->fence_fd >= 0) {  /* the frame in flight; one kept (shown again) is the compositor's already */
+        ep_ctl(EPOLL_CTL_DEL, sw->fence_fd);
+        close(sw->fence_fd);
+        sw->fence_fd = -1;
+        if (!sw->f_dead) { if (sw->queued < 0) show = sw->f_buf; else if (!sw->f_keep) give_back(w, sw->f_buf, "the GPU was reset"); }
+    }
+    for (int i = 0; i < 2; i++) {
+        int *b = i ? &sw->pending : &sw->queued;
+        if (*b >= 0 && show >= 0 && show != *b) give_back(w, show, "the GPU was reset");
+        if (*b >= 0) show = *b;
+        *b = -1;
+    }
+    sw->snap_wait = sw->snap_retry = 0;
+    for (int i = 0; i < OUT_SLOTS; i++) {
+        if (!sw->wl[i]) continue;
+        if (i == sw->on_slot) { if (sw->old) wl_buffer_destroy(sw->old); sw->old = sw->wl[i]; }  /* on screen until the next frame */
+        else wl_buffer_destroy(sw->wl[i]);
+        sw->wl[i] = NULL;
+    }
+    sw->on_slot = -1;
+    sharpen_close_later(sw->s);
+    sw->s = sharpen_open();
+    if (sw->s) sharpen_accept(sw->s, dmabuf_xrgb_mods, dmabuf_xrgb_n);
+    memset(sw->w, 0, sizeof sw->w); memset(sw->h, 0, sizeof sw->h); memset(sw->ahead, 0, sizeof sw->ahead);
+    sw->lost_n = sw->lost_n && t - sw->lost_ms < 600000 ? sw->lost_n + 1 : 1;
+    sw->lost_ms = t;
+    sw->again_ms = t + (1000LL << 2 * (sw->lost_n - 1));  /* 1, 4, 16 s */
+    sw->state = sw->s && sw->lost_n < LOST_MAX ? S_NONE : S_OFF;
+    if (sw->state == S_OFF) fprintf(stderr, "[shell] %s: the GPU was reset %d times: the window stays unfiltered\n", w->title, sw->lost_n);
+    else fprintf(stderr, "[shell] %s: the GPU was reset: shown unfiltered, a new render filter in %lld s\n", w->title, (sw->again_ms - t) / 1000);
+    if (show >= 0 && w->configured) window_dmabuf_attach(w, show, whole);
+}
+
 /* the main loop: the helper may be done; then the kept buffers are imported and the frame on screen is shown again through the pass */
 void sharpen_win_poll(void)
 {
@@ -463,8 +519,10 @@ void sharpen_win_poll(void)
         if (sw && sw->wstarted && __atomic_load_n(&sw->wstate, __ATOMIC_ACQUIRE) == 3) job_done(w, sw);
         if (sw && sw->fence_fd >= 0) {  /* the frame in flight: drawn (or the GPU hung for a second: shown as it is then) */
             struct pollfd pf = { sw->fence_fd, POLLIN, 0 };
-            if (poll(&pf, 1, 0) > 0 || now_ms() - sw->f_ms > 1000) flight_done(w, sw);
+            int done = poll(&pf, 1, 0) > 0;
+            if (done || now_ms() - sw->f_ms > 1000) flight_done(w, sw, !done);
         }
+        if (sw && lost_ready(sw)) { gpu_lost(w, sw); continue; }
         /* watchdog: a frame waiting for a free output buffer for over 100 ms (the compositor releases late or not at all) is shown as the app's own, so the app never stalls */
         if (sw && sw->state == S_READY && sw->pending >= 0 && w->configured && now_ms() - sw->pending_ms > 100) {
             static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
@@ -476,6 +534,7 @@ void sharpen_win_poll(void)
         }
         if (!sw || sw->state != S_PREPARING || !__atomic_load_n(&sw->thread_done, __ATOMIC_ACQUIRE)) continue;
         kept_close(&sw->sample);
+        if (sharpen_lost(sw->s) || (sw->thread_rc < 0 && sw->lost_n)) { gpu_lost(w, sw); continue; }  /* reset while it was prepared, or no context yet after one: later */
         if (sw->thread_rc < 0) {
             fprintf(stderr, "[shell] %s: render filter off: no GPU takes the app's buffers\n", w->title);
             sw->state = S_OFF;
@@ -486,7 +545,7 @@ void sharpen_win_poll(void)
         int ok = 0;
         for (int b = 0; b < DBUF_MAX; b++) {
             struct kept *k = &sw->kept[b];
-            if (sw->ahead[b] && sw->ahead[b] == k->serial && k->valid) { sw->w[b] = k->w; sw->h[b] = k->h; kept_close(k); ok++; }  /* the helper's import */
+            if (sw->ahead[b] && sw->ahead[b] == k->serial && k->valid) { sw->w[b] = k->w; sw->h[b] = k->h; ok++; }  /* the helper's import */
             else {
                 if (sw->ahead[b]) sharpen_forget(sw->s, b);  /* gone or another one since */
                 if (k->valid && import_kept(sw, b) == 0) ok++;
@@ -517,6 +576,7 @@ void sharpen_win_poll(void)
 int sharpen_win_timeout(void)
 {
     int ms = -1, t = sharpen_ahead_tick();
+    for (int i = 0; i < MAX_WINDOWS; i++) if (windows[i].client && windows[i].sharp && lost_ready(windows[i].sharp)) return 0;  /* seen after the last poll */
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && windows[i].sharp && ((struct swin *)windows[i].sharp)->wstate != 0 && wake_fd < 0) return 2;  /* a render thread job is in flight: look again soon (with the eventfd it wakes the loop itself) */
     for (int i = 0; i < MAX_WINDOWS; i++)
@@ -604,7 +664,7 @@ int sharpen_win_show(struct window *w, int buf)
         sw->queued = buf;
         return 1;
     }
-    if ((w->filter || fgwin_want(w)) && sw && sw->state == S_NONE && !w->turn && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
+    if ((w->filter || fgwin_want(w)) && sw && sw->state == S_NONE && now_ms() >= sw->again_ms && !w->turn && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
         int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
         window_output_px(w, lw, lh, &ow, &oh);
         /* frame generation needs the pass's GLES instance also where nothing is resampled (the app's own pixels, or the filter off; apklayer patch) */
