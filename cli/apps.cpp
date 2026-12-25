@@ -132,6 +132,11 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
     if (!exists(l.hostClasses()) || !exists(l.dex2jvmJar()))
         die("not built: no " + l.hostClasses() + " (docs/INSTALL.md: meson setup, ninja, meson install)");
     makeDirs(l.appsDir);
+    // staging of installs that were killed (atexit below covers a failure only): untouched for a day, none of them runs any more
+    for (const std::string& entry : listDir(l.appsDir)) {
+        struct stat st{};
+        if (entry.rfind(".install.", 0) == 0 && stat(join(l.appsDir, entry).c_str(), &st) == 0 && time(nullptr) - st.st_mtime >= 86400) removeTree(join(l.appsDir, entry));
+    }
     char pattern[4096];
     snprintf(pattern, sizeof pattern, "%s/.install.XXXXXX", l.appsDir.c_str());
     if (!mkdtemp(pattern)) die("cannot create a temporary directory in " + l.appsDir);
