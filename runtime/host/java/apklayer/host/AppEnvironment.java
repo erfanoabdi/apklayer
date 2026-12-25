@@ -374,11 +374,11 @@ final class AppEnvironment {
                     if (provider == null) provider = cls.getDeclaredConstructor().newInstance();
                     app.getPackageManager().setComponentEnabledSetting(new android.content.ComponentName(app, info.name),
                             PackageManager.COMPONENT_ENABLED_STATE_ENABLED, 0);
+                    // registered before attach: a provider reading its own authority in onCreate (SettingsProvider) must get itself, not a second
+                    // instance the resolver makes on the spot, which Settings' cache then keeps (a first start's boot settings went to it)
+                    for (String authority : info.authority.split(";")) org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(authority, provider);
                     provider.attachInfo(app, info);
-                    for (String authority : info.authority.split(";")) {
-                        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(authority, provider);
-                        HubEndpoint.INSTALLED.put(authority, provider);
-                    }
+                    for (String authority : info.authority.split(";")) HubEndpoint.INSTALLED.put(authority, provider);
                 } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
                     System.out.println("[apklayer] provider " + info.name + " not started: " + e);
                 }
@@ -426,8 +426,6 @@ final class AppEnvironment {
                 android.provider.DeviceConfig.setProperty("app_hibernation", "app_hibernation_enabled", "false", false);
                 // no screen saver is shipped: off, or Settings' Display page reads "On / null"
                 android.provider.Settings.Secure.putInt(app.getContentResolver(), "screensaver_enabled", 0);
-                // on an instance's first start this process reads 0 though the hub has written 1 (cause unknown), and Settings closes
-                android.provider.Settings.Global.putInt(app.getContentResolver(), android.provider.Settings.Global.DEVICE_PROVISIONED, 1);
             }
             // Robolectric's TimeManager throws until a configuration is set (Settings' Date & time page)
             if (app.getSystemService(android.app.time.TimeManager.class) instanceof android.app.time.TimeManager time)
