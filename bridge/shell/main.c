@@ -1,5 +1,6 @@
 /* apklayer-shell entry point: Wayland connection, listening socket, event loop. */
 #include "shell.h"
+#include "appinfo.h"
 
 /* state shared between the modules (declared in shell.h) */
 struct wl_display *display;
@@ -140,7 +141,7 @@ int main(int argc, char **argv)
             struct client *c = NULL;
             for (int i = 0; i < MAX_CLIENTS && !c; i++)
                 if (clients[i].fd < 0) c = &clients[i];
-            if (c && cfd >= 0) { memset(c, 0, sizeof *c); c->fd = cfd; }
+            if (c && cfd >= 0) { memset(c, 0, sizeof *c); c->fd = cfd; c->foreign = appinfo_peer_foreign(cfd); }
             else if (cfd >= 0) close(cfd);
         }
         for (int i = cbase; i < n; i++) {

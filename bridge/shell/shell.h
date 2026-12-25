@@ -155,6 +155,7 @@ struct client {
     size_t pend_len, pend_cap;
     int refresh_mhz;           /* last output rate sent to this client */
     char pkg[128];
+    int foreign, known;        /* runs as another user (a sandboxed app); its HELLO named its own package */
     char dialog_app[256];
     size_t last_clipboard_len;
     char *last_clipboard; /* per receiving JVM; focus changes must not suppress delivery */

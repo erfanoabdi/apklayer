@@ -1,5 +1,6 @@
 /* App connections: the unix socket protocol (see shell.h) and sending messages to apps. */
 #include "shell.h"
+#include "appinfo.h"
 #include <sys/uio.h>
 
 /* ---- sending to apps ---- */
@@ -128,11 +129,18 @@ static void client_drop(struct client *c)
 static void client_message(struct client *c, uint32_t type, const uint8_t *p, uint32_t len)
 {
     const int32_t *v = (const int32_t *)p;
+    if (c->foreign && !c->known && type != MSG_HELLO) return;  /* nothing for a sandboxed app before it is who it says */
     switch (type) {
     case MSG_HELLO: {
         if (len < 4) return;
         c->pid = v[0];
         snprintf(c->pkg, sizeof c->pkg, "%.*s", (int)(len - 4), (const char *)p + 4);
+        c->known = !c->foreign || appinfo_peer_is(c->fd, c->pkg);
+        if (!c->known) {
+            fprintf(stderr, "[shell] refused: a sandboxed client (pid %d) calls itself %s\n", c->pid, c->pkg);
+            c->pkg[0] = 0;
+            return;
+        }
         fprintf(stderr, "[shell] %s (pid %d) connected\n", c->pkg, c->pid);
         const uint8_t *sep = memchr(p + 4, 0, len - 4);
         c->dialog_app[0] = 0;

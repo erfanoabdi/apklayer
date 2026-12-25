@@ -210,7 +210,7 @@ void window_create(struct client *c, int id, int width, int height, const char *
     w->nav.pressed = NAV_NONE;
     w->dark = decor_dark();
     struct window *owner = dialog_owner(w);
-    const char *package = c->dialog_app[0] ? c->dialog_app : owner ? appinfo_package(owner->title[0] ? owner->title : owner->client->pkg) : appinfo_package(title[0] ? title : c->pkg);
+    const char *package = c->dialog_app[0] ? c->dialog_app : owner ? appinfo_package(owner->title[0] ? owner->title : owner->client->pkg) : appinfo_package(title[0] && !c->foreign ? title : c->pkg);  /* a sandboxed app's title is not its identity */
     char label[256];
     appinfo_label(package, label, sizeof label);   /* apklayer patch: the window carries the app's real name, and the app id is its package (the desktop entry's StartupWMClass) */
     snprintf(w->label, sizeof w->label, "%s", label);
