@@ -16,7 +16,7 @@ struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(con
  * (viewport ow x oh, the fullscreen triangle's attribute set up), moving the content along the motion of the pair of frames numbered ida, idb (estimated at the
  * first call for it; the last two pairs and three frames' luma pyramids are kept). ag: the anti-ghost strength where the motion does not explain the pictures. sharp: the
  * samples sharper than bilinear (more GPU time a picture; the sources must be ow x oh); < 0: light, for the average with
- * ZeroFG's picture (a cheaper field; -1 bilinear, -2 the sharper samples). rt_ensure makes the small targets. 0, or -1 (nothing drawn: the caller blends
+ * ZeroFG's picture (a cheaper field; -1 bilinear, -2 the sharper samples), or shown alone (-3 and -4: the same with that field made finer). rt_ensure makes the small targets. 0, or -1 (nothing drawn: the caller blends
  * without motion). */
 int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, long long ida, long long idb, float t, float ag,
                int sharp, int ow, int oh, GLuint fbo);

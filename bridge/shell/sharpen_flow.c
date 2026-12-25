@@ -38,6 +38,8 @@
  * The two samples are bilinear, or sharp (sflow_draw's sharp: Catmull-Rom, clamped, bilinear on hard thin edges) where the GPU budget allows.
  * Light (sflow_draw's sharp < 0, the half averaged with ZeroFG's picture): no step 8 and no occlusion fill: the average hides what they gain. Its samples
  * are bilinear where a sharpening after it gives back the detail they lose (-1), else sharp (-2).
+ * Light and shown alone (sharp -3, -4: the hybrid without ZeroFG's half while the GPU is full): the pair's field made finer once (FS_LK), and where the four field texels
+ * differ their four pictures blended, not one chosen.
  * A brightness change between a and b (a flash, a fade) is measured once per pair (FS_GAIN, ignored within 2 %): costs, smoothing weights, the
  * mask and the picture's misses compare a * k with b. */
 #include "sharpen_flow.h"
@@ -49,13 +51,13 @@
 #define VSCALE 4.0  /* a displacement of +-1/(2*VSCALE) uv (an eighth of the picture) fits the encoding */
 
 struct sflow {
-    GLuint gain, verify[2], smask[2], scell, hcell, sfill[2], down[2], half, search, refine, refine1, prop, propsub, smooth, snap, occ, interp[2], interp_cr[2], gvote, gmode, gfit, gcost[2], gcol[2], gmin[2], gfin, cutn, cut;  /* [0] 2D sources, [1] external */
+    GLuint gain, verify[2], smask[2], scell, hcell, sfill[2], down[2], half, search, refine, refine1, prop, propsub, smooth, snap, occ, interp[2], interp_cr[2], gvote, gmode, gfit, gcost[2], gcol[2], gmin[2], gfin, cutn, cut, lk;  /* [0] 2D sources, [1] external */
     struct { long long id; struct rt l[4]; int used; } py[3];  /* luma pyramids (1/4, 1/8, 1/16, 1/32) of the last frames, by the caller's frame number: a
                                                              * frame is the b of one pair and the a of the next, so each is built once */
     int tick;
     struct rt mv32, mv16, tmv, sm0, cm8, cn;               /* the coarse fields, the propagation's other target, the static mask before its fill, its 8-pixel cells, the cut test's grid */
     struct rt gv, gm, gc[2], gcl[2], gp[2];                    /* the global model's steps: the 1/32 vectors' votes, their mode, cost grids, column minima, grid minima */
-    struct { long long a, b; struct rt mv, sm, cm, hc, gk, gmv, gf, oc; int ok; } c[2];  /* the last two pairs: field, static mask, its cells, the HUD's cells, brightness gain (blue: 1 = a cut), global model */
+    struct { long long a, b; struct rt mv, fv, sm, cm, hc, gk, gmv, gf, oc; int ok, fine; } c[2];  /* the last two pairs: field, the finer one of a picture shown alone (fine: made), static mask, its cells, the HUD's cells, brightness gain (blue: 1 = a cut), global model */
     int next;
     struct sobj *obj;  /* the hybrid's small objects, made at its first picture */
     GLuint (*prog)(const char *fs), (*prog_2d)(const char *fs), (*built)(GLuint prog);  /* NULL: they did not build */
@@ -89,10 +91,10 @@ struct sflow *sflow_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(con
     f->interp[1] = prog(FS_INTERP); f->interp[0] = prog_2d(FS_INTERP); f->smask[1] = prog(FS_SMASK); f->smask[0] = prog_2d(FS_SMASK); f->gain = prog(FS_GAIN); f->occ = prog(FS_OCC);
     f->verify[1] = prog(FS_VERIFY); f->verify[0] = prog_2d(FS_VERIFY); f->sfill[1] = prog(FS_SFILL); f->sfill[0] = prog_2d(FS_SFILL); f->scell = prog(FS_SCELL); f->hcell = prog(FS_HCELL);
     f->interp_cr[1] = prog_sharp(prog); f->interp_cr[0] = prog_sharp(prog_2d);  /* optional: without it the samples stay bilinear */
-    f->cutn = prog(FS_CUTN); f->cut = prog(FS_CUT);
+    f->cutn = prog(FS_CUTN); f->cut = prog(FS_CUT); f->lk = prog(FS_LK);  /* optional: without it the light field stays as it is */
     GLuint *all[] = { &f->gain, &f->verify[0], &f->verify[1], &f->smask[0], &f->smask[1], &f->scell, &f->hcell, &f->sfill[0], &f->sfill[1], &f->down[0], &f->down[1], &f->half, &f->search, &f->refine,
         &f->refine1, &f->prop, &f->propsub, &f->smooth, &f->snap, &f->occ, &f->interp[0], &f->interp[1], &f->interp_cr[0], &f->interp_cr[1], &f->gvote, &f->gmode, &f->gfit, &f->gcost[0], &f->gcost[1],
-        &f->gcol[0], &f->gcol[1], &f->gmin[0], &f->gmin[1], &f->gfin, &f->cutn, &f->cut };
+        &f->gcol[0], &f->gcol[1], &f->gmin[0], &f->gmin[1], &f->gfin, &f->cutn, &f->cut, &f->lk };
     for (unsigned i = 0; i < sizeof all / sizeof *all; i++) *all[i] = built(*all[i]);  /* after all were started: the driver builds them side by side */
     if (!f->cutn || !f->cut || !f->down[0] || !f->down[1] || !f->half || !f->search || !f->refine || !f->refine1 || !f->prop || !f->propsub || !f->smooth || !f->snap || !f->interp[0] || !f->interp[1] || !f->smask[0] || !f->smask[1] || !f->gain || !f->occ || !f->verify[0] || !f->verify[1] || !f->scell || !f->hcell || !f->sfill[0] || !f->sfill[1]
         || !f->gvote || !f->gmode || !f->gcost[0] || !f->gcol[0] || !f->gmin[0] || !f->gcost[1] || !f->gcol[1] || !f->gmin[1] || !f->gfin || !f->gfit) { free(f); return NULL; }  /* programs stay with the context */
@@ -193,7 +195,7 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
     for (int i = 0; i < 2; i++) if (f->c[i].ok && f->c[i].a == ida && f->c[i].b == idb && f->c[i].mv.w == w[1] && f->c[i].mv.h == h[1] && f->c[i].sm.w == ow && f->c[i].sm.h == oh) return i;
     int k = f->next;
     f->next ^= 1;
-    f->c[k].ok = 0;
+    f->c[k].ok = f->c[k].fine = 0;
     if (!rt_ensure(&f->mv32, w[3], h[3]) || !rt_ensure(&f->mv16, w[2], h[2]) || !rt_ensure(&f->tmv, w[1], h[1]) || !rt_ensure(&f->c[k].mv, w[1], h[1])
         || !rt_ensure(&f->gv, 8, 8) || !rt_ensure(&f->gm, 1, 1) || !rt_ensure(&f->gc[0], 33, 33) || !rt_ensure(&f->gcl[0], 33, 1) || !rt_ensure(&f->gp[0], 1, 1)
         || !rt_ensure(&f->gc[1], 17, 17) || !rt_ensure(&f->gcl[1], 17, 1) || !rt_ensure(&f->gp[1], 1, 1) || !rt_ensure(&f->c[k].gmv, 3, 1) || !rt_ensure(&f->c[k].oc, w[1], h[1]))
@@ -284,10 +286,28 @@ static int field(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), in
     return k;
 }
 
+/* pair k's light field made finer (FS_LK) for pictures shown alone, once a pair: the field to draw with. Beside the pair's own: the hybrid may draw the pair again */
+static struct rt *fine(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int ext, GLuint a, GLuint b, int k, int ow, int oh)
+{
+    struct rt *mv = &f->c[k].mv, *fv = &f->c[k].fv;
+    int w[4], h[4];
+    if (f->c[k].fine) return fv;
+    w[0] = (ow + 3) / 4; h[0] = (oh + 3) / 4;
+    for (int i = 1; i < 4; i++) { w[i] = (w[i - 1] + 1) / 2; h[i] = (h[i - 1] + 1) / 2; }
+    int pa = f->lk && rt_ensure(fv, mv->w, mv->h) ? pyramid(f, rt_ensure, ext, a, f->c[k].a, w, h, -1) : -1;
+    int pb = pa < 0 ? -1 : pyramid(f, rt_ensure, ext, b, f->c[k].b, w, h, pa);
+    if (pb < 0) return mv;
+    pass(f->lk, fv->fbo, fv->w, fv->h);
+    bind(f->lk, "la0", 0, GL_TEXTURE_2D, f->py[pa].l[0].tex); bind(f->lk, "lb0", 1, GL_TEXTURE_2D, f->py[pb].l[0].tex);
+    bind(f->lk, "mv", 2, GL_TEXTURE_2D, mv->tex); bind(f->lk, "gk", 3, GL_TEXTURE_2D, f->c[k].gk.tex); tri();
+    f->c[k].fine = 1;
+    return fv;
+}
+
 void sflow_trim(struct sflow *f)
 {
     if (!f) return;
-    struct rt *r[] = { &f->mv32, &f->mv16, &f->tmv, &f->sm0, &f->cm8, &f->c[0].mv, &f->c[0].oc, &f->c[0].sm, &f->c[0].cm, &f->c[0].hc, &f->c[1].mv, &f->c[1].oc, &f->c[1].sm, &f->c[1].cm, &f->c[1].hc };
+    struct rt *r[] = { &f->mv32, &f->mv16, &f->tmv, &f->sm0, &f->cm8, &f->c[0].mv, &f->c[0].fv, &f->c[0].oc, &f->c[0].sm, &f->c[0].cm, &f->c[0].hc, &f->c[1].mv, &f->c[1].fv, &f->c[1].oc, &f->c[1].sm, &f->c[1].cm, &f->c[1].hc };
     for (unsigned i = 0; i < sizeof r / sizeof *r + 12; i++) {
         struct rt *t = i < sizeof r / sizeof *r ? r[i] : &f->py[(i - sizeof r / sizeof *r) / 4].l[(i - sizeof r / sizeof *r) % 4];
         if (t->fbo) glDeleteFramebuffers(1, &t->fbo);
@@ -305,19 +325,21 @@ int sflow_draw(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), int 
     if (!f || ida < 0 || idb < 0 || ida == idb) return -1;
     int k = field(f, rt_ensure, ext, a, b, ida, idb, ow, oh, sharp < 0);
     if (k < 0) return -1;
-    GLuint ip = (sharp > 0 || sharp == -2) && f->interp_cr[ext ? 1 : 0] ? f->interp_cr[ext ? 1 : 0] : f->interp[ext ? 1 : 0];
+    GLuint ip = (sharp > 0 || sharp == -2 || sharp == -4) && f->interp_cr[ext ? 1 : 0] ? f->interp_cr[ext ? 1 : 0] : f->interp[ext ? 1 : 0];
     GLenum target = ext ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
+    struct rt *mv = sharp <= -3 ? fine(f, rt_ensure, ext, a, b, k, ow, oh) : &f->c[k].mv;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glViewport(0, 0, ow, oh);
     glUseProgram(ip);
     bind(ip, "texA", 0, target, a);
     bind(ip, "texB", 1, target, b);
-    bind(ip, "mv", 2, GL_TEXTURE_2D, f->c[k].mv.tex);
+    bind(ip, "mv", 2, GL_TEXTURE_2D, mv->tex);
     bind(ip, "sm", 3, GL_TEXTURE_2D, f->c[k].sm.tex); bind(ip, "gk", 4, GL_TEXTURE_2D, f->c[k].gk.tex); bind(ip, "gmv", 5, GL_TEXTURE_2D, f->c[k].gf.tex); bind(ip, "oc", 6, GL_TEXTURE_2D, f->c[k].oc.tex); cells(ip, &f->c[k].cm, 7, ow, oh);
     glUniform2f(glGetUniformLocation(ip, "opx"), 1.0f / (float)ow, 1.0f / (float)oh);
     glUniform2f(glGetUniformLocation(ip, "msz"), (float)f->c[k].mv.w, (float)f->c[k].mv.h);
     glUniform1f(glGetUniformLocation(ip, "t"), t < 0 ? 0 : t > 1 ? 1 : t);
     glUniform1f(glGetUniformLocation(ip, "ag"), ag);
+    glUniform1f(glGetUniformLocation(ip, "al"), sharp <= -3 ? 1.0f : 0.0f);
     tri();
     glActiveTexture(GL_TEXTURE0);
     return 0;
@@ -350,7 +372,8 @@ int sflow_objects(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), i
     for (int i = 0; i < 3; i++) { if (f->py[i].id == ida) pa = i; if (f->py[i].id == idb) pb = i; }
     if (k < 0 || pa < 0 || pb < 0 || !f->prog) return -1;
     if (!f->obj && !(f->obj = sobj_create(f->prog, f->prog_2d, f->built))) { f->prog = NULL; return -1; }
-    struct sobj_in in = { ext, a, b, f->py[pa].l[0].tex, f->py[pb].l[0].tex, f->c[k].mv.tex, f->c[k].gf.tex, f->c[k].gk.tex, f->c[k].sm.tex, o1, o2, f->py[pa].l[0].w, f->py[pa].l[0].h, ida, idb, window };
+    struct sobj_in in = { ext, a, b, f->py[pa].l[0].tex, f->py[pb].l[0].tex, f->c[k].mv.tex, f->c[k].gf.tex, f->c[k].gk.tex, f->c[k].sm.tex, o1, o2, f->py[pa].l[0].w, f->py[pa].l[0].h, ida, idb, window, 0, 0 };
+    if (f->c[k ^ 1].ok && f->c[k ^ 1].b == ida) for (int i = 0; i < 3; i++) if (f->py[i].id == f->c[k ^ 1].a) { in.lp = f->py[i].l[0].tex; in.gp = f->c[k ^ 1].gf.tex; }
     return fbo ? sobj_draw(f->obj, rt_ensure, &in, t, ow, oh, fbo) : sobj_pair(f->obj, rt_ensure, &in, ow, oh);
 }
 

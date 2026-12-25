@@ -4,17 +4,20 @@
 #define TR "0.1"  /* a 1/4-level texel the motion field does not carry over: how far outside the other picture's range (Y + 2 Cb + 2 Cr) */
 #define GAINK "float gain() { return 1.0 + 8.0 * dec(texture2D(gk, vec2(0.5)).xy); }\n"
 
+#define RNG /* how far c is outside what s has round p */ \
+    "const vec3 CW = vec3(1.0, 2.0, 2.0);\n" \
+    "vec3 kk(vec3 c, float k) { return vec3(c.x * k, (c.yz - 0.5) * k + 0.5); }\n" \
+    "vec2 fat(vec2 p) { vec4 e = texture2D(mv, p); return vec2(dec(e.xy), dec(e.zw)); }\n" \
+    "float rng(sampler2D s, vec3 c, vec2 p) { vec3 a = texture2D(s, p).rgb, lo = a, hi = a; vec2 o = 0.5 * vec2(px.x, 0.0), q = 0.5 * vec2(0.0, px.y); if (dot(abs(a - c), CW) < 0.03) return 0.0;\n" \
+    "  a = texture2D(s, p + o).rgb; lo = min(lo, a); hi = max(hi, a); a = texture2D(s, p - o).rgb; lo = min(lo, a); hi = max(hi, a);\n" \
+    "  a = texture2D(s, p + q).rgb; lo = min(lo, a); hi = max(hi, a); a = texture2D(s, p - q).rgb; lo = min(lo, a); hi = max(hi, a);\n" \
+    "  return dot(max(max(lo - c, c - hi), 0.0), CW); }\n"
+
 static const char *FS_ORES =
     "precision highp float;\n"
     "uniform sampler2D la; uniform sampler2D lb; uniform sampler2D mv; uniform sampler2D gmv; uniform sampler2D gk; uniform sampler2D pv; uniform vec2 px; varying vec2 uv;\n"
     ENC GLOB GAINK
-    "const vec3 CW = vec3(1.0, 2.0, 2.0);\n"
-    "vec3 kk(vec3 c, float k) { return vec3(c.x * k, (c.yz - 0.5) * k + 0.5); }\n"
-    "vec2 fat(vec2 p) { vec4 e = texture2D(mv, p); return vec2(dec(e.xy), dec(e.zw)); }\n"
-    "float rng(sampler2D s, vec3 c, vec2 p) { vec3 a = texture2D(s, p).rgb, lo = a, hi = a; vec2 o = 0.5 * vec2(px.x, 0.0), q = 0.5 * vec2(0.0, px.y); if (dot(abs(a - c), CW) < 0.03) return 0.0;\n"
-    "  a = texture2D(s, p + o).rgb; lo = min(lo, a); hi = max(hi, a); a = texture2D(s, p - o).rgb; lo = min(lo, a); hi = max(hi, a);\n"
-    "  a = texture2D(s, p + q).rgb; lo = min(lo, a); hi = max(hi, a); a = texture2D(s, p - q).rgb; lo = min(lo, a); hi = max(hi, a);\n"
-    "  return dot(max(max(lo - c, c - hi), 0.0), CW); }\n"
+    RNG
     "void main() { float k = gain(); vec3 a = kk(texture2D(la, uv).rgb, k), b = texture2D(lb, uv).rgb; vec2 g = glob(), f = fat(uv); float ra, rb;\n"
     "  vec2 p = texture2D(pv, uv).ga; ra = min(p.y, min(rng(lb, a, uv), rng(lb, a, uv + g)));\n"
     "  vec3 bk = kk(b, 1.0 / k); rb = min(rng(la, bk, uv), rng(la, bk, uv - g));\n"
@@ -51,7 +54,7 @@ static const char *FS_ODENS =  /* the same, nothing to do where more than 0.45 o
     "    str += q * min(dot(abs(AW[i] - b.rgb), CW), 0.4); return q * q; }\n" \
     "float ocost(vec2 d) { float w = 0.0; str = 0.0; for (int i = 0; i < 25; i += 2) w += tap(i, d); return w; }\n"
 
-/* a's frame, one cell of 16 x 16 pixels as 12 x 12 fragments, each for 4 x 4 texels of b (fewer and larger ones are one long chain of reads each, and that is what takes
+/* a's frame (of equal matches the nearest: a blade or a wire matches all along itself), one cell of 16 x 16 pixels as 12 x 12 fragments, each for 4 x 4 texels of b (fewer and larger ones are one long chain of reads each, and that is what takes
  * the time). The best vector from the cell's point, in texels (red, green), and how much it explains (blue, alpha) */
 static const char *FS_OSEARCH =
     "precision highp float;\n"
@@ -63,7 +66,7 @@ static const char *FS_OSEARCH =
     "  for (int j = 0; j < 4; j++) { vec2 q = k + 2.0 * vec2(mod(float(j), 2.0), floor(float(j) * 0.5)) + 1.0; if (texture2D(rd, q * lpx).a < " TR ") continue;\n"
     "    for (int i = 0; i < 4; i++) { vec2 p = q + vec2(mod(float(i), 2.0), floor(float(i) * 0.5)) - 1.0, d = p * lpx - uv; str = 0.0; float c = tap(12, d); if (str > 0.6 * c) continue;\n"
     "      c += tap(6, d) + tap(18, d); if (str > 0.7 * c) continue; c += tap(8, d) + tap(16, d); if (str > 0.6 * c) continue; c += tap(2, d) + tap(10, d) + tap(14, d) + tap(22, d);\n"
-    "      if (str > 0.5 * c) continue; vec2 l = d / lpx; c = (2.0 * str - c) * (1.0 - 0.005 * length(l)); if (c < bc) { bc = c; best = l; } } }\n"
+    "      if (str > 0.5 * c) continue; vec2 l = d / lpx; c = (2.0 * str - c) * (1.0 - 0.01 * length(l)); if (c < bc) { bc = c; best = l; } } }\n"
     "  float u = min(-bc / 1.5, 1.0) * 255.0; if (bc < 0.0) gl_FragColor = vec4((best + 64.0) / 255.0, floor(u) / 255.0, fract(u)); }\n";
 /* the best of the 144; the field's own vector where that carries the texel */
 static const char *FS_OBEST =
@@ -76,7 +79,9 @@ static const char *FS_OBEST =
     "  else if (pk.y > 0.2) { d = fat(uv); d = fat(uv + 0.5 * d); }\n"
     "  gl_FragColor = vec4(enc(d.x), enc(d.y)); }\n";
 
-/* the neighbours' vectors tried too; only where most of those round it agree */
+/* the neighbours' vectors tried too; only where about half of those round it agree, or a vector with no other near it matches very well (a shot is one cell). On a line (a
+ * blade, a wire: the unexplained texels' second moments, l1 along it, l2 across) only the part across it is compared; along it any vector matches. A turning blade's
+ * vectors differ from cell to cell: 2 texels for the 8 cells round it, 3 for the 4 beyond */
 static const char *FS_OVOTE =
     "precision highp float;\n"
     "uniform sampler2D la; uniform sampler2D lb; uniform sampler2D rs; uniform sampler2D rd; uniform sampler2D ob; uniform sampler2D gk; uniform vec2 lpx; uniform vec2 px; vec2 uv; float kg;\n"
@@ -84,14 +89,17 @@ static const char *FS_OVOTE =
     "vec2 at(vec2 o) { vec4 e = texture2D(ob, (gl_FragCoord.xy + o) * px); return vec2(dec(e.xy), dec(e.zw)); }\n"
     "void main() { gl_FragColor = vec4(enc(0.0), enc(0.0)); uv = pick(floor(gl_FragCoord.xy)); if (pk.y == 0.0) return;\n"
     "  vec2 v[13]; float any = 0.0; for (int i = 0; i < 13; i++) { v[i] = at(i < 9 ? vec2(float(i - (i / 3) * 3 - 1), float(i / 3 - 1)) : i == 9 ? vec2(-2.0, 0.0) : i == 10 ? vec2(2.0, 0.0) : i == 11 ? vec2(0.0, -2.0) : vec2(0.0, 2.0)) / lpx; if (dot(v[i], v[i]) > 0.09) any += 1.0; }\n"
-    "  if (any < 1.5) return; kg = gain(); win(2); vec2 best = vec2(0.0); float bc = 0.0;\n"
+    "  if (any < 0.5) return; kg = gain(); win(2); vec2 best = vec2(0.0), c1 = best, al = best; float bc = 0.0, sw = 1e-4; vec3 m = vec3(0.0);\n"
+    "  for (int i = 0; i < 25; i += 2) { vec2 p = vec2(float(i - (i / 5) * 5 - 2), float(i / 5 - 2)); float w = RW[i] * RW[i]; sw += w; c1 += w * p; m += w * vec3(p * p, p.x * p.y); }\n"
+    "  c1 /= sw; m = m / sw - vec3(c1 * c1, c1.x * c1.y); float h = 0.5 * (m.x - m.y), rt = sqrt(h * h + m.z * m.z), l1 = 0.5 * (m.x + m.y) + rt, l2 = l1 - 2.0 * rt;\n"
+    "  if (l1 > 0.5 && l2 < 0.35 * l1) al = abs(m.z) > 1e-4 ? normalize(vec2(l1 - m.y, m.z)) : m.x > m.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);\n"
     "  for (int i = 0; i < 13; i++) { if (dot(v[i], v[i]) < 0.09) continue; bool sn = false; float n = 0.0;\n"
-    "    for (int j = 0; j < 13; j++) { vec2 q = v[i] - v[j]; if (dot(q, q) < 2.6) { n += 1.0; if (j < i && dot(q, q) < 0.01) sn = true; } } if (sn || n < 2.0 || n < 0.6 * any) continue;\n"
+    "    for (int j = 0; j < 13; j++) { vec2 q = v[i] - v[j]; if (j < i && dot(q, q) < 0.01) sn = true; q -= al * dot(al, q); if (dot(q, q) < (i < 9 && j < 9 || i == 4 || j == 4 ? 4.0 : 9.0)) n += 1.0; } if (sn || n < 0.45 * any) continue;\n"
     "    vec2 d = v[i] * lpx; if (texture2D(rd, uv + d).a < " TR ") continue;\n"
-    "    float c = ocost(d); if (str > 0.5 * c) continue; c = (2.0 * str - c) * (1.0 + 0.03 * min(n, 12.0)); if (c < bc) { bc = c; best = d; } }\n"
+    "    float c = ocost(d); if (str > (n > 1.5 ? 0.5 : 0.3) * c) continue; c = (2.0 * str - c) * (1.0 + 0.03 * min(n, 12.0)); if (c < bc) { bc = c; best = d; } }\n"
     "  gl_FragColor = vec4(enc(best.x), enc(best.y)); }\n";
 
-/* the vector fitted to a pixel on the full-resolution pictures, and dropped unless it carries what the camera does not */
+/* the vector fitted to a pixel on the full-resolution pictures, and dropped unless it carries what the camera does not (0.25 dropped thin things, which cover little of the 13 points) */
 static const char *FS_OFIT =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
@@ -106,31 +114,41 @@ static const char *FS_OFIT =
     "  d = floor(d + 0.5); float bc = fc(d * opx);\n"
     "  for (int s = 0; s < 2; s++) { vec2 c0 = d; float st = s == 0 ? 2.0 : 1.0;\n"
     "    for (int i = 1; i < 9; i += 2) { vec2 v = c0 + vec2(float(i - (i / 3) * 3 - 1), float(i / 3 - 1)) * st; float c = fc(v * opx); if (c < bc) { bc = c; d = v; } } }\n"
-    "  if (bc > 0.25) d = vec2(0.0); d *= opx; gl_FragColor = vec4(enc(d.x), enc(d.y)); }\n";
+    "  if (bc > 0.5) d = vec2(0.0); d *= opx; gl_FragColor = vec4(enc(d.x), enc(d.y)); }\n";
 
-/* the window b brings: a's frame has none of it, and that place was explained the pair before. Per 1/16 cell, of its 2 x 2 points: how many are so (red), how much they
- * differ (green) */
+/* the window b brings, or what one that a had uncovers: neither frame has it, and that place was explained the pair before. Per 1/16 cell, of its 2 x 2 points: how many are so (red), how much they
+ * differ (green); that they stood still in the pair before while the camera moved (blue), or did not (alpha): FS_ODIR */
 static const char *FS_ONEW =
     "precision highp float;\n"
-    "uniform sampler2D rs; uniform sampler2D ob; uniform sampler2D pv; uniform vec2 lpx; varying vec2 uv;\n"
-    ENC
-    "void main() { vec4 e = texture2D(ob, uv); vec2 d = vec2(dec(e.xy), dec(e.zw)), m = vec2(0.0); if (dot(d, d) > 1e-7) { gl_FragColor = vec4(0.0); return; }\n"
-    "  for (int i = 0; i < 4; i++) { vec2 p = uv + (2.0 * vec2(mod(float(i), 2.0), floor(float(i) * 0.5)) - 1.0) * lpx; float r = texture2D(rs, p).g; m += vec2(r > 0.03 && texture2D(pv, p).g < 0.1 ? 0.25 : 0.0, 0.25 * r); }\n"
-    "  gl_FragColor = vec4(m, 0.0, 1.0); }\n";
+    "uniform sampler2D la; uniform sampler2D lb; uniform sampler2D mv; uniform sampler2D gmv; uniform sampler2D gk; uniform sampler2D rs; uniform sampler2D ob; uniform sampler2D pv; uniform sampler2D lp; uniform sampler2D gp; uniform vec2 px; varying vec2 uv;\n"
+    ENC GLOB GAINK RNG
+    "vec2 gq(float x) { vec4 e = texture2D(gp, vec2(x, 0.5)); return vec2(dec(e.xy), dec(e.zw)); }\n"
+    "void main() { vec4 e = texture2D(ob, uv); vec2 d = vec2(dec(e.xy), dec(e.zw)), m = vec2(0.0), g = glob(); if (dot(d, d) > 1e-7) { gl_FragColor = vec4(0.0); return; } float k = gain(), st = 0.0, cm = 0.0;\n"
+    "  vec2 za = gq(0.5) * 2.0, q = uv - 0.5, gb = gq(1.0 / 6.0) + vec2(za.x * q.x - za.y * q.y, dec(texture2D(gp, vec2(5.0 / 6.0, 0.5)).xy) * 2.0 * q.x + za.x * q.y);\n"  /* the camera of the pair before */
+    "  for (int i = 0; i < 4; i++) { vec2 p = uv + (2.0 * vec2(mod(float(i), 2.0), floor(float(i) * 0.5)) - 1.0) * px, f = fat(p); vec3 a0 = texture2D(la, p).rgb, a = kk(a0, k);\n"
+    "    float z = rng(lp, a0, p), r = texture2D(rs, p).g; if (z == 0.0) { r = max(r, min(min(rng(lb, a, p), rng(lb, a, p + g)), min(rng(lb, a, p + f), rng(lb, a, p + fat(p + 0.5 * f))))); st += rng(lp, a0, p - gb); } cm += z;\n"  /* what stood still in a and is gone counts too */
+    "    m += vec2(r > 0.03 && texture2D(pv, p).g < 0.1 ? 0.25 : 0.0, 0.25 * r); }\n"
+    "  gl_FragColor = vec4(m, min(st, 1.0), min(cm, 1.0)); }\n";
 static const char *FS_OBOX =  /* 7 x 7 cells round it nearly all new, and strong */
     "precision highp float;\n"
     "uniform sampler2D tex; uniform vec2 px; varying vec2 uv;\n"
-    "void main() { vec2 m = vec2(0.0); for (int y = -3; y <= 3; y++) for (int x = -3; x <= 3; x++) m += texture2D(tex, uv + vec2(float(x), float(y)) * px).rg; m /= 49.0; gl_FragColor = vec4(m.x > 0.9 && m.y > 0.2 ? 1.0 : 0.0); }\n";
+    "void main() { vec4 m = vec4(0.0); for (int y = -3; y <= 3; y++) for (int x = -3; x <= 3; x++) m += texture2D(tex, uv + vec2(float(x), float(y)) * px); m /= 49.0; gl_FragColor = m.x > 0.9 && m.y > 0.2 ? vec4(1.0, 1.0, m.ba) : vec4(0.0); }\n";
 static const char *FS_OGRO =  /* the square back, a cell wider */
     "precision highp float;\n"
     "uniform sampler2D tex; uniform vec2 px; varying vec2 uv;\n"
     "void main() { float m = 0.0; for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec2 o = vec2(float(x), float(y)); m = max(m, texture2D(tex, uv + (2.0 * o - 0.5 * sign(o)) * px).r); } gl_FragColor = vec4(step(0.2, m)); }\n";
 
+static const char *FS_ODIR =  /* 1 x 1: whether the window stood still before while the camera moved: it closes (red); whether b is explained outside it: the pair is no cut but for the window (green; 0.2 to 0.4 beside a menu of 40 % of the picture) */
+    "precision highp float;\n"
+    "uniform sampler2D tex; uniform sampler2D nw; uniform sampler2D rs;\n"
+    "void main() { vec2 m = vec2(0.0), n = m; for (int y = 0; y < 18; y++) for (int x = 0; x < 32; x++) { vec2 p = (vec2(float(x), float(y)) + 0.5) / vec2(32.0, 18.0); m += texture2D(tex, p).ba; if (texture2D(nw, p).r < 0.5) n += vec2(step(0.1, texture2D(rs, p).g), 1.0); }\n"
+    "  gl_FragColor = vec4(m.x > 0.02 && m.x > 2.0 * m.y ? 1.0 : 0.0, n.x < 0.45 * n.y ? 1.0 : 0.0, 0.0, 1.0); }\n";
+
 static const char *FS_OZONE =  /* 1/32: an object near (red), a new window (green) */
     "precision highp float;\n"
-    "uniform sampler2D ob; uniform sampler2D nw; uniform sampler2D gk; uniform vec2 spx; varying vec2 uv;\n"
+    "uniform sampler2D ob; uniform sampler2D nw; uniform sampler2D gk; uniform sampler2D dr; uniform vec2 spx; varying vec2 uv;\n"
     ENC
-    "void main() { vec2 m = vec2(0.0); if (texture2D(gk, vec2(0.5)).b > 0.5) { gl_FragColor = vec4(0.0); return; } for (int y = -5; y < 5; y++) for (int x = -5; x < 5; x++) { vec2 o = vec2(float(x), float(y)) + 0.5; vec4 e = texture2D(ob, uv + o * spx); if (abs(e.x + e.z - 1.0) + e.y + e.w > 0.0) { vec2 d = vec2(dec(e.xy), dec(e.zw)) / spx; if (dot(d, d) > 0.005) m.x = 1.0; } if (max(abs(o.x), abs(o.y)) < 2.0) m.y = max(m.y, texture2D(nw, uv + o * spx).r); }\n"
+    "void main() { vec2 m = vec2(0.0); float cut = step(0.5, texture2D(gk, vec2(0.5)).b); if (cut > texture2D(dr, vec2(0.5)).g) { gl_FragColor = vec4(0.0); return; } for (int y = -5; y < 5; y++) for (int x = -5; x < 5; x++) { vec2 o = vec2(float(x), float(y)) + 0.5; vec4 e = texture2D(ob, uv + o * spx); if (abs(e.x + e.z - 1.0) + e.y + e.w > 0.0) { vec2 d = vec2(dec(e.xy), dec(e.zw)) / spx; if (dot(d, d) > 0.005) m.x = 1.0 - cut; } if (max(abs(o.x), abs(o.y)) < 2.0) m.y = max(m.y, texture2D(nw, uv + o * spx).r); }\n"
     "  gl_FragColor = vec4(m, 0.0, 1.0); }\n";
 
 static const char *FS_OAT =  /* 1/8: the vectors where their objects are at t (red green blue alpha), the one nearest the cell */
@@ -165,14 +183,14 @@ static const char *FS_OCLS =  /* 1/16, per picture: what FS_ODRAW has to look at
 static const char *FS_ODRAW =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
-    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D at; uniform sampler2D rs; uniform sampler2D rd; uniform sampler2D cl; uniform sampler2D cv; uniform sampler2D gmv; uniform sampler2D gk; uniform sampler2D sm; uniform sampler2D zf; uniform sampler2D of;\n"
+    "uniform samplerExternalOES texA; uniform samplerExternalOES texB; uniform sampler2D at; uniform sampler2D rs; uniform sampler2D rd; uniform sampler2D cl; uniform sampler2D cv; uniform sampler2D gmv; uniform sampler2D gk; uniform sampler2D sm; uniform sampler2D zf; uniform sampler2D of; uniform sampler2D dr;\n"
     "uniform vec2 opx; uniform vec2 msz; uniform float t; varying vec2 uv; float kg;\n"
     ENC GLOB GAINK
     "vec3 A(vec2 p) { return texture2D(texA, p).rgb; } vec3 B(vec2 p) { return texture2D(texB, p).rgb; }\n"
     "float df(vec2 pa, vec2 pb) { return dot(abs(kg * A(pa) - B(pb)), vec3(1.0 / 3.0)); }\n"
     "vec3 ca, cb;\n"
     "float pat(vec2 pa, vec2 pb) { vec2 o = 1.5 * opx, q = vec2(o.x, -o.y); ca = A(pa); cb = B(pb); return 0.2 * (dot(abs(kg * ca - cb), vec3(1.0 / 3.0)) + df(pa + o, pb + o) + df(pa - o, pb - o) + df(pa + q, pb + q) + df(pa - q, pb - q)); }\n"
-    "void main() { vec4 w = texture2D(cl, uv); if (w == vec4(0.0)) discard; if (w.a > 0.5) { gl_FragColor = vec4(B(uv), 1.0); return; }\n"
+    "void main() { vec4 w = texture2D(cl, uv); if (w == vec4(0.0)) discard; if (w.a > 0.5) { gl_FragColor = vec4(B(uv + (1.0 - t) * texture2D(dr, vec2(0.5)).r * glob()), 1.0); return; }\n"
     "  float s = texture2D(sm, uv).r; if (s > 0.7) discard;\n"  /* a HUD that stays */
     "  if (w.r > 0.0) { kg = gain(); vec2 c = floor(uv * msz), best = vec2(0.0), last = best; float bc = 0.2, e = dot(abs(texture2D(zf, uv).rgb - texture2D(of, uv).rgb), vec3(1.0 / 3.0)); bool in1 = false; vec3 col = vec3(0.0);\n"
     "    for (int i = 0; i < 5; i++) { vec2 o = i == 0 ? vec2(0.0) : i == 1 ? vec2(-1.0, 0.0) : i == 2 ? vec2(1.0, 0.0) : i == 3 ? vec2(0.0, -1.0) : vec2(0.0, 1.0);\n"

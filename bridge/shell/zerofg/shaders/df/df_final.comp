@@ -15,6 +15,13 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 #define DF_HUD_LAND 0.16  // apklayer patch: how far the two samples differ (hud_l1: a green line on brown grass has its luma) before their places are looked up in the HUD hold
 #define DF_HUD_SOFT 0.15  // and how far the two Reals may be apart there (more than at rest: a soft edge)
+// apklayer patch, a see-through HUD (hud_share). Tuned on six games' footage without a HUD (no worse by more than 0.2 %) against see-through marks and text laid over it.
+#define DF_HUD_VEIL 0.04     // a pixel this near to what the motion brings is the world's
+#define DF_HUD_REST 0.06     // how much of the change in place a see-through HUD may leave unexplained
+#define DF_HUD_TINT 0.05     // how far its own colour may be off from the pairs before
+#define DF_HUD_THROUGH 10u   // the pairs it takes: more than an opaque one's, a wrong motion in a moving world looks like it now and then
+#define DF_HUD_GAP 3u        // the pairs it may be missed for in between
+#define DF_HUD_MOST 20u      // a pair whose colour is off takes one from the run, from here at most
 const vec2 CAND[9] = vec2[9](vec2(8, 0), vec2(-8, 0), vec2(0, 8), vec2(0, -8), vec2(16, 0), vec2(-16, 0), vec2(0, 16), vec2(0, -16), vec2(0, 0));
 
 // The A/B luma disagreement of the midpoint motion t at (x, y) over a plus of five taps two pixels apart (0..255 per tap).
@@ -46,6 +53,22 @@ vec3 real_sharp4(int frame, vec2 at, vec3 cbil) {
 // apklayer patch (DF_PRODUCT_OPTS 2048): the hold begins after 3 pairs, not 6 (0.1 s at 30 fps, a digit that changed).
 const uint HUD_PAIRS = (DF_PRODUCT_OPTS & 2048) != 0 ? 3u : DF_HUD_PAIRS;
 
+// apklayer patch (DF_PRODUCT_OPTS 2048): the run's word also keeps the colour a see-through HUD adds there (5 bits a channel, the top 15), which must stay the same from
+// pair to pair: a motion that is wrong in a moving world gives another every time. The pair's stamp has the 11 bits left (counted round).
+uint hud_age(uint word) {
+  return (DF_PRODUCT_OPTS & 2048) != 0 ? ((uint(pc.c.z) >> 1) - (word >> 6)) & 2047u : (uint(pc.c.z) >> 1) - (word >> 6);
+}
+uint hud_word(uint run, vec3 c) {
+  if ((DF_PRODUCT_OPTS & 2048) == 0) return (uint(pc.c.z) >> 1 << 6) | run;
+  const uvec3 q = uvec3(clamp(c, 0.0, 1.0) * 31.0 + 0.5);
+  return (q.r << 27) | (q.g << 22) | (q.b << 17) | (((uint(pc.c.z) >> 1) & 2047u) << 6) | run;
+}
+vec3 hud_own(uint word) { return vec3(uvec3(word >> 27, word >> 22, word >> 17) & 31u) / 31.0; }
+// The world's share of A and B in place once the HUD's own colour is known: what is left of them over it, which needs no exact motion.
+float hud_rest(vec3 own, vec3 a, vec3 b, vec3 wa, vec3 wb) {
+  return clamp((dot(a - own, wa) + dot(b - own, wb)) / max(dot(wa, wa) + dot(wb, wb), 1e-3), 0.0, 1.0);
+}
+
 // apklayer patch (DF_PRODUCT_OPTS 2048): whether the HUD hold knows the pixel at p as the screen's. c is the sample there, still the other Real's: about the
 // same on a HUD and seldom in a moving world, so most pixels never read their run (a storage read costs more than a fetch). The runs are being advanced by
 // this very pass: one seen up to the pair before counts one less, so a word reads the same before and after its own pixel's turn.
@@ -53,8 +76,23 @@ bool on_hud(vec2 p, vec3 c, vec3 still, int W, int H) {
   const vec3 d = abs(c - still);
   if (max(d.x, max(d.y, d.z)) > DF_HUD_SOFT) return false;
   const ivec2 q = clamp(ivec2(floor(p + 0.5)), ivec2(0), ivec2(W - 1, H - 1));
-  const uint word = acc[q.y * W + q.x], age = (uint(pc.c.z) >> 1) - (word >> 6);
+  const uint word = acc[q.y * W + q.x], age = hud_age(word);
   return age < 2u && (word & 63u) + age >= HUD_PAIRS;
+}
+
+// apklayer patch (DF_PRODUCT_OPTS 2048): a see-through HUD over a moving world. A pixel is share * world + (1 - share) * HUD, the HUD's part the same in A and B: so A and B
+// differ in place by share times what the world itself changes there, which the motion d (A to B) shows: B at p + d is A's world here, A at p - d is B's.
+// The share, or -1: the pixel is the world's (the motion explains it from one side). sure: that share explains the change.
+float hud_share(vec2 p, vec2 d, vec3 a, vec3 b, out vec3 wa, out vec3 wb, out bool sure) {
+  sure = false;
+  wa = real_bil(1, p.x + d.x, p.y + d.y);
+  if (hud_l1(a, wa) < DF_HUD_VEIL) return -1.0;
+  wb = real_bil(0, p.x - d.x, p.y - d.y);
+  if (hud_l1(b, wb) < DF_HUD_VEIL) return -1.0;
+  const vec3 dn = wa - wb;
+  const float q = dot(dn, dn), s = clamp(dot(a - b, dn) / max(q, 1e-5), 0.0, 1.0);
+  sure = hud_l1(a - b, s * dn) < DF_HUD_REST;
+  return s;
 }
 
 float sym_sad5(vec2 t, float x, float y) {
@@ -160,6 +198,9 @@ void main() {
       // The place rule discards the warped sharp colours. Decide that same
       // rule first; retain all error, weight and blend arithmetic below.
       bool place = false;
+      bool veiled = false;  // apklayer patch: a see-through HUD's pixel: veil (its own part) + veil_share * the moved world
+      vec3 veil = vec3(0.0);
+      float veil_share = 0.0;
       // RZ+ HUD hold (DF_PRODUCT_OPTS bit 6, lab hudmem=3, 2026-11-20, after Zero's screen memory): a pixel that stayed within DF_HUD_BAR
       // in place, with texture (it stands out from 3 px away), for DF_HUD_PAIRS pairs in a row is the screen and stays in place even where
       // the moving samples agree. A fast pan dragged Arkham's prompts across the middle picture; the HUD boxes gain 0.26 - 0.37 dB with no
@@ -171,6 +212,8 @@ void main() {
         vec3 here_a = at_a, here_b = at_b, differ = abs(here_a - here_b);
         float most = max(differ.x, max(differ.y, differ.z));
         bool held = false;
+        float share = -1.0;  // apklayer patch: the world's part of a see-through HUD's pixel (hud_share)
+        vec3 wa, wb;
         if (hud) {
           // The cheap test first: most moving pixels differ in place and never fetch the four texture taps. The run is written only when
           // it changes (the lab's form, every pixel reading four taps and writing a 16-byte-strided word, cost 2.8 ms on the S20).
@@ -181,21 +224,51 @@ void main() {
                                max(hud_l1(here_a, texelFetch(realA, clamp(xy + ivec2(0, 3), ivec2(0), top), 0).rgb), hud_l1(here_a, texelFetch(realA, clamp(xy - ivec2(0, 3), ivec2(0), top), 0).rgb)));
             loose = stands >= 0.05;
           }
+          const vec2 dab = pb - pa;
+          if ((DF_PRODUCT_OPTS & 2048) != 0 && !loose && most >= DF_HUD_BAR && dot(dab, dab) > 2.25) {
+            bool sure;
+            share = hud_share(vec2(px, py), dab, here_a, here_b, wa, wb, sure);
+            loose = sure;
+            if (share >= 0.0 && !sure) {  // not told apart this time: a pixel known for long enough a moment ago still is the HUD's
+              const uint word = acc[y * W + x];
+              held = hud_age(word) <= DF_HUD_GAP && (word & 63u) >= DF_HUD_THROUGH;
+            }
+          }
           // The run carries the pair it was last seen in (word = pair << 6 | run; pc.c.z = pair << 1, | 1 on the pair's first picture): a
           // pixel that fails the cheap test neither reads nor writes, its run is over because its stamp is stale (lab: the S20's final pass
           // paid 1.6 ms for one read per pixel, 0.7 with the stamp; a storage read costs two fetches on its Turnip).
           if (loose) {
-            uint cur = uint(pc.c.z) >> 1, word = acc[y * W + x], stamp = word >> 6, run = word & 63u, next;
+            uint word = acc[y * W + x], age = hud_age(word), run = word & 63u, next;
+            const bool through = (DF_PRODUCT_OPTS & 2048) != 0 && share >= 0.0;  // apklayer patch: a see-through HUD's
+            vec3 own = through ? here_a - share * wa : here_a;
             if ((pc.c.z & 1) != 0) {
-              next = stamp + 1u == cur ? min(run + 1u, 63u) : stamp == cur ? run : 1u;
-              if (stamp != cur) acc[y * W + x] = (cur << 6) | next;
+              next = age == 0u ? run : age == 1u && !through ? min(run + 1u, 63u) : 1u;
+              if (through && age != 0u && age <= DF_HUD_GAP && run > 0u) {
+                // Its colour as before: one pair more. Another: one less, not a new start (the share is a guess, off where the motion is).
+                const vec3 was = hud_own(word);
+                const float rest = hud_rest(was, here_a, here_b, wa, wb);
+                const bool same = max(hud_l1(here_a - rest * wa, was), hud_l1(here_b - rest * wb, was)) < DF_HUD_TINT;
+                own = same ? mix(was, 0.5 * (here_a + here_b - rest * (wa + wb)), 0.5) : run > 1u ? was : own;
+                next = same ? min(run + 1u, 63u) : min(run, DF_HUD_MOST) - 1u;
+              }
+              if (age != 0u) acc[y * W + x] = hud_word(next, own);
             } else {
-              next = stamp == cur ? run : 0u;
+              next = age == 0u ? run : 0u;
             }
-            held = next >= HUD_PAIRS;
+            held = next >= (through ? DF_HUD_THROUGH : HUD_PAIRS);
           }
         }
-        if (held || (dis > pc.p.y && most * 1000.0 < float(pc.c.y))) {
+        veiled = held && share >= 0.0;
+        if (veiled) {
+          // The HUD's own colour is known by now: the world's share is what is left of A and B over it, which needs no exact motion.
+          share = hud_rest(hud_own(acc[y * W + x]), here_a, here_b, wa, wb);
+#ifdef ZFG_PHASE
+          veil = mix(here_a, here_b, pc.p.w) - share * mix(wa, wb, pc.p.w);
+#else
+          veil = 0.5 * (here_a + here_b - share * (wa + wb));
+#endif
+          veil_share = share;
+        } else if (held || (dis > pc.p.y && most * 1000.0 < float(pc.c.y))) {
           ca = here_a;
           cb = here_b;
           ea = 0.0;
@@ -223,6 +296,14 @@ void main() {
       } else if (sharp && !place) {
         ca = real_sharp5(0, pa.x, pa.y);
         cb = real_sharp5(1, pb.x, pb.y);
+      }
+      if (veiled) {
+#ifdef ZFG_PHASE
+        ca = cb = clamp(veil + veil_share * mix(ca, cb, pc.p.w), 0.0, 1.0);
+#else
+        ca = cb = clamp(veil + 0.5 * veil_share * (ca + cb), 0.0, 1.0);
+#endif
+        ea = eb = dis = 0.0;
       }
     } else {
     if (sharp) {  // the five-tap form: as sharp as the nine-tap one on the clips (gow_1x HF/GT 0.505 against 0.504), 9 fetches instead of 13
