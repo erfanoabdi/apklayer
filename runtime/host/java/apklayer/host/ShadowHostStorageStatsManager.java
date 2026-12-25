@@ -89,11 +89,20 @@ public class ShadowHostStorageStatsManager {
         for (ApplicationInfo app : apps) {
             stats.codeBytes += size(app.sourceDir);
             if (app.splitSourceDirs != null) for (String split : app.splitSourceDirs) stats.codeBytes += size(split);
-            if (app.dataDir == null) continue;
-            stats.dataBytes += size(app.dataDir);
-            stats.cacheBytes += size(app.dataDir + "/cache") + size(app.dataDir + "/code_cache");
+            String data = dataDir(app);
+            if (data == null) continue;
+            stats.dataBytes += size(data);
+            stats.cacheBytes += size(data + "/cache") + size(data + "/code_cache");
         }
         return stats;
+    }
+
+    /** Where the instance keeps the app's data (cli/layout): another package's ApplicationInfo here names a directory of this process's own, empty. */
+    private static String dataDir(ApplicationInfo app) {
+        if (app.packageName.equals(RuntimeEnvironment.getApplication().getPackageName())) return app.dataDir;  // this process's own names what it writes to
+        String storage = System.getProperty("apklayer.storage");
+        File kept = storage == null ? null : new File(new File(storage).getParentFile(), "app-data/" + app.packageName);
+        return kept != null && kept.isDirectory() ? kept.getPath() : app.dataDir;
     }
 
     private static long size(String path) {

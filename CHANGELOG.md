@@ -1,6 +1,11 @@
 - 2026-12-25 (#24): no on-screen keyboard in apklayer-manager on Ubuntu Touch: Slint asks through text-input-v3 only. The text fields now drive Maliit (manager/src/osk.cpp); a keyboard swiped away takes the focus with it, so a tap brings it back. Checked on haydn (UT 24.04): search and New instance, typing, Backspace, swipe away and tap again. Also there: F-Droid search types with suggestions, and after a maliit-server restart the running shell connects again. The first tap on F-Droid's search box showed no keyboard 2 times in 3: a Compose field asks as it takes focus, before HostTextBridge had seen it, and the request was dropped. The request now waits its turn and picks up the field first: 3 of 3 fresh starts, and `tests/run input` passes.
 - 2026-12-25 (#24): Lomiri/Lipstick keyboard: the shell connected to Maliit once; after maliit-server restarted (or was not up at the first try) it stayed without a keyboard until the shell ended. It reconnects at the next focus or show (bridge/shell/maliit.c; checked against a fake server restarted under the real code, not yet on a phone).
 - 2026-12-25: setup hung for ever on a Droidian phone whose sensorfwd does not answer: the sensors HAL exited, was given up on, and SensorService (the stack's readiness) waited for it. A backend that exits 1 is now restarted as the fake one (cli/stack.cpp; checked on UTM with sensorfw, not on that phone).
+## 2026-12-25: Settings' App info: Uninstall asks, app sizes are real
+- Uninstall removed an app with no question when the caller held DELETE_PACKAGES (Settings): an ACTION_DELETE / UNINSTALL_PACKAGE intent now always asks.
+- Another app's data and cache read 0: its package record names a directory of the reading process; StorageStatsManager now measures the instance's app-data.
+- UTM: `tests/run installer system-apps accounts` pass.
+
 ## 2026-12-25: flaky test groups looked at (no change)
 - UTM, three rounds of autofill, credentials, spare-race, native-surface: the last two passed; credentials failed when run beside the others (the provider missed HubCredentials' 15 s for its begin-get) and passed alone; autofill failed twice at the commit check. The test instances share ~180 installed apps, many started by every boot.
 

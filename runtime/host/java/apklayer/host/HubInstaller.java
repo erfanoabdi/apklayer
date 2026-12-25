@@ -140,8 +140,10 @@ final class HubInstaller {
         String denied = mayRequest(caller.name(), REQUEST_DELETE, 28);
         if (denied != null) { send(status, 0, pkg, PackageInstaller.STATUS_FAILURE, denied, null); return; }
         Request request = new Request(Kind.UNINSTALL, caller.name(), 0, pkg, labelOf(pkg, pkg), null, status, MODE_FULL_INSTALL);
-        if (packages.holds(caller.name(), DELETE_PACKAGES)) submit(() -> remove(request));
-        else if (now) submit(() -> confirmed(request));
+        // now: an ACTION_DELETE/UNINSTALL_PACKAGE intent, which Android's uninstaller always asks about (Settings' button holds DELETE_PACKAGES);
+        // the permission spares only the PackageInstaller API's caller
+        if (now) submit(() -> confirmed(request));
+        else if (packages.holds(caller.name(), DELETE_PACKAGES)) submit(() -> remove(request));
         else askLater(request);
     }
 
