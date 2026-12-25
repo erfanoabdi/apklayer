@@ -8,6 +8,8 @@
  *   frame <n> <time>        presented
  *   wait <time> <ms>        no free buffer for more than 50 ms, from <time> on
  *   buffer <time> <ms>      waited so long for a free buffer, if over 1 ms
+ * FG_VSYNC=1: each frame starts at a vsync asked for after the one before, as an app's Choreographer does (<fps> is unused); then also
+ *   vsync <time> <its timestamp>
  *   end <frames> <fps> <released> <longest wait in ms> */
 #include "apklayer/display.h"
 
@@ -27,7 +29,17 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv;
 static int is_free[MAX_BUFFERS], released;
 
-static void on_vsync(void *u, int64_t t) { (void)u; (void)t; }
+static int64_t vsync_t;  /* FG_VSYNC=1: the last vsync's time, 0 while one is asked for */
+static double now(void);
+static void on_vsync(void *u, int64_t t)
+{
+    (void)u;
+    printf("vsync %.4f %.4f\n", now(), (double)t / 1e9);
+    pthread_mutex_lock(&mu);
+    vsync_t = t ? t : 1;
+    pthread_cond_signal(&cv);
+    pthread_mutex_unlock(&mu);
+}
 static void on_refresh(void *u, uint32_t mhz) { (void)u; (void)mhz; }
 static void on_released(void *u, int slot)
 {
@@ -139,12 +151,22 @@ int main(int argc, char **argv)
 
     const double start = now(), end = start + secs;
     double due = start, longest = 0;
+    const double heavy_s = getenv("FG_HEAVY_S") ? atof(getenv("FG_HEAVY_S")) : 0;  /* the GPU-bound part ends after so long (0: never) */
+    const double heavy_from = getenv("FG_HEAVY_FROM") ? atof(getenv("FG_HEAVY_FROM")) : 0;  /* and begins after so long */
+    const int follow = getenv("FG_VSYNC") != NULL;
     int f = 0, drawn = 0, slot = n - 1, last = -1;
     GLsync queued = 0;
     for (;;) {
         const double from = now();
         if (from >= end) break;
         const struct timespec limit = at(end);
+        if (follow) {
+            pthread_mutex_lock(&mu); vsync_t = 0; pthread_mutex_unlock(&mu);
+            apklayer_display_request_vsync(d);
+            pthread_mutex_lock(&mu);
+            while (!vsync_t && !pthread_cond_timedwait(&cv, &mu, &limit)) {}
+            pthread_mutex_unlock(&mu);
+        }
         int s = -1, timeout = 0;
         pthread_mutex_lock(&mu);
         for (;;) {
@@ -161,7 +183,7 @@ int main(int argc, char **argv)
         if (s < 0) break;
         slot = s;
         if (passes > 0) {
-            burn_draw(&burn, iter, passes);
+            if (from >= start + heavy_from && (!heavy_s || from < start + heavy_s)) burn_draw(&burn, iter, passes);
             glUseProgram(program); glBindVertexArray(vao); glViewport(0, 0, w, h);
         }
         glBindFramebuffer(GL_FRAMEBUFFER, fbo[s]);
@@ -180,6 +202,7 @@ int main(int argc, char **argv)
         if (glGetError() != GL_NO_ERROR) die("draw");
         if (apklayer_display_present(d, s, &buf[s], NULL)) die("present");
         printf("frame %d %.4f\n", f++, now());
+        if (follow) continue;
         due += 1 / fps;
         if (due > now()) { struct timespec t = at(due); clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL); }
         else due = now();

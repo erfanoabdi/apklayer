@@ -111,6 +111,9 @@ void fgc_measure_refresh(struct fgwin *fg, long long now)
     double med = tmp[fg->cb_n / 2];  /* the median: the low quartile read 9.2 ms on a loaded 100 Hz desktop (mp100, Endfield) */
     int mhz = window_refresh_mhz(fg->w), even = tmp[fg->cb_n * 3 / 4] - tmp[fg->cb_n / 4] < 0.2 * med;
     double out = 1e9 / (mhz > 0 ? mhz : 60000);
+    /* a compositor that waits behind a full GPU as our pictures do calls back once a turn of it, evenly: no slower display. Taken for one, the margin (in refreshes)
+     * and the grid grew with it (RTX 5060 Ti: 144 and 180 Hz read as 60, 60 Hz as 24 behind a GPU-bound game) */
+    if (!fg->per_said && med > out && fg->first_us > out) { fg->per_cnt = 0; fg->per_meas = med; return; }
     int differs = even && fabs(med - out) > (fg->per_said ? 0.08 : 0.15) * out;  /* hysteresis: to the measured rate past 15%, back within 8% */
     fg->per_cnt = differs != fg->per_said ? fg->per_cnt + 1 : 0;  /* and only after 64 callbacks in a row (a loaded compositor skips refreshes now and then) */
     if (!fg->per_said) fg->per_meas = med;
@@ -301,6 +304,40 @@ void fgc_lat_measure(struct fgwin *fg, double us)
     fg->lat_us = 0.9 * fg->lat_us + 0.1 * us;
 }
 
+/* A game that fills the GPU lets others in once a frame (RTX 5060 Ti: at its end, for whatever was queued by then; the desktop compositor too), so there is one
+ * picture a game frame however many are drawn, and one between two frames is only older than the newest frame itself: 101 ms on screen, two turns and the frame
+ * held back. So meanwhile that frame, filtered as ever, is the picture: one turn. No pause: the scheduler runs on, each picture's wait (us) says whether it still
+ * holds, and the first ones that wait for less end it. Where the GPU lets our work pass (AMD, Intel, Adreno) it never begins. In: a pair's first picture waited
+ * 1.5 game frames (our half alone, one turn: 0.9), FG_NEWEST_N pairs in a row (three times that), and
+ * no more than one picture a game frame came on screen meanwhile. APKLAYER_FRAMEGEN_NEWEST=0: never */
+void fgc_newest(struct fgwin *fg, double us, int first)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_NEWEST"); on = !(e && !strcmp(e, "0")); }
+    if (!on || fg->app_us <= 0) return;
+    if (!fg->newest) {
+        if (!first) return;
+        fg->newest_n = us >= (fg->light_pair ? 0.9 : 1.5) * fg->app_us ? fg->newest_n + 1 : 0;
+        fg->newest_far = us >= FG_NEWEST_FAR * fg->app_us ? fg->newest_far + 1 : 0;
+        if (!fg->newest_n) return;
+        const int n = (fg->light_pair ? 3 : 1) * FG_NEWEST_N, k = fg->newest_n - 1;  /* the last n pairs, not n from the first one on: what was queued before the GPU was full still comes on screen, and began the count anew (144 Hz: 1 s more) */
+        fg->newest_c[k % 32] = fg->commits;
+        if (fg->newest_far < FG_NEWEST_FAR_N && (k < n || (fg->commits - fg->newest_c[(k - n) % 32]) * 12 > n * 13)) return;  /* more than one a frame does come through (fgsim: one queue for all, a game of one job a frame) */
+        fg->newest = 1; fg->newest_n = fg->newest_far = 0; fg->newest_us = us;
+    } else {
+        fg->newest_us += (fmin(us, 2 * fg->app_us) - fg->newest_us) * 0.3;
+        if (fg->newest_us >= FG_NEWEST_OUT * fg->app_us) return;
+        fg->newest = 0;
+        fg->ease_t = (double)fgc_mono_us(); fg->ease_us = fg->app_us + fg->margin_s;  /* from the newest frame back to the timeline, over time */
+        fg->due_ms = 0; fg->first_us = fg->newest_us;
+        fg->back = 0;  /* fewer pictures were for the full GPU: 72 a second instead of 144 for 10 s after a heavy scene */
+        if (fg->can_light && fg->newest_us >= fmax(FG_LIGHT_FREE_US, fgc_period_us(fg) / 3)) {  /* another load still fills the GPU: one turn a picture is enough there, the hybrid's two brought us here */
+            fg->light = 1; fg->light_s = 10; fg->light_until = now_ms() + 10000;
+        }
+    }
+    if (fgc_debug()) fprintf(stderr, "[shell] %s: framegen: a picture waits %.1f ms for the GPU, a game frame is %.1f: %s\n", fg->w->title, fg->newest_us / 1000, fg->app_us / 1000, fg->newest ? "the newest frame alone" : "generating pictures");
+}
+
 void fgc_gpu_measure(struct fgwin *fg, double us)
 {
     if (us <= 0 || us > 1e6) return;
@@ -343,13 +380,13 @@ static int fgc_light(struct fgwin *fg, long long t, int n, int late)
     if (env == -2) { const char *e = getenv("APKLAYER_FRAMEGEN_LIGHT"); env = e && *e ? atoi(e) != 0 : -1; }
     double room = fmax(FG_LIGHT_FREE_US, fgc_period_us(fg) / 3);
     fg->busy = fg->first_us >= (fg->busy ? room * 0.7 : room);  /* the search for small objects is left out meanwhile */
-    int was = fg->light, bad = late * 100 > n * FG_LIGHT_LATE && fg->first_us >= room && (was || fg->first_us < FG_LIGHT_BOUND * fg->app_us);
+    int was = fg->light, bad = (late * 100 > n * FG_LIGHT_LATE || fg->first_us > 0.9 * fg->app_us) && fg->first_us >= room && (was || fg->first_us < FG_LIGHT_BOUND * fg->app_us);
     if (env >= 0 || !fg->can_light) fg->light = env == 1;
     else if (bad) {
         if (!was) fg->light_s = fg->light_try && t - fg->light_try < 3000 ? (fg->light_s * 2 > 60 ? 60 : fg->light_s * 2) : 10;
         fg->light = 1;
         fg->light_until = t + fg->light_s * 1000LL;
-    } else if (was && t >= fg->light_until && fg->first_us < room) { fg->light = 0; fg->light_try = t; }
+    } else if (was && t >= fg->light_until && fg->first_us < room + fmax(0, fg->gpu_us)) { fg->light = 0; fg->light_try = t; }  /* their own GPU time is no wait: a slow GPU never came back */
     if (fg->light != was && fgc_debug())
         fprintf(stderr, "[shell] %s: framegen: %d of %d pictures late or missed: %s pictures\n", fg->w->title, late, n, fg->light ? "cheaper" : "full");
     return fg->light > was;
