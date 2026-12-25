@@ -1,6 +1,9 @@
 - 2026-12-25 (#24): no on-screen keyboard in apklayer-manager on Ubuntu Touch: Slint asks through text-input-v3 only. The text fields now drive Maliit (manager/src/osk.cpp); a keyboard swiped away takes the focus with it, so a tap brings it back. Checked on haydn (UT 24.04): search and New instance, typing, Backspace, swipe away and tap again. Also there: F-Droid search types with suggestions, and after a maliit-server restart the running shell connects again. The first tap on F-Droid's search box showed no keyboard 2 times in 3: a Compose field asks as it takes focus, before HostTextBridge had seen it, and the request was dropped. The request now waits its turn and picks up the field first: 3 of 3 fresh starts, and `tests/run input` passes.
 - 2026-12-25 (#24): Lomiri/Lipstick keyboard: the shell connected to Maliit once; after maliit-server restarted (or was not up at the first try) it stayed without a keyboard until the shell ended. It reconnects at the next focus or show (bridge/shell/maliit.c; checked against a fake server restarted under the real code, not yet on a phone).
 - 2026-12-25: setup hung for ever on a Droidian phone whose sensorfwd does not answer: the sensors HAL exited, was given up on, and SensorService (the stack's readiness) waited for it. A backend that exits 1 is now restarted as the fake one (cli/stack.cpp; checked on UTM with sensorfw, not on that phone).
+## 2026-12-25: opening an APK file on GNOME
+- Source install (`run %f`): `gio open` on a signed APK installs and shows the app; an unsigned one is refused with the reason only in the journal. With the manager, the file opens its install dialog.
+
 ## 2026-12-25: NewPipe's fullscreen player checked
 - UTM, `tests/vm/newpipe-fullscreen.sh`, silent: the fullscreen button fills the 1280x1024 window (SurfaceView [0,0][1280,1024]; the media.ccc.de stream is itself 5:4).
 

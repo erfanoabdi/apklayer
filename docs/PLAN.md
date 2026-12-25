@@ -63,7 +63,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - X23 recheck (codec list too); Lipstick with the new vsync source.
 - MacBook: 25 stale dbus sessions (owner's).
 - Input: real wheel, stylus; RTL and layouts; text-input-v3 and mouse capture on KWin, Phosh.
-- Packaging: double-click APK, Flatpak portal, deb via pkexec, NVIDIA sandbox, a day with the sandbox, JDK 25 speed on phones, system-app reinstall.
+- Packaging: Flatpak portal, deb via pkexec, NVIDIA sandbox, a day with the sandbox, JDK 25 speed on phones, system-app reinstall.
 - Hardware: NFC, Bluetooth pairing, USB serial, push.
 - Phones: Sailfish (keyboard, Bluetooth, location, tests), UT (rotation, dialogs), Halium HALs, notifications.
 - By a person: file chooser, pkexec, Google sign-in, audio by ear, keyboard look, window raise on KWin.
