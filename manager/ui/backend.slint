@@ -110,6 +110,7 @@ export global Backend {
     in-out property <bool> show-installed: true;
     in-out property <bool> show-system: true;
     callback apps-filter-changed();
+    callback text-focus(bool);  // a text field: the on-screen keyboard of Lomiri (src/osk.cpp)
     in property <string> preview-for;      // the path the preview below is for ("" none: unreadable, or still being read)
     in property <image> preview-icon;
     in property <string> preview-label;

@@ -65,7 +65,7 @@ holder := Rectangle {
                     TonalButton { text: "Restart instance"; icon: AppIcons.restart; clicked => { Backend.stop-instance(Backend.instance); } }
                 }
             }
-            if root.svc && !Metrics.short : TextField {
+            if root.svc && !Metrics.short : TextField { changed has-focus => { Backend.text-focus(self.has-focus); }
                 max-height: 64px;
                 label: "Search services";
                 accessible-label: "Search services";

@@ -13,7 +13,7 @@ component OptionField {
     in property <int> backend;
     changed option => { if !field.has-focus { field.text = root.option.value; } }
     // a layout fills the component (a bare TextField would keep its preferred width)
-    HorizontalLayout { field := TextField {
+    HorizontalLayout { field := TextField { changed has-focus => { Backend.text-focus(self.has-focus); }
         label: root.option.key;
         accessible-label: root.domain + " " + root.option.key;
         supporting_text: root.option.default-value != "" ? "Default: " + root.option.default-value : root.option.file ? "A file" : "";

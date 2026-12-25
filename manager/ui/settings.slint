@@ -36,7 +36,7 @@ export component ConfigRows inherits VerticalLayout {  // itself the layout: a w
             spacing: MaterialStyleMetrics.spacing_8;
             alignment: start;
             if e.kind == "choice" : ChoiceRow { horizontal-stretch: 1; labels: e.choices; current: e.value; enabled: !Backend.busy; reserve: root.reserve + 32px; cap: root.app == "" ? Metrics.col-width : 100000px; chosen(c) => { Backend.set-config(root.app, e.key, c); } }
-            if e.kind == "text" : TextField {
+            if e.kind == "text" : TextField { changed has-focus => { Backend.text-focus(self.has-focus); }
                 horizontal-stretch: 1;
                 min-width: 240px;
                 label: e.title;
@@ -106,7 +106,7 @@ Overlay {
                                 }
                                 HorizontalLayout {
                                     spacing: MaterialStyleMetrics.spacing_8;
-                                    target := TextField {
+                                    target := TextField { changed has-focus => { Backend.text-focus(self.has-focus); }
                                         horizontal-stretch: 1;
                                         label: "New folder (absolute path)";
                                         accessible-label: "New data folder";

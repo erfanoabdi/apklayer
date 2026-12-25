@@ -260,7 +260,7 @@ export component AppWindow inherits MaterialWindow {
                     MaterialText { max-width: 340px; wrap: word-wrap; text: Backend.preview-permissions; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; accessible-label: "Permissions"; }
                 }
             }
-            apk-path := TextField { min-width: 280px; max-height: 64px; label: "Path of the .apk"; accessible-label: "APK path"; text <=> root.apk-path; accepted => { Backend.preview-path(self.text); } }
+            apk-path := TextField { changed has-focus => { Backend.text-focus(self.has-focus); } min-width: 280px; max-height: 64px; label: "Path of the .apk"; accessible-label: "APK path"; text <=> root.apk-path; accepted => { Backend.preview-path(self.text); } }
             HorizontalLayout { alignment: start; TextButton { text: "Choose file…"; icon: AppIcons.folder; clicked => { Backend.install-chooser(); } } }
             for apk in Backend.found-apks: HorizontalLayout {
                 alignment: start;
@@ -280,7 +280,7 @@ export component AppWindow inherits MaterialWindow {
             spacing: MaterialStyleMetrics.spacing_12;
             MaterialText { max-width: 400px; wrap: word-wrap; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant;
                            text: "Its own Android services, data and storage. Letters, digits, - and _."; }
-            instance-id := TextField { min-width: 280px; max-height: 64px; label: "Name"; accessible-label: "Instance name"; }
+            instance-id := TextField { changed has-focus => { Backend.text-focus(self.has-focus); } min-width: 280px; max-height: 64px; label: "Name"; accessible-label: "Instance name"; }
         }
         default-action-clicked => { if instance-id.text != "" { Backend.create-instance(instance-id.text); instance-id.text = ""; self.close(); } }
         action-clicked => { self.close(); }
@@ -320,8 +320,8 @@ export component AppWindow inherits MaterialWindow {
         actions: root.editing.source == "instance" ? ["Cancel", "Remove override"] : ["Cancel"];
         VerticalLayout {
             spacing: MaterialStyleMetrics.spacing_12;
-            prop-key := TextField { min-width: 280px; max-height: 64px; label: "Name"; accessible-label: "Property name"; text: root.editing.key; read-only: !root.editing-new; }
-            prop-value := TextField { min-width: 280px; max-height: 64px; label: "Value"; accessible-label: "Property value"; text: root.editing.value; }
+            prop-key := TextField { changed has-focus => { Backend.text-focus(self.has-focus); } min-width: 280px; max-height: 64px; label: "Name"; accessible-label: "Property name"; text: root.editing.key; read-only: !root.editing-new; }
+            prop-value := TextField { changed has-focus => { Backend.text-focus(self.has-focus); } min-width: 280px; max-height: 64px; label: "Value"; accessible-label: "Property value"; text: root.editing.value; }
             MaterialText { max-width: 400px; wrap: word-wrap; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant;
                            text: "Applies when instance " + Backend.instance + " starts next."; }
         }

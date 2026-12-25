@@ -384,7 +384,7 @@ holder2 := Rectangle {
                             FilterChip { text: "Add-ons"; checked <=> listpane.show-addons; }
                         }
                     }
-                    if !listpane.show-addons && listpane.search-in-row : TextField {
+                    if !listpane.show-addons && listpane.search-in-row : TextField { changed has-focus => { Backend.text-focus(self.has-focus); }
                         horizontal-stretch: 1;
                         max-height: 56px;
                         label: "Search apps";
@@ -394,7 +394,7 @@ holder2 := Rectangle {
                     }
                 }
 
-                if !listpane.show-addons && !listpane.compact : TextField {
+                if !listpane.show-addons && !listpane.compact : TextField { changed has-focus => { Backend.text-focus(self.has-focus); }
                     max-height: 64px;
                     label: "Search apps";
                     accessible-label: "Search apps";
