@@ -4,6 +4,7 @@
 #include "env.h"
 #include "sandbox.h"
 
+#include <ctime>
 #include <fcntl.h>
 #include <glob.h>
 #include <sys/file.h>
@@ -102,8 +103,15 @@ void cdsArgs(const Layout& l, const Instance& inst, std::vector<std::string>& a)
     if (aot) {
         if (hasArchive) {
             a.push_back("-XX:AOTCache=" + jsa);
-            glob_t old{};  // the configurations of the JVMs that recorded and ended after the cache was made
-            if (glob((jsa + "conf.*").c_str(), 0, nullptr, &old) == 0) for (size_t i = 0; i < old.gl_pathc; i++) unlink(old.gl_pathv[i]);
+            // the configurations of the JVMs that recorded and ended after the cache was made; an earlier runtime's too (nothing records once a cache
+            // exists, so cli/spare.cpp's cleanup no longer runs), after ten minutes: its create may still be reading one
+            glob_t old{};
+            if (glob((dir + "/*.aotconf.*").c_str(), 0, nullptr, &old) == 0)
+                for (size_t i = 0; i < old.gl_pathc; i++) {
+                    struct stat st{};
+                    bool own = std::string(old.gl_pathv[i]).rfind(jsa + "conf.", 0) == 0;
+                    if (own || (stat(old.gl_pathv[i], &st) == 0 && time(nullptr) - st.st_mtime >= 600)) unlink(old.gl_pathv[i]);
+                }
             globfree(&old);
         } else {  // no cache yet: only the idle spare records and trains (cli/spare.cpp runAppSpare adds the recording, CdsDump.trainSpare), never a user's launch
             makeDirs(dirName(jsa));

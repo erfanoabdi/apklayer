@@ -284,7 +284,7 @@ int runAppSpare(const Layout& l, const Instance& inst, int afterFd, const std::s
     for (const std::string& a : argv)
         if (a.rfind("-Dapklayer.cdsdump=", 0) == 0 && a.size() > 4 && a.compare(a.size() - 4, 4, ".aot") == 0) {
             std::string cache = a.substr(19);
-            removeEndedAotConfigurations(cache.substr(0, cache.rfind('/')));  // every app's leftovers, whether this one's cache exists or not
+            removeEndedAotConfigurations(cache.substr(0, cache.rfind('/')));  // every app's leftovers (once a cache exists: cli/cds.cpp)
             if (!exists(cache) && roomToRecord(cache.substr(0, cache.rfind('/')))) {
                 std::string configuration = cache + "conf." + std::to_string(getpid());
                 trainingEnds = configuration + ".end";
