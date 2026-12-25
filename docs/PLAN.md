@@ -21,6 +21,9 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - First response to a touch is about 85 ms (UBports 31 ms).
 
 ## Bugs
+- Ubuntu Touch: apklayer's window can stay frozen after switching away during setup, until Lomiri restarts (#18).
+- Ubuntu Touch: keyboard fixes not yet checked on a phone (#24).
+- Wanted: stop an instance when no app is running (#25; would end background notifications).
 - UTM: the `webview` test group fails.
 - Settings: App info's buttons untested.
 - A screen another app opens keeps its own window: Back does not return to the caller (Settings search results).
