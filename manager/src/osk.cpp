@@ -13,6 +13,7 @@ namespace {
 GMainContext* ctx;
 GDBusConnection* conn;
 slint::Window* win;
+std::function<void()> onDismiss;
 slint::Timer pump;  // the context's events, while a field has the keyboard
 std::string preedit;  // the keyboard's composing word, typed into the field as it grows
 int generation;  // a hide that a later focus overtook does nothing
@@ -59,6 +60,8 @@ void methodCall(GDBusConnection*, const gchar*, const gchar*, const gchar*, cons
         dropPreedit();
         preedit = text;
         if (*text) press(text);
+    } else if (m == "imInitiatedHide") {
+        if (onDismiss) onDismiss();
     } else if (m == "keyEvent") {
         gint32 type, key, mods, count;
         const gchar* text;
@@ -121,8 +124,7 @@ void state(bool focused) {
 
 }  // namespace
 
-// shortcut: a tap in the already focused field does not bring back a keyboard the user swiped away (another field, or Back, then it again)
-void focus(slint::Window& window, bool focused) {
+void focus(slint::Window& window, bool focused, std::function<void()> dismissed) {
     static const bool wanted =
 #ifdef APKLAYER_WLSHELL
         true;
@@ -134,6 +136,7 @@ void focus(slint::Window& window, bool focused) {
     if (focused) {
         if (!connect()) return;
         win = &window;
+        onDismiss = std::move(dismissed);
         preedit.clear();
         call("activateContext", nullptr);
         state(true);

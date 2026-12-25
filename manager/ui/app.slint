@@ -34,6 +34,10 @@ export component AppWindow inherits MaterialWindow {
     out property <bool> is-dark: Palette.color-scheme == ColorScheme.dark;
     // set on a width change, not bound to the width: the rail's presence changes the window's own minimum width (a binding loop)
     property <bool> wide;
+    // the phone's keyboard was swiped away (src/osk.cpp): the focus leaves the text field, so a tap on it brings the keyboard again
+    property <int> keyboard-dismissed: Backend.keyboard-dismissed;
+    changed keyboard-dismissed => { focus-sink.focus(); }
+    focus-sink := FocusScope { width: 0; height: 0; }
     property <bool> expanded;
     // a phone turned on its side: no app bar, a bottom bar of icons (the room goes to the page)
     property <bool> short: root.height < 420px;

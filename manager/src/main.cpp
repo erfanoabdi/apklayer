@@ -812,7 +812,10 @@ int main(int argc, char** argv) {
     ui->set_frameless(getenv("GRID_UNIT_PX") != nullptr);  // Lomiri (lomiriScale)
     Manager m(ui, cli);
     ui->global<Backend>().on_text_focus([w = slint::ComponentWeakHandle(ui)](bool focused) {
-        if (auto u = w.lock()) manager::osk::focus((*u)->window(), focused);
+        if (auto u = w.lock())
+            manager::osk::focus((*u)->window(), focused, [w] {
+                if (auto u = w.lock()) { auto& b = (*u)->global<Backend>(); b.set_keyboard_dismissed(b.get_keyboard_dismissed() + 1); }
+            });
     });
     // a window much bigger than 1920x1080 dp (a 4K monitor at 100 %) zooms: the scale factor grows so that it stays 1920x1080 or more in dp, at most 3x.
     // base is the desktop's own scale (taken whenever the system, not this code, changed it), so a 200 % desktop is not scaled twice.

@@ -3,6 +3,9 @@
 #pragma once
 #include <slint.h>
 
+#include <functional>
+
 namespace manager::osk {
-void focus(slint::Window& window, bool focused);  // a text field took or lost the focus
+// a text field took or lost the focus; dismissed: the user put the keyboard away, the field should let go of the focus (or a tap on it shows nothing)
+void focus(slint::Window& window, bool focused, std::function<void()> dismissed);
 }
