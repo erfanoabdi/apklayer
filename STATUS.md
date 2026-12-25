@@ -3,7 +3,7 @@
 Read first: `CLAUDE.md` (rules), `goal.md`, this file. Open work: `docs/PLAN.md`. History: `CHANGELOG.md`.
 
 ## Next task (2026-12-25)
-- Released v0.5.26 (2026-12-24, runtime 0.5.26) without Sailfish packages (compile error, fixed on main). Also unreleased on main: the fake-sensors fallback (setup hung where sensorfwd does not answer).
+- Released v0.5.27 (2026-12-25, runtime 0.5.26): Lomiri keyboard in the manager and on the first tap in apps (#24; checked on haydn), sensors fallback, Sailfish packages. Open: #18 (not reproduced), #25 (owner's call), #14 (reporter).
 - Droidian lag: frames mostly in step now (CHANGELOG 2026-12-24); left: about 85 ms from a touch to the first frame, no single cause in the profile.
 - No builds on the server for now (owner is using it).
 - Owner's goal, still open: Halium apps as fast and smooth as they should be (cold start, stalls on screen changes; docs/PLAN.md).
