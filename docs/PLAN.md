@@ -27,7 +27,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Droidian: no real sensors when sensorfwd does not answer (seen beside Waydroid's sensor service); apklayer uses the fake ones.
 - Drag and drop: no hover feedback, no app to desktop.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
-- Native test `fault-chain` aborts on Debian 13 (x86_64).
 - Flaky tests: credentials, spare-race, native-surface.
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
@@ -37,15 +36,13 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Bilibili: MediaFormat crash (needs a real key).
 - Godot 4 game crashes compiling shaders (x86_64).
 - Scoped storage: old links in the app's own data.
-- Frame generation: about 10 ms of latency at 60 Hz on top of the one frame it holds.
+- Frame generation: about 6 ms of latency at 60 Hz on top of the one frame it holds (13 ms on a shared GPU).
 - Frame generation: with an empty shader cache, a window that opens within about 3 s of its app's launch is unfiltered at first.
-- Frame generation: swords, name plates, thin wires and fast projectiles still double or vanish; closing dialogues tear.
-- Frame generation: behind a game that fills the GPU no in-between pictures, and late ones in the first 2 to 3 s.
-- Frame generation: on a full GPU a 144 or 180 Hz display gets about 60 pictures/s, a little less sharp in motion.
-- Frame generation: the cheaper pictures can stay on on a slow dedicated GPU.
-- `window-mode` unit test does not start where the linker makes broken relocations of its undefined names (Debian).
-- Frame generation on integrated GPUs: a translucent HUD smears; the cost of the HUD fix is not measured on one.
-- Shell: a GPU reset is not noticed.
+- Frame generation: fast-turning swords, thin and small things still double or vanish at times; a closing dialogue or menu can tear.
+- Frame generation: behind a game that fills the GPU in one submission a frame, no in-between pictures.
+- Frame generation: on a full GPU a 144 or 180 Hz display can get only 60 pictures/s (check with a real game), 3 to 4 % less right.
+- Frame generation on integrated GPUs: a translucent HUD still smears in part; cost not measured on one.
+- GPU reset: not noticed on NVIDIA; recovery never seen with a real reset.
 - arm32 on x86_64: gamepads, large video.
 - Desktop: Android keyboard shows no window (only its text works; service processes cannot own windows yet).
 - Clipboard: no paste in manager on Lomiri; UT copies HTML/images as text.
