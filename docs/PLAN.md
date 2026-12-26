@@ -36,7 +36,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Minecraft: crashes in PairIP check.
 - Bilibili: MediaFormat crash (needs a real key).
 - Godot 4 game crashes compiling shaders (x86_64).
-- Scoped storage: old links in the app's own data.
+- Scoped storage: a later run follows a link to `Android/data` itself made in the app's own data.
 - Frame generation: about 3 ms of latency at 60 Hz on top of the one frame it holds (12 ms on a shared GPU).
 - Frame generation: with an empty shader cache, a window that opens within about 3 s of its app's launch is unfiltered at first.
 - Frame generation: fast-turning swords, thin and small things still double or vanish at times; a closing dialogue or menu can tear.

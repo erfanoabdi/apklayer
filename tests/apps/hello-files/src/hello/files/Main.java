@@ -54,6 +54,7 @@ public final class Main extends Activity {
                     for (String target : new String[] {"/storage/emulated/0/Android/data/" + other, "/storage/emulated/0/Android/data", "/storage/emulated/0/Android", "/proc/self/root/sdcard/Android/data/" + other}) {
                         link.delete();
                         android.system.Os.symlink(target, link.getPath());
+                        if (target.endsWith(other)) linkHidden &= android.system.Os.readlink(link.getPath()).startsWith("/proc/");  // dead for a later process too
                         String tail = target.endsWith(other) ? "/files/secret" : target.endsWith("data") ? "/" + other + "/files/secret" : target.endsWith("Android") ? "/data/" + other + "/files/secret" : "/files/secret";
                         linkHidden &= !new java.io.File(link.getPath() + tail).exists();
                         try { new java.io.FileInputStream(link.getPath() + tail).close(); linkHidden = false; } catch (java.io.IOException denied) { /* expected */ }

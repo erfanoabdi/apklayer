@@ -687,7 +687,7 @@ static int other_package_path(const char *path)
 
 /* apklayer patch (scoped storage, Android 11+): <external>/Android/data/<other> and Android/obb/<other> are the owning package's alone (the FUSE daemon answers
  * ENOENT for the others), also for an app with MANAGE_EXTERNAL_STORAGE. The system's (no own package), MediaProvider, the storage provider and DownloadProvider (it writes a download into the requesting app's
- * Android/data/<pkg>/files) see them. The spellings listed (/storage/emulated/0, /storage/self/primary, /sdcard, /data/media/0 and Android's /mnt/user, /mnt/runtime, /mnt/pass_through forms; ".." and "." are collapsed first) are judged textually, any other path by other_scoped_resolved (relative paths against the cwd, symlinks). A link an earlier process made is found under the external-storage spellings (may_cross_made_link); a name relative to a directory fd by the fd's real path (other_scoped_at). shortcut: a link of an earlier process outside external storage (in the app's own data) is not followed. */
+ * Android/data/<pkg>/files) see them. The spellings listed (/storage/emulated/0, /storage/self/primary, /sdcard, /data/media/0 and Android's /mnt/user, /mnt/runtime, /mnt/pass_through forms; ".." and "." are collapsed first) are judged textually, any other path by other_scoped_resolved (relative paths against the cwd, symlinks). A link an earlier process made is found under the external-storage spellings (may_cross_made_link); a name relative to a directory fd by the fd's real path (other_scoped_at). A link into another package's directory is made with a dead target (apklayer_link_target): the next process follows it from anywhere, as the app's own data. shortcut: a link to a parent (Android/data itself) outside external storage is followed by a later process. */
 static bool mapped_path(char **path);
 static int symlinks_made;
 /* apklayer patch: the links this process made, by their absolute path, so that only a path through one of them is resolved (every process makes a symlink at start-up,
@@ -1084,6 +1084,16 @@ static int proc_net_unix_denied(const char *path)
     if (strcmp(r, "net/unix")) return 0;
     const char *v = getenv("APKLAYER_PROC_VIEW");
     return !(v && !strcmp(v, "host"));
+}
+
+/* The target to store for a new symlink: another package's scoped directory becomes a dead one, so that following the link finds nothing, as on Android, in any later process too. */
+const char *apklayer_link_target(const char *target)
+{
+    if (!target || target[0] != '/') return target;
+    char *flat = collapsed(target);
+    int gone = other_scoped_path(flat ? flat : target);
+    free(flat);
+    return gone ? "/proc/.apklayer-hidden" : target;
 }
 
 bool apklayer_apply_path_overrides(char **path)

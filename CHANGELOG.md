@@ -1,6 +1,9 @@
 ## 2026-12-26: Halium `media = device`: the HIDL allocator from the device (#26, not checked on a phone)
 The reporter's logs (Ubuntu Touch, Fairphone 5): playing a voice message failed to start the opus decoder, `ACodec: hidl allocator on port 0 is null` (NO_MEMORY): the device's OMX codecs take their byte buffers from `android.hidl.allocator@1.0`, which nothing in the instance serves. The media domain now forwards it to the host's hwservicemanager (`cli/providers.cpp`); where the device has none, nothing changes. Not built or run: no Halium device here.
 
+## 2026-12-26: no lasting links into another app's storage
+- A symlink whose target is another package's `Android/data` or `obb` directory is made with a dead target, so a later run cannot follow it from the app's own data. UTM: `files`, `sandbox` pass.
+
 ## 2026-12-26: the Android keyboard follows the window, Back, show and hide
 - A resized screen or a show request (a tap on the field) starts input again; Back and the app's hide request take the keyboard down. UTM: `ime-bind` checks resize, Back with the mouse button, the tap bringing it back.
 
