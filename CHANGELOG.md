@@ -3,6 +3,10 @@
 - Environment.getExternalStorageState(path) says "unknown" for a path on no volume, as Android, not null.
 - New test group `earlystorage`; `nsc` and `density` pass. Pojav reaches its launcher and unpacks its Java runtimes; no Minecraft version was started.
 
+## 2026-12-26: X11 at a real 150 %, and dialog parenting (MacBook, KDE X11, KWin 5.27)
+- At 150 % apps were drawn at 100 %: Plasma writes only `Gdk/UnscaledDPI` and the window scale, not `Xft/DPI` (cli/nested.cpp reads both). The hub's dialogs stayed at 100 % too: they now grow by the density over the window scale (HubInstallDialog; a new window, a rebuffer keeps the old size).
+- Checked at 150 %: apps at 240 dpi, a permission question 660x300, group x11 all PASS (it now sets window-open normal and places clicks by the DPI). Dialog parenting with two apps, 200 % and 150 %: `WM_TRANSIENT_FOR` is the asking app's window while the other has focus.
+
 ## 2026-12-26: frame generation, third round, merged (RTX 5060 Ti PC, hidden KWin; no real game, real monitor, AMD, Intel or phone)
 The four entries below and the menus together: 93 unit tests pass, 3 skipped; `framegen-window.py` passes all 9 cases; old against new under load (60 Hz x2, 144 Hz x4; spare, half, full-long, bound-long, game25, game40; one run each) no difference over 2.2 ms or 1 % of the pictures. All 162 GL shaders compile on Mesa (llvmpipe).
 - ZeroFG without our second pass (the default on integrated GPUs, `APKLAYER_FRAMEGEN_HYBRID=0`) never started on NVIDIA in the shell: a new instance's fence was 0, not -1, so GL waited on the GPU for file 0 and after 10 s that passed for a GPU reset, over and over. In the code since 2026-12-12. Mesa not checked: AMD worked in the short runs of this week. New case `integrated-x2-30`.
