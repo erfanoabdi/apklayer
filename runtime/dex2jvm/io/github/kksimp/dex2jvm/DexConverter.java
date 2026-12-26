@@ -342,8 +342,8 @@ public final class DexConverter {
             // so retry with the rescue transforms armed: MethodOutliner for a
             // straight-line region, MethodSplitter for a branchy method with
             // try blocks (which is the shape ChatMessageCell.setMessageContent
-            // actually has). The retry is the ONLY caller that arms them, which
-            // is what keeps every class that already fits byte-identical.
+            // actually has). The retry is the ONLY caller that arms them; the
+            // local-slot order (Translator.Locals, most used first) applies to every class.
             try {
                 return convertOne(cls, hierarchy, plan, superIfaces, nestIndex, true);
             } catch (CodeWriter.CodeLengthExceeded e2) {

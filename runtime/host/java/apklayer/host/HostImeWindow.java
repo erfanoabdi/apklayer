@@ -50,12 +50,14 @@ public final class HostImeWindow {
         info.imeOptions |= EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI;  // desktop windows are landscape: not the whole screen
     }
 
+    private static IBinder watched;  // the keyboard's process, linked to once
+
     private static final Messenger app = new Messenger(new Handler(Looper.getMainLooper(), message -> {
         if (message.what != SHOWN) return false;
         keyboard = message.replyTo;
         inset(message.arg1);
-        if (message.arg1 > 0) try {
-            keyboard.getBinder().linkToDeath(() -> new Handler(Looper.getMainLooper()).post(() -> inset(0)), 0);
+        if (message.arg1 > 0 && !keyboard.getBinder().equals(watched)) try {
+            (watched = keyboard.getBinder()).linkToDeath(() -> new Handler(Looper.getMainLooper()).post(() -> inset(0)), 0);
         } catch (RemoteException gone) { inset(0); }
         return true;
     }));
@@ -112,7 +114,9 @@ public final class HostImeWindow {
         Bundle extras = info == null ? null : info.extras;
         if (extras == null || !extras.containsKey(STACK)) return;
         service = ime;
-        client = extras.getParcelable(APP, Messenger.class);
+        Messenger next = extras.getParcelable(APP, Messenger.class);
+        if (client != null && !client.getBinder().equals(next.getBinder())) tell(0);  // another app's field now: the one before has no keyboard
+        client = next;
         org.robolectric.shadows.VirtualDisplays.STACKS.put(android.view.Display.DEFAULT_DISPLAY, extras.getInt(STACK));
         int dpi = extras.getInt(DPI);
         HostConfiguration.resize("w" + extras.getInt(WIDTH) * 160 / dpi + "dp-h" + extras.getInt(HEIGHT) * 160 / dpi + "dp-" + dpi + "dpi", List.of());
@@ -125,9 +129,12 @@ public final class HostImeWindow {
         if (client == null) return;
         View decor = service.getWindow().getWindow().getDecorView();
         if (!up) { tell(0); return; }
-        decor.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> measure(v));
+        decor.removeOnLayoutChangeListener(measured);
+        decor.addOnLayoutChangeListener(measured);
         measure(decor);
     }
+
+    private static final View.OnLayoutChangeListener measured = (v, l, t, r, b, ol, ot, or, ob) -> measure(v);
 
     private static void measure(View decor) {
         if (!decor.isShown() || decor.getHeight() == 0) return;
