@@ -112,6 +112,19 @@ def swords(rng):  # swinging and travelling blades
             a = a0 + om * (n - 3); p, q = seg(a, L, wd, (225, 230, 240)); return p, c[0] + v * (n - 3) - q, c[1] - q
         out.append(Obj(f'sword{om}/{v}', f))
     return out
+def blades(rng):  # a tapered sword with a guard and a grip, or an axe, swung round the hand
+    out = []
+    for i, (om, L) in enumerate([(0.15, 150), (0.3, 130), (0.4, 170), (0.5, 110)]):
+        c = (190 + i * 300, 230 + (i % 2) * 260); a0 = rng.uniform(0, 6.28); s = 1 if i % 2 else -1; q = L + 8
+        def f(n, om=om, L=L, c=c, a0=a0, s=s, q=q, i=i):
+            a = a0 + s * om * (n - 3); u, v = math.cos(a), math.sin(a); P = lambda l, w: ((q + l * u - w * v) * SS, (q + l * v + w * u) * SS)
+            def dr(d):
+                d.polygon([P(0, -3), P(0, 3), P(26, 3), P(26, -3)], fill=(90, 55, 30, 255)); d.polygon([P(24, -13), P(24, 13), P(30, 13), P(30, -13)], fill=(200, 160, 60, 255))
+                if i == 3: d.polygon([P(30, -2), P(30, 2), P(L, 2), P(L, -2)], fill=(120, 80, 50, 255)); d.polygon([P(L - 30, 2), P(L - 38, 26), P(L + 2, 26), P(L - 4, 2)], fill=(170, 175, 185, 255))
+                else: d.polygon([P(30, -5), P(L - 14, -3), P(L, 0), P(30, 0)], fill=(230, 235, 245, 255)); d.polygon([P(30, 5), P(L - 14, 3), P(L, 0), P(30, 0)], fill=(140, 150, 170, 255))
+            return finish(rgba(2 * q, 2 * q, dr)), c[0] + 6 * s * (n - 3) - q, c[1] - q
+        out.append(Obj(f'blade{om}', f))
+    return out
 def wires(rng):
     out = []
     for i, (v, wd) in enumerate([(8, 1.5), (16, 2), (30, 2), (50, 3)]):
@@ -124,8 +137,8 @@ def shots(rng):
         a = rng.uniform(-.5, .5); p, q = seg(a, L, wd, [(255, 240, 150), (255, 120, 40)][i % 2]); s = 1 if i % 2 else -1
         out.append(Obj(f'shot{v}', linear(p, 640 - q, 100 + i * 125 - q, s * int(v * math.cos(a) / 2) * 2, s * int(v * math.sin(a) / 2) * 2)))
     return out
-SC = {'numbers': numbers, 'plates': plates, 'markers': markers, 'slider': slider, 'lists': lists, 'lists-same': lambda r: lists(r, True), 'posts': posts, 'swords': swords, 'wires': wires, 'shots': shots}
-GROUP = {'numbers': 1, 'plates': 1, 'markers': 1, 'slider': 1, 'lists': 1, 'lists-same': 'R', 'posts': 'R', 'swords': 3, 'wires': 3, 'shots': 3}
+SC = {'numbers': numbers, 'plates': plates, 'markers': markers, 'slider': slider, 'lists': lists, 'lists-same': lambda r: lists(r, True), 'posts': posts, 'swords': swords, 'blades': blades, 'wires': wires, 'shots': shots}
+GROUP = {'numbers': 1, 'plates': 1, 'markers': 1, 'slider': 1, 'lists': 1, 'lists-same': 'R', 'posts': 'R', 'swords': 3, 'blades': 3, 'wires': 3, 'shots': 3}
 def over(bg, o): return bg * (1 - o[..., 3:]) + o[..., :3]
 def build(scene, g, seed=0):
     rng = np.random.default_rng(1000 * seed + BGS.index(g)); ab, gt = footage(g); objs = SC[scene](rng)
@@ -135,14 +148,16 @@ def build(scene, g, seed=0):
         for o in objs: o.put(im, n)
         A.append(im)
     return objs, np.stack(A), gt
-def dialog(rng, g, opens=True):
-    """a panel 300-460 x 150-230 that is there from frame 3 on (or until it)"""
-    ab, gt = footage(g); w, h = int(rng.integers(300, 460)), int(rng.integers(150, 230)); x, y = int(rng.integers(80, W - w - 80)), int(rng.integers(60, H - h - 60))
+def dialog(rng, g, opens=True, menu=False, fast=False):
+    """a panel 300-460 x 150-230 that is there from frame 3 on (or until it); menu: 35 to 70 % of the picture; fast: every other frame, so twice the motion"""
+    ab, gt = footage(g)
+    if fast: ab, gt = ab[::2], ab[1::2]
+    w, h = (int(rng.integers(800, 1100)), int(rng.integers(410, 580))) if menu else (int(rng.integers(300, 460)), int(rng.integers(150, 230))); x, y = int(rng.integers(80, W - w - 80)), int(rng.integers(60, H - h - 60))
     p = np.zeros((H, W, 4), np.float32); light = rng.random() < .5
     q = p[y:y + h, x:x + w]; al = 1 if rng.random() < .6 else .85; q[:] = [c * al for c in ((225, 225, 230) if light else (28, 32, 44))] + [al]
     q[:2] = q[-2:] = (120, 130, 160, 1); q[:, :2] = q[:, -2:] = (120, 130, 160, 1); c = (20, 20, 20) if light else (235, 235, 235)
     def put(t, X, Y): r = q[Y:Y + t.shape[0], X:X + t.shape[1]]; t = t[:r.shape[0], :r.shape[1]]; r[:] = t + r * (1 - t[..., 3:])
     put(text_patch('Leave the area?', 24, c, 0), 20, 18); put(text_patch('Unsaved progress is lost.', 15, c, 0), 20, 60)
     for X in (20, w - 120): q[h - 48:h - 14, X:X + 100] = (70, 120, 220, 1); put(text_patch('Yes' if X == 20 else 'No', 17, (255, 255, 255), 0), X + 32, h - 40)
-    A = np.stack([over(ab[n], p) if (n >= 3) == opens else ab[n] for n in range(7)])
+    A = np.stack([over(ab[n], p) if (n >= 3) == opens else ab[n] for n in range(len(ab))])
     return A, gt, p, (x, y, w, h)
