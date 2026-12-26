@@ -205,7 +205,7 @@ struct sharpen *sharpen_open(void)
 {
     struct sharpen *s = calloc(1, sizeof *s);
     if (s) { pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(&s->lock, &a); pthread_mutexattr_destroy(&a); }
-    if (s) { const char *t = getenv("APKLAYER_SHARPEN_TEMPORAL"); s->tmp_off = t && !strcmp(t, "off"); s->fg_sharp = 1; }
+    if (s) { const char *t = getenv("APKLAYER_SHARPEN_TEMPORAL"); s->tmp_off = t && !strcmp(t, "off"); s->fg_sharp = 1; s->fence = -1; }
     if (s) { const char *t = getenv("APKLAYER_SHARPEN_FP16"); s->fp32 = t && !strcmp(t, "0"); }
     if (s) { const char *a = getenv("APKLAYER_SHARPEN_AA"); s->aa_off = a && !strcmp(a, "off"); s->aa_smaa = a && !strcmp(a, "smaa"); s->drm_fd = -1; for (int i = 0; i < SLOTS; i++) s->out[i].fd = -1; for (int i = 0; i < MIDS; i++) s->gmid[i].fd = -1; }
 #ifdef HAVE_SHARPEN_ZFG

@@ -47,6 +47,7 @@ CASES = [('off',         'sgsr1',  None,     60,      (768, 480)),
          ('neural-x2-30', 'neural', 2,       30,      (768, 480)),
          ('native-x2-30', 'sgsr1', 2,        30,      (W, H)),
          ('sgsr1-x2-60', 'sgsr1',  2,        60,      (768, 480)),
+         ('integrated-x2-30', 'sgsr1', 2,    30,      (768, 480)),   # ZeroFG alone, as on an integrated GPU (it never started on NVIDIA until 2026-12-26)
          ('reset-x2-30', 'sgsr1',  2,        30,      (768, 480)),   # the GL context is lost after a few seconds (injected: bridge/shell/sharpen_reset.c)
          ('reset-filter', 'sgsr1', None,     60,      (768, 480))]
 RESET = os.environ.get('RESET', '250')  # APKLAYER_GPU_RESET_TEST of the reset cases
@@ -149,7 +150,8 @@ def look(name, screen, client_log, size, between):
 def run(name, filt, fg, fps, size, cache):
     """One case in a session of its own; cache: the directory of the drivers' shader caches."""
     reset = {'APKLAYER_GPU_RESET_TEST': RESET} if name.startswith('reset') else {}
-    session = headless.Session(BUILD, W, H, 'framegen', {'__GL_SHADER_DISK_CACHE_PATH': cache, 'MESA_SHADER_CACHE_DIR': cache, **reset})
+    alone = {'APKLAYER_FRAMEGEN_HYBRID': '0'} if name.startswith('integrated') else {}
+    session = headless.Session(BUILD, W, H, 'framegen', {'__GL_SHADER_DISK_CACHE_PATH': cache, 'MESA_SHADER_CACHE_DIR': cache, **reset, **alone})
     client = None
     try:
         env = dict(session.env, APKLAYER_WINDOW_OPEN='fullscreen', APKLAYER_NAVBAR='off', APKLAYER_RENDER_FILTER=filt)
