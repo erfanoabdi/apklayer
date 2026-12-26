@@ -149,6 +149,7 @@ final class HostTextBridge {
         followTextInput();
         showWanted = visible && imeField == null ? android.os.SystemClock.uptimeMillis() : 0;
         if (imeField == null) return;
+        if (visible) HostInputMethodClient.show(); else HostImeWindow.hide();
         shell.sendTextInput(visible ? 2 : 4, 0, 0);
         if (Boolean.getBoolean("apklayer.debugkeys")) System.out.println("[apklayer] text input " + (visible ? "show" : "hide") + " request");
     }

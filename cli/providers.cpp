@@ -35,8 +35,9 @@ const Domain kDomains[] = {
     {"graphics", nullptr, nullptr, "android.hardware.graphics.allocator android.hardware.graphics.allocator.IAllocator android.hardware.graphics.mapper vendor.mediatek.hardware.mms vendor.mediatek.hardware.mms.IMms",
      "the stack's own allocator and EGL on the host's GPU"},
     // media codecs: the stack's own Codec2 store (libapklayer_codec2) over the host's decoders; "device" is a Halium device's Codec2 (HIDL
-    // media.c2) and OMX stores through the host hwbinder context, the stack's own store is not started then
-    {"media", nullptr, nullptr, "android.hardware.media.c2 android.hardware.media.c2.IComponentStore android.hardware.media.omx", "the stack's own Codec2 store over the host's GStreamer"},
+    // media.c2) and OMX stores through the host hwbinder context, the stack's own store is not started then. OMX takes its byte buffers from the
+    // HIDL allocator: without the device's, every OMX codec failed with NO_MEMORY ("hidl allocator on port 0 is null", #26)
+    {"media", nullptr, nullptr, "android.hardware.media.c2 android.hardware.media.c2.IComponentStore android.hardware.media.omx android.hidl.allocator", "the stack's own Codec2 store over the host's GStreamer"},
     // the audio HAL's host library (bridge/hals/audio: libapklayer-audio-<backend>.so), loaded into every Android process (cli/env.cpp)
     {"audio", nullptr, nullptr, nullptr, nullptr},
 };

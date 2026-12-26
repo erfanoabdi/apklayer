@@ -19,6 +19,7 @@ public final class HostShadowProvider implements ShadowProvider {
     @Override public Collection<Map.Entry<String, String>> getShadows() {
         var entries = new ArrayList<>(List.of(
                 Map.entry("android.view.View.DragShadowBuilder", ShadowHostDragShadowBuilder.class.getName()),
+                Map.entry("android.inputmethodservice.InputMethodService", ShadowHostInputMethodService.class.getName()),  // the keyboard's window (HostImeWindow)
                 Map.entry("android.view.autofill.AutofillManager", ShadowHostAutofillManager.class.getName()),  // the session calls reach the hub (HostAutofill)
                 Map.entry("android.app.ApplicationPackageManager", ShadowHostPackageManager.class.getName()),
                 Map.entry("android.content.pm.PackageInstaller", ShadowHostPackageInstaller.class.getName()),  // sessions go to the hub's installer

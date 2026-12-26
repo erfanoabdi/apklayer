@@ -21,6 +21,9 @@ public final class Ime extends InputMethodService {
         System.out.println("[ime] onCreateInputView");
         TextView keys = new TextView(this);
         keys.setText("test keyboard");
+        keys.setMinHeight(120);
+        keys.setBackgroundColor(android.graphics.Color.MAGENTA);  // for the screenshot check (tests/vm/ime-bind.py)
+        keys.setOnClickListener(v -> System.out.println("[ime] key " + getCurrentInputConnection().commitText(" tapped", 1)));
         return keys;
     }
 

@@ -1495,6 +1495,17 @@ final class MethodSplitter {
         return false;
     }
 
+    /** apklayer patch: live-in bitsets per normalized instruction, indexed like locals.entries(). */
+    static java.util.BitSet[] liveBeforeEach(List<TypeInference.Insn> norm, TypeInference.Result types,
+                                             List<TypeInference.TryBlock> tries, Translator.Locals locals) {
+        Map<Long, Integer> bitOf = new HashMap<>();
+        List<Translator.Locals.Entry> entries = locals.entries();
+        for (int i = 0; i < entries.size(); i++) bitOf.put(slotKey(entries.get(i).register, entries.get(i).scalar), i);
+        int[] off = new int[norm.size()];
+        for (int i = 0; i < off.length; i++) off[i] = norm.get(i).offset;
+        return computeLiveness(norm, types, tries, new Resolver(off), bitOf, entries.size());
+    }
+
     /** Same packing Translator.Locals uses, so the two agree on identity. */
     private static long slotKey(int register, int scalar) {
         return ((long) register << 8) | (scalar & 0xff);

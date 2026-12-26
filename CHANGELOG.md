@@ -29,6 +29,15 @@ With an empty shader cache (first start on a PC, or after a driver update) NVIDI
 - On a real AMD GPU (mp100, Vega 8, Mesa, kernel 7.5-rc0; `tests/vm/frame-pace-amd.sh`, 1080p 60 Hz x2, 4 s measured a run, the test game with the same code, hidden KWin), off -> on. One submission a frame (bound-long), two runs a side: 23.2 and 25.4 -> 41.9 and 48.9 pictures/s, 145 and 146 -> 107 and 64 ms old, unsteady 26 and 29 -> 12 and 10 ms, the game 25.7 and 24.9 -> 23.7 and 23.5 fps. Many passes (game40), one run a side: 22.9 -> 49.1/s, 145 -> 70 ms, 44 -> 11 ms, worst gap 372 -> 46 ms, the game 23.4 -> 22.2 fps. No ring reset in the six runs. Not run: an Android app with the built libraries. Still off by default.
 - `tests/vm/frame-pace-amd.sh`: a full load, only with the owner's OK; stops at the first ring reset. New unit test `frame-pace`.
 
+## 2026-12-26: Halium `media = device`: the HIDL allocator from the device (#26, not checked on a phone)
+The reporter's logs (Ubuntu Touch, Fairphone 5): playing a voice message failed to start the opus decoder, `ACodec: hidl allocator on port 0 is null` (NO_MEMORY): the device's OMX codecs take their byte buffers from `android.hidl.allocator@1.0`, which nothing in the instance serves. The media domain now forwards it to the host's hwservicemanager (`cli/providers.cpp`); where the device has none, nothing changes. Not built or run: no Halium device here.
+
+## 2026-12-26: no lasting links into another app's storage
+- A symlink whose target is another package's `Android/data` or `obb` directory is made with a dead target, so a later run cannot follow it from the app's own data. UTM: `files`, `sandbox` pass.
+
+## 2026-12-26: the Android keyboard follows the window, Back, show and hide
+- A resized screen or a show request (a tap on the field) starts input again; Back and the app's hide request take the keyboard down. UTM: `ime-bind` checks resize, Back with the mouse button, the tap bringing it back.
+
 ## 2026-12-26: frame generation, second round, and ANGLE per process (RTX 5060 Ti PC, hidden KWin; short runs on AMD; no real game, real monitor, Intel or phone)
 Frame generation, everything below merged. `framegen-load.py` old against new, 2 runs a side at 60, 144 and 180 Hz, spare / half / full-long / bound-long: pictures a second as before; 86 unit tests pass, 3 skipped; `framegen-window.py` 8 of 8.
 - Behind a game slower than the display that fills the GPU, a picture is 41 ms old, not 81 (24 fps at 60, 144 and 180 Hz): it is committed when it is drawn, and nothing in between (`fgc_one_turn`).
@@ -48,6 +57,9 @@ Frame generation, everything below merged. `framegen-load.py` old against new, 2
 ANGLE
 - A build no longer changes another build's ANGLE: the libraries are chosen per process (`APKLAYER_ANGLE_LIBS`), no links are written into the runtime. New test `angle-packages`. Not run in an app under `APKLAYER_SANDBOX=1`, nor on a phone.
 - The server's vulkan.apklayer with ANGLE on the RTX: `native-surface` passes three times each with x86_64 and x86_64_v3 (two more runs stalled at startup, before any video), the shipped one fails; a new 1280x720 clip matches BT.709 within 1 and BT.601 exactly. hwbitmap, vulkan-present and gles1 pass. arm64 not run. The prebuilts are not updated yet.
+
+## 2026-12-26: the Android keyboard shows its window
+- The keyboard's process draws onto the focused app's screen layer (SurfaceFlinger composes it into that window), sized like it; the app gets its height as the IME inset and hands it the touches, over two Messengers in the EditorInfo (HostImeWindow). No shell or Android-side change. UTM: `input` passes, with `ime-bind` checking the pixels, a touch that types, the inset and its end when the keyboard dies. FlorisBoard by hand-run on UTM: drawn (252 px), a touch typed.
 
 ## 2026-12-25: video frames as textures with ANGLE (NVIDIA)
 - Build log (server `aer_erfan_ubuntu`): vulkan.apklayer for gsi_x86_64 (x86_64 and x86_64 v3) and gsi_arm64, incremental.
@@ -72,6 +84,9 @@ Frame generation
 - 2026-12-25 (#24): no on-screen keyboard in apklayer-manager on Ubuntu Touch: Slint asks through text-input-v3 only. The text fields now drive Maliit (manager/src/osk.cpp); a keyboard swiped away takes the focus with it, so a tap brings it back. Checked on haydn (UT 24.04): search and New instance, typing, Backspace, swipe away and tap again. Also there: F-Droid search types with suggestions, and after a maliit-server restart the running shell connects again. The first tap on F-Droid's search box showed no keyboard 2 times in 3: a Compose field asks as it takes focus, before HostTextBridge had seen it, and the request was dropped. The request now waits its turn and picks up the field first: 3 of 3 fresh starts, and `tests/run input` passes.
 - 2026-12-25 (#24): Lomiri/Lipstick keyboard: the shell connected to Maliit once; after maliit-server restarted (or was not up at the first try) it stayed without a keyboard until the shell ended. It reconnects at the next focus or show (bridge/shell/maliit.c; checked against a fake server restarted under the real code, not yet on a phone).
 - 2026-12-25: setup hung for ever on a Droidian phone whose sensorfwd does not answer: the sensors HAL exited, was given up on, and SensorService (the stack's readiness) waited for it. A backend that exits 1 is now restarted as the fake one (cli/stack.cpp; checked on UTM with sensorfw, not on that phone).
+## 2026-12-26: PR #27 (dex2jvm: large Redex apps)
+- Static `Class` fields set only in the DEX static_values are initialized; oversize methods shrink (DynamicAnalysis strip, string-table helpers, compact local slots, peepholes); the arm bridge namespace also covers the app's data directory. Fixed on review: result fusion across split/outline boundaries (VerifyError), a register dead-stripped although a catch handler reads it, a try range emptied by the profiling strip (VerifyError), `goto` in the string-table rewrite. kConverterAbi 16: installed apps are reconverted after the update. Checks: tests/tools/dex2jvm-static-class.sh, dex2jvm-peephole.sh.
+
 ## 2026-12-25: two test failures that were the tests'
 - `exit-deadline spare` failed under load when another, healthy spare was ready and taken; it now only refuses the signalled one.
 - `input-desktop`'s wheel notch moved to its own script step, away from the typing it delayed.

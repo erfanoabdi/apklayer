@@ -20,6 +20,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - First response to a touch is about 85 ms (UBports 31 ms).
 
 ## Bugs
+- Ubuntu Touch WhatsApp (#26): media download, logged-out screen and first-sync hang not explained; OMX allocator and microphone grant fixes not checked on a phone.
 - Ubuntu Touch: apklayer's window can stay frozen after switching away during setup, until Lomiri restarts (#18).
 - Ubuntu Touch: Lomiri has no window raise; Back to the caller's window is untested there.
 - Wanted: stop an instance when no app is running (#25; would end background notifications).
@@ -35,7 +36,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Minecraft: crashes in PairIP check.
 - Bilibili: MediaFormat crash (needs a real key).
 - Godot 4 game crashes compiling shaders (x86_64).
-- Scoped storage: old links in the app's own data.
+- Scoped storage: a later run follows a link to `Android/data` itself made in the app's own data.
 - Frame generation: about 3 ms of latency at 60 Hz on top of the one frame it holds (12 ms on a shared GPU).
 - Frame generation: with an empty shader cache, a new window has none for its first 3 s or more (the render filter alone works; that part is NVIDIA only).
 - Frame generation: fast-turning swords, thin and small things still double or vanish at times; a menu without a border can tear.
@@ -48,7 +49,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - cage: our title bar is off the screen, with a black strip below (not in fullscreen).
 - Video with ANGLE on NVIDIA: fixed in source, vulkan.apklayer's prebuilts to update; arm64 not run.
 - arm32 on x86_64: gamepads, large video.
-- Desktop: Android keyboard shows no window (only its text works; service processes cannot own windows yet).
+- ARM bridge: an app's data folder is now searched for libraries by name, not only allowed (PR #27).
 - Clipboard: no paste in manager on Lomiri; UT copies HTML/images as text.
 - Android Auto: wired rerun, usb-moded handover, fastboot resets, wireless.
 - Build server: stale `.find-ignore`; codec2 crop patch only on the server.

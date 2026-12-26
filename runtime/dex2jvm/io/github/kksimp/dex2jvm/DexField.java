@@ -74,9 +74,9 @@ public final class DexField {
      *
      * <p>This is the source for the class file's ConstantValue attribute. Note
      * the JVM only honours ConstantValue for static fields of primitive or
-     * String type; a static field of any other type gets its value from
-     * &lt;clinit&gt;, and DEX encodes that the same way, so a non-primitive,
-     * non-String value here should be dropped rather than emitted.
+     * String type; a static field of any other type gets its value at class
+     * initialization. DEX can encode a Class value here as VALUE_TYPE; those
+     * are materialised at the top of &lt;clinit&gt; by the converter.
      *
      * <p>Sign extension has already been applied per the encoded_value rules,
      * so {@link DexFile.Value#asInt()} on a value encoded as the single byte
