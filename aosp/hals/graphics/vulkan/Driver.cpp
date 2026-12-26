@@ -29,6 +29,7 @@
 #include "HardwareBuffer.h"
 #include "QueuePriority.h"
 #include "SharedQueue.h"
+#include "SubmitPace.h"
 #include "TextureEmulation.h"
 #include "gralloc_handle.h"
 
@@ -283,7 +284,9 @@ VKAPI_ATTR VkResult VKAPI_CALL queueSignalReleaseImageANDROID(VkQueue queue, uin
     }
     if (result != VK_SUCCESS) return result;
     VkSemaphoreGetFdInfoKHR get = {VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, nullptr, signal, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
-    return dispatch.exportSemaphore(device, &get, fenceFd);
+    result = dispatch.exportSemaphore(device, &get, fenceFd);
+    if (result == VK_SUCCESS) apklayer::vulkan::submit_pace::presented(queue, *fenceFd);
+    return result;
 }
 
 // A native-buffer image: created on the host with the gralloc buffer's DRM layout, its dma-buf imported as dedicated memory.
@@ -561,10 +564,17 @@ PFN_vkVoidFunction nextDeviceProc(VkDevice device, const char* name) {
     return fn ? fn(device, name) : nullptr;
 }
 
+// SubmitPace.h's next layer: the shared-queue wrappers, then the above
+PFN_vkVoidFunction queueProc(VkDevice device, const char* name) {
+    if (PFN_vkVoidFunction shared = apklayer::vulkan::shared_queue::deviceProc(device, name, nextDeviceProc)) return shared;
+    return nextDeviceProc(device, name);
+}
+
 VKAPI_ATTR void VKAPI_CALL getDeviceQueue(VkDevice device, uint32_t family, uint32_t index, VkQueue* queue) {
     index = apklayer::vulkan::shared_queue::hostIndex(device, family, index);
     if (auto fn = hostDevice<PFN_vkGetDeviceQueue>(device, "vkGetDeviceQueue")) fn(device, family, index, queue);
     apklayer::vulkan::shared_queue::registerQueue(device, *queue, nextDeviceProc);
+    apklayer::vulkan::submit_pace::registerQueue(device, *queue, queueProc);
     registerQueue(device, *queue);
 }
 
@@ -573,6 +583,7 @@ VKAPI_ATTR void VKAPI_CALL getDeviceQueue2(VkDevice device, const VkDeviceQueueI
     hostInfo.queueIndex = apklayer::vulkan::shared_queue::hostIndex(device, info->queueFamilyIndex, info->queueIndex);
     if (auto fn = hostDevice<PFN_vkGetDeviceQueue2>(device, "vkGetDeviceQueue2")) fn(device, &hostInfo, queue);
     apklayer::vulkan::shared_queue::registerQueue(device, *queue, nextDeviceProc);
+    apklayer::vulkan::submit_pace::registerQueue(device, *queue, queueProc);
     registerQueue(device, *queue);
 }
 
@@ -595,6 +606,7 @@ VKAPI_ATTR void VKAPI_CALL destroyDevice(VkDevice device, const VkAllocationCall
     apklayer::vulkan::textures::destroyed(device);
     apklayer::vulkan::hardware_buffer::destroyed(device);
     apklayer::vulkan::shared_queue::destroyed(device);
+    apklayer::vulkan::submit_pace::destroyed(device);
     if (destroy) destroy(device, allocator);
 }
 
@@ -618,8 +630,8 @@ PFN_vkVoidFunction getDeviceProcAddr(VkDevice device, const char* name) {
     };
     for (auto& o : ours)
         if (!strcmp(name, o.name)) return o.needsNative && !native ? nullptr : o.function;
-    if (PFN_vkVoidFunction shared = apklayer::vulkan::shared_queue::deviceProc(device, name, nextDeviceProc)) return shared;
-    return nextDeviceProc(device, name);
+    if (native) if (PFN_vkVoidFunction paced = apklayer::vulkan::submit_pace::deviceProc(device, name, queueProc)) return paced;
+    return queueProc(device, name);
 }
 
 // The loader asks for VK_ANDROID_native_buffer by name; the host driver gets the extensions that carry it instead.

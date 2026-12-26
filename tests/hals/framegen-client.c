@@ -6,6 +6,9 @@
  * FG_SCENE=<k>[,<vary>]: instead of those passes (given as 0 0) the render passes of a game (gpu-scene.h), k from "gpu-load scene <ms>"; the work of a frame goes up
  *   and down by <vary> of it over 4 s (0.15), and <fps> is the game's own limit. FG_SCENE_VK=1: the Vulkan one (gpu-scene-vk.h), k from "gpu-load scene-vk <ms>".
  * FG_FLUSH=n: every n of those passes are a submission of their own, as a real game's render passes are.
+ * FG_PACE=ms: a frame goes to the GPU no sooner than so long after the last one is done there, instead of queued behind it: the gap lets the shell's pictures and
+ *   the compositor in (the game's CPU time is next to nothing here; a real game's would go on meanwhile). FG_PACE=auto (GL only): as an app's EGL does it, by
+ *   aosp/hals/graphics/FramePace.h: only while the GPU is full; "pace <time> 1" and "-1" when it begins and ends.
  * The pattern: cells of 16 x 16 pixels, their colours from cell() below, moved left by <pixels a frame> each frame, and a still block of 96 x 48 in the top
  * left corner (a HUD). The test computes the same picture to tell which frame is on screen. Output, times in seconds of CLOCK_MONOTONIC:
  *   frame <n> <time>        presented
@@ -27,6 +30,7 @@
 #include <time.h>
 #include "gpu-burn.h"
 #include "gpu-scene.h"
+#include "../../aosp/hals/graphics/FramePace.h"
 #ifdef HAVE_SCENE_VK
 #include "gpu-scene-vk.h"
 #endif
@@ -183,9 +187,16 @@ int main(int argc, char **argv)
     double due = start, longest = 0;
     const double heavy_s = getenv("FG_HEAVY_S") ? atof(getenv("FG_HEAVY_S")) : 0;  /* the GPU-bound part ends after so long (0: never) */
     const double heavy_from = getenv("FG_HEAVY_FROM") ? atof(getenv("FG_HEAVY_FROM")) : 0;  /* and begins after so long */
+    const int paced_auto = bound && getenv("FG_PACE") && !strcmp(getenv("FG_PACE"), "auto");
+    const double pace = bound && getenv("FG_PACE") && !paced_auto ? atof(getenv("FG_PACE")) : -1;
+    struct frame_pace fp = FRAME_PACE_INIT;
+    PFNEGLCREATESYNCKHRPROC sync_new = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
+    PFNEGLDUPNATIVEFENCEFDANDROIDPROC sync_fd = (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID");
+    PFNEGLDESTROYSYNCKHRPROC sync_end = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
     const int follow = getenv("FG_VSYNC") != NULL;
     int f = 0, drawn = 0, slot = n - 1, last = -1;
     GLsync queued = 0;
+    double paced = 0;  /* FG_PACE: no frame to the GPU before this */
     for (;;) {
         const double from = now();
         if (from >= end) break;
@@ -212,17 +223,26 @@ int main(int argc, char **argv)
         if (waited > 0.001) printf("buffer %.4f %.1f\n", from, waited * 1000);
         if (s < 0) break;
         slot = s;
+        if (paced > now()) { struct timespec t = at(paced); clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL); }
 #ifdef HAVE_SCENE_VK
         if (use_vk) {  /* as below: this frame is queued behind the one before, which goes on screen when it is done */
             const int light = from < start + heavy_from || (heavy_s && from >= start + heavy_s), show = last;
             if (vks_draw(&vk, light ? 0 : scene_k * (1 + vary * sin((from - start) * M_PI / 2)), drawn, drawn * step, &vk.out[s])) die("Vulkan draw");
             last = s;
+            if (pace >= 0) { drawn++; if (vks_wait(&vk, drawn + 1)) die("Vulkan wait"); paced = now() + pace / 1000; goto present; }
             if (drawn++ && vks_wait(&vk, drawn)) die("Vulkan wait");
             if (show < 0) continue;
             s = show;
             goto present;
         }
 #endif
+        if (paced_auto && fp.on && queued) {  /* the last frame goes on screen at its end, not after the gap */
+            glClientWaitSync(queued, 0, 1000000000); glDeleteSync(queued); queued = 0;
+            if (apklayer_display_present(d, last, &buf[last], NULL)) die("present");
+            printf("frame %d %.4f\n", f++, now());
+            last = -1;
+        }
+        if (paced_auto) frame_pace_wait(&fp);
         if (sc) {
             if (from >= start + heavy_from && (!heavy_s || from < start + heavy_s)) scene_draw(&scene, scene_k * (1 + vary * sin((from - start) * M_PI / 2)), drawn, NULL);
             scene_bind(0, scene.hdr); scene_bind(1, scene.bloom[0]);
@@ -238,10 +258,19 @@ int main(int argc, char **argv)
         if (bound) {  /* the frame before this one goes on screen when it is done; this one is queued behind it */
             GLsync mine = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
             glFlush();
+            if (paced_auto) {
+                EGLSyncKHR sy = sync_new(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+                glFlush();
+                int fd = sync_fd(dpy, sy), c = frame_pace_presented(&fp, fd);
+                if (fd >= 0) close(fd);
+                sync_end(dpy, sy);
+                if (c) printf("pace %.4f %d\n", now(), c);
+            }
             int show = last;
             last = s;
-            if (queued) { glClientWaitSync(queued, 0, 1000000000); glDeleteSync(queued); }
-            queued = mine;
+            if (pace >= 0) { glClientWaitSync(mine, 0, 1000000000); glDeleteSync(mine); paced = now() + pace / 1000; show = s; }
+            else if (queued) { glClientWaitSync(queued, 0, 1000000000); glDeleteSync(queued); }
+            if (pace < 0) queued = mine;
             if (show < 0) continue;
             s = show;
         } else glFinish();

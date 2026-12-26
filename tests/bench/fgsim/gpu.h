@@ -9,6 +9,8 @@
  * fewer than SIM_GQ (3) of its frames are on the GPU and one of its SIM_BUFS (8) buffers is free; it is handed to the GPU SIM_GCPU later, and reaches the shell when drawn.
  * Its GPU time is SIM_GAME ms, spread SIM_GSIG (0.06, half of it from frame to frame, half wandering), times SIM_GX (1): always (SIM_GKIND=constant), for SIM_GON = 1.5 s of every
  * SIM_GEVERY = 5 s (burst), or growing from 1 to it over the run (rise); a fifth of that in the first SIM_GWARM = 1 s (a game does not open at full load). So the game slows down by what our pictures take.
+ * SIM_GPACE (ms, off by default): the game hands a frame to the GPU no sooner than so long after its last one is done there (its CPU goes on meanwhile): the gap lets our pictures in.
+ * SIM_GVIA (ms, 0): SurfaceFlinger between game and shell: it takes a drawn frame at its next refresh, and the frame is at the shell so long after that.
  * Against real GPUs (2026-12-24; measured -> here): mp100's `prio` tool (CHANGELOG 2026-12-10), a light pass behind 11.4 ms frames, p50: one priority 33.8 -> 35.0 ms (fifo),
  * the game at LOW 22.7 -> 23.6 (ring; both SIM_GJOBS=1, a 0.8 ms pass). Endfield there at 100 Hz: 98-100 pictures/s and 80-100 late a 10 s -> 99.6 and 49 (SIM_GJOBS=2, chosen for
  * that); with dear pictures 29.6 fps -> 29.4, with dearer ones 17 -> 21. UHD 630, 1080p, late pictures a 10 s without / with the draw time in the margin: 120-142 / 41-72 -> 86 / 21 (4 jobs).
@@ -22,8 +24,9 @@ static struct job hw[GJ]; static int hn;                /* taken by the hardware
 static double run_end = 1e18, run_from; static int last_own;
 static int g_on, g_sched, g_ring; static double g_gran, g_ms, g_sig, g_x, g_onms, g_every, g_cpu, g_cj, g_cap, g_secs, g_warm; static int g_kind, g_lim, g_flight, g_jobs;
 static double busy[2], g_ready, g_sub = 1e18, g_ct, g_slow; static int g_buf = -1, g_next;
-static struct { double ct; int buf; } g_out[GJ]; static int go_h, go_n;  /* drawn, on their way to the shell */
+static struct { double ct, at; int buf; } g_out[GJ]; static double g_via, g_per; static int go_h, go_n;  /* drawn, on their way to the shell */
 static double waits[NF]; static int nwait;
+static double g_pace = -1, g_done;  /* SIM_GPACE, the end of the game's last frame */
 static long g_frames;
 static double gauss(void);
 static double env(const char *n, double d);
@@ -65,7 +68,7 @@ static void g_step(void)
     memmove(hw, hw + 1, sizeof *hw * (size_t)--hn);
     if (j.left > 0.01) { gh[j.own] = (gh[j.own] + GJ - 1) % GJ; gn[j.own]++; *g_head(j.own) = j; }
     else if (j.own) fdone[j.fence - 1000] = vt;
-    else if (j.buf >= 0) { g_out[(go_h + go_n++) % GJ].ct = j.ct; g_out[(go_h + go_n - 1) % GJ].buf = j.buf; g_flight--; if (vt > 3e6) g_frames++; }
+    else if (j.buf >= 0) { { int k = (go_h + go_n++) % GJ; g_out[k].ct = j.ct; g_out[k].at = g_via > 0 ? ceil(vt / g_per) * g_per + g_via : vt; }  g_out[(go_h + go_n - 1) % GJ].buf = j.buf; g_flight--; g_done = vt; if (vt > 3e6) g_frames++; }
     g_run();
 }
 
@@ -81,7 +84,7 @@ static double g_cost(void)
 /* the game's own events: a frame starts, or is handed to the GPU. When the next one is due (1e18: it waits for the GPU or a buffer) */
 static double g_due(int bufs)
 {
-    if (g_buf >= 0) return g_sub;
+    if (g_buf >= 0) return g_pace < 0 ? g_sub : g_flight ? 1e18 : fmax(g_sub, g_done + 1000 * g_pace);
     if (g_flight >= g_lim) return 1e18;
     for (int k = 0; k < bufs; k++) if (app_free[(g_next + k) % bufs]) return fmax(vt, g_ready);
     return 1e18;
@@ -107,5 +110,7 @@ static void g_init(double secs)
     if (g_sched < 0 || g_kind < 0) { fprintf(stderr, "fgsim: SIM_SCHED=fifo|ring|preempt|slice, SIM_GKIND=constant|burst|rise\n"); exit(2); }
     g_ring = (int)fmax(1, fmin(GJ, env("SIM_RING", 2))); g_gran = fmax(0.05, env("SIM_GRAN", 1)); g_sig = env("SIM_GSIG", 0.06); g_x = env("SIM_GX", 1);
     g_onms = env("SIM_GON", 1.5); g_every = env("SIM_GEVERY", 5); g_cpu = env("SIM_GCPU", 8); g_cj = env("SIM_GCJ", 0.05); g_cap = env("SIM_GCAP", 0);
+    g_via = 1000 * env("SIM_GVIA", 0); g_per = 1e6 / env("SIM_HZ", 120);
+    g_pace = env("SIM_GPACE", -1);
     g_lim = (int)env("SIM_GQ", 3); g_jobs = (int)fmax(1, fmin(16, env("SIM_GJOBS", 2))); g_ready = vt; g_warm = env("SIM_GWARM", 1);
 }
