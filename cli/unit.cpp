@@ -1,4 +1,5 @@
 #include "unit.h"
+#include "halium.h"
 
 #include <cctype>
 #include <cerrno>
@@ -68,7 +69,7 @@ void enterOwnUnit(std::string unit, bool alwaysOnToo) {
 }
 
 void keepThawed(const std::string& instance) {
-    if (!exists(managerDir() + "/systemd/private") || fork() != 0) return;
+    if (!isHalium() || !exists(managerDir() + "/systemd/private") || fork() != 0) return;  // only a phone has such a power saver
     setenv("XDG_RUNTIME_DIR", managerDir().c_str(), 1);
     int null = open("/dev/null", O_RDWR);  // a caller reading our output to its end does not wait for this loop
     for (int fd = 0; fd < 3; fd++) dup2(null, fd);
