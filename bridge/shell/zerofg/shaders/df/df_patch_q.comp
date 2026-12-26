@@ -26,6 +26,7 @@ const uint LX = 8u / uint(BW);                      // lanes across the patch
 // apklayer patch: the rings of neighbour starts (below), in level pixels
 #define NB 12
 #define NB2 32
+#define DF_FIT 1.0  // apklayer patch: luma steps (0..255, rms) a patch may miss by and still have the right start
 
 
 vec4 sum_group(vec4 v) {
@@ -126,6 +127,9 @@ void main() {
     // the Xiph game bench at 15 fps 24.90 -> 24.65, at 10 fps 30.82 -> 30.56, at 30 fps 15.46 -> 15.33). The test is uniform over a patch's lanes.
     // The flow reads were its cost on the Adreno (0.4 of the picture's 3.7 ms): each lane first reads one start, and only the starts a pixel or
     // more off u0 (the others counted for nothing) are read and weighed by the whole patch. Same picture, fewer reads.
+    // apklayer patch: a start that already fits (the block's error under DF_FIT) needs no rival, and one within a pixel of it counts for nothing, as with the neighbours
+    const bool fits = DF_LIGHT && best <= DF_FIT * DF_FIT * 32.0;
+    if (!fits) {  // to the end of the starts
     vec2 mine = beside(d, w, h, x0, y0, int(lane & 7u)) - u0;
     int far = int(sum_group2(vec2(lane < 8u && dot(mine, mine) >= 1.0 ? float(1 << lane) : 0.0, 0.0)).x + 0.5);
     for (int k = 0; k < 8 && (far >> k) != 0; ++k) {
@@ -142,7 +146,7 @@ void main() {
       pick = c < best ? v : pick;
       best = c < best ? c : best;
     }
-    if (pc.p.x != 0.0) {
+    if (pc.p.x != 0.0 && !(DF_LIGHT && dot(u0, u0) < 1.0)) {
       float c = start_cost(i1b, bx, by, vec2(0.0), T);
       pick = c < best ? vec2(0.0) : pick;
       best = c < best ? c : best;
@@ -150,8 +154,12 @@ void main() {
     if (pc.p.y != 0.0) {
       // B of the last pair is A of this one: its field, turned around, sits on this very picture; on B it is the same motion, a pair later.
       vec2 last = textureLod(flowT1, (vec2(cx, cy) + 0.5) / vec2(w, h), 0.0).rg * pc.p.z * (d == 0 ? -1.0 : 1.0);
-      float c = start_cost(i1b, bx, by, last, T);
-      pick = c < best ? last : pick;
+      const vec2 off = last - u0;
+      if (!(DF_LIGHT && dot(off, off) < 1.0)) {
+        float c = start_cost(i1b, bx, by, last, T);
+        pick = c < best ? last : pick;
+      }
+    }
     }
     u0 = pick;
   }
@@ -159,6 +167,7 @@ void main() {
   if (det > 1e-3) {
     float ixx = hs.z / det, ixy = -hs.y / det, iyy = hs.x / det;
     vec2 c0 = vec2(0.0);  // apklayer patch: the start's own error for the check below, from the first step's fetches
+    bool done = false;
     for (int it = 0; it < pc.c.y; ++it) {
       vec4 sb = vec4(0.0);
       for (int q = 0; q < NPX; ++q) {
@@ -171,8 +180,13 @@ void main() {
       vec2 nu = u - du;
       if (abs(nu.x - u0.x) > 16.0 || abs(nu.y - u0.y) > 16.0) { u = u0; break; }
       u = nu;
-      if (dot(du, du) < 1e-4) break;
+      if (dot(du, du) < 1e-4) {
+        // apklayer patch: a last step of under 0.01 px: the error it was taken from is the answer's, no more fetches for the check
+        if (DF_LIGHT) { done = true; if (b.w - b.z * b.z / 64.0 > c0.y - c0.x * c0.x / 64.0) u = u0; }
+        break;
+      }
     }
+    if (!done) {
     vec2 sd = vec2(0.0);
     for (int q = 0; q < NPX; ++q) {
       float fx = float(bx + q % BW), fy = float(by + q / BW);
@@ -181,6 +195,7 @@ void main() {
     }
     vec2 s = sum_group2(sd);
     if (s.y - s.x * s.x / 64.0 > c0.y - c0.x * c0.x / 64.0) u = u0;
+    }
   }
   if (live && lane == 0u) pflow[pb + j * nx + i] = u;
 }

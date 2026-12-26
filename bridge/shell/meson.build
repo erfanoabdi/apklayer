@@ -67,14 +67,27 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
     sharpen_win_test = executable('sharpen-win-test', ['../../tests/native/sharpen-win.c', generated], objects: sharpen_test.extract_objects(sharpen_src), include_directories: include_directories('.'),
         dependencies: sharpen_deps + [cairo_dep, wl_client_dep, xkb_dep, dependency('threads'), meson.get_compiler('c').find_library('m')], c_args: sharpen_args, link_language: 'cpp')
     test('sharpen-win', sharpen_win_test, suite: 'shell', timeout: 30)  # the filter's window side over a fake Wayland: a resize never shows a slot's old wl_buffer
-    foreach n : ['reset', 'reset-neural']
+    foreach n : ['reset', 'reset-neural', 'reset-silent']
       test('sharpen-win-' + n, sharpen_win_test, args: [n], suite: 'shell', timeout: 30)  # injected GPU resets: every frame shown, the filter made anew
     endforeach
-    framegen_life = executable('framegen-life-test', ['../../tests/native/framegen-life.c', 'dmabuf.c', 'sharpen_win.c', 'framegen.c', 'framegen_clock.c', generated], objects: sharpen_test.extract_objects(sharpen_src),
-        include_directories: include_directories('.'), dependencies: sharpen_deps + [cairo_dep, wl_client_dep, xkb_dep, dependency('threads'), meson.get_compiler('c').find_library('m')], c_args: sharpen_args, link_language: 'cpp')
+    framegen_life = executable('framegen-life-test', ['../../tests/native/framegen-life.c', vk_inc.length() > 0 ? '../../tests/native/vk-fault.c' : [], 'dmabuf.c', 'sharpen_win.c', 'framegen.c', 'framegen_clock.c', generated], objects: sharpen_test.extract_objects(sharpen_src),
+        include_directories: include_directories('.'), dependencies: sharpen_deps + [cairo_dep, wl_client_dep, xkb_dep, dependency('threads'), meson.get_compiler('c').find_library('m')], c_args: sharpen_args, link_language: 'cpp',
+        link_args: vk_inc.length() > 0 ? ['-Wl,--wrap=dlsym', '-Wl,--wrap=eglGetProcAddress', '-Wl,--wrap=glFinish'] : [])
     foreach n, args : {'filter': ['LIFE_FILTER=1', 'LIFE_RESIZE=20'], 'native': ['LIFE_FILTER=0'], 'resize': ['LIFE_FILTER=0', 'LIFE_RESIZE=20'], 'close': ['LIFE_FILTER=0', 'LIFE_CLOSE=400'], 'reset': ['LIFE_FILTER=1', 'APKLAYER_GPU_RESET_TEST=300,2']}
       test('framegen-life-' + n, framegen_life, args: args, suite: 'shell', timeout: 60, is_parallel: false)  # frame generation over a fake compositor: every app buffer goes back once, nothing is left after the windows
     endforeach
+    if vk_inc.length() > 0  # injected Vulkan failures under ZeroFG (vk-fault.c): the app's frames go on, ZeroFG comes back, nothing is left
+      foreach n, f : {'lost': 'lost@100', 'submit': 'submit@100', 'stall': 'hang@100,2000', 'import': 'import@8,3', 'alloc': 'alloc@5,3', 'device': 'device@1', 'fencefd': 'fencefd@100,20'}
+        test('framegen-life-vk-' + n, framegen_life, args: ['LIFE_FILTER=0', 'LIFE_ROUNDS=1', 'LIFE_SECS=8', 'LIFE_SLOW=1500', 'LIFE_STARVED=4', 'LIFE_VK_BACK=1', 'APKLAYER_FRAMEGEN_ZFG_RETRY=0.5', 'LIFE_VK=' + f],
+            suite: 'shell', timeout: 60, is_parallel: false)
+      endforeach
+      test('framegen-life-vk-hang', framegen_life, args: ['LIFE_FILTER=0', 'LIFE_ROUNDS=1', 'LIFE_SECS=16', 'LIFE_SLOW=1500', 'LIFE_STARVED=4', 'LIFE_VK_BACK=2', 'APKLAYER_FRAMEGEN_ZFG_RETRY=0.5', 'LIFE_VK=hang@100,5000'],
+          suite: 'shell', timeout: 60, is_parallel: false)  # past the first retry: ZeroFG gets a new device
+      test('framegen-life-vk-resize', framegen_life, args: ['LIFE_FILTER=0', 'LIFE_ROUNDS=1', 'LIFE_SECS=8', 'LIFE_SLOW=1500', 'LIFE_STARVED=4', 'LIFE_RESIZE=20', 'APKLAYER_FRAMEGEN_ZFG_RETRY=0.5', 'LIFE_VK=hang@100,4000'],
+          suite: 'shell', timeout: 60, is_parallel: false)  # its buffers go while its work hangs: the main loop does not wait for that
+      test('framegen-life-vk-close', framegen_life, args: ['LIFE_FILTER=0', 'LIFE_ROUNDS=1', 'LIFE_SECS=8', 'LIFE_SLOW=1500', 'LIFE_STARVED=4', 'LIFE_CLOSE=1200', 'APKLAYER_FRAMEGEN_ZFG_RETRY=0.5', 'LIFE_VK=hang@100,3000'],
+          suite: 'shell', timeout: 60, is_parallel: false)  # windows closed while ZeroFG's work hangs
+    endif
   endif
   test('window-mode', executable('window-mode-test', ['../../tests/native/window-mode.c', generated], include_directories: include_directories('.'),
       dependencies: [cairo_dep, gio_shell_dep, wl_client_dep, wl_cursor_dep, xkb_dep, meson.get_compiler('c').find_library('m')], pie: false, link_args: ['-no-pie', '-Wl,--unresolved-symbols=ignore-all']),  # in a PIE ld makes R_*_NONE PLT relocations of them, which ld.so refuses
