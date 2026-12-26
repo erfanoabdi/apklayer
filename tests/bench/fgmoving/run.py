@@ -1,5 +1,5 @@
 """run.py <sharpen-test> [-e default|zfg|light|full] [-s scene,..] [-g background,..] [-t 0.5] [--seed N] [-k picture dir] [-v]: generated pictures of small moving
-things (scenes.py: damage numbers, plates, markers, a bar, lists, posts, swords, blades, wires, shots, a dialogue, a large menu, also in fast motion) over real footage, against the exact picture between. Per scene
+things (scenes.py: damage numbers, plates, markers, a bar, lists, posts, swords, blades, wires, shots, a dialogue, a large menu, also in fast motion, a fast turn of the camera) over real footage, against the exact picture between. Per scene
 round the objects: mae, bad (% of pixels over 24 levels), double (% of a second copy), gone (% missing); a dialogue or menu: torn (% of its smaller part); -v: also each one, and the error of the newer frame shown whole. Lower is better."""
 import sys, os, subprocess, numpy as np, argparse, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -23,10 +23,15 @@ if a.t != .5:  # a 15 fps game: footage frames 0, 4, 8, 12, the truth between at
     def footage(g):
         ab, gt = f0(g); q = np.zeros((13, H, W, 3), np.float32); q[::2] = ab; q[1::2] = gt; return q[::4], q[int(4 * a.t + .5)::4]
     scenes.footage = footage
-names = a.s.split(',') if a.s else list(SC) + ['dialog', 'dialog-close', 'menu', 'menu-close', 'menu-fast', 'menu-close-fast']; bgs = a.g.split(',') if a.g else BGS; tot = {}
+names = a.s.split(',') if a.s else list(SC) + ['dialog', 'dialog-close', 'menu', 'menu-close', 'menu-fast', 'menu-close-fast', 'turn']; bgs = a.g.split(',') if a.g else BGS; tot = {}
 for sc in names:
     R = []; per = {}
     for g in bgs:
+        if sc == 'turn':  # mae and bad of the whole picture
+            for d in TURNS:
+                A, gt = turn(g, d); O = run(A)
+                for k in gt: e = np.abs(O[k] - gt[k]).mean(2); R.append([e.mean(), 100 * (e > 24).mean(), 0, 0]); per.setdefault(g, []).append(R[-1]); a.v and print(f"  turn {g} {d} {k}: mae {e.mean():.1f} b whole {np.abs(A[k + 1] - gt[k]).mean():.1f}", flush=True)
+            continue
         if sc.startswith(('dialog', 'menu')):
             for sd in range(3):
                 rng = np.random.default_rng(100 * a.seed + 10 * sd + BGS.index(g)); A, gt, p, (x, y, w, h) = dialog(rng, g, 'close' not in sc, 'menu' in sc, 'fast' in sc); O = run(A); o = O[2]

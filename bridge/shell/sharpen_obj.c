@@ -11,7 +11,8 @@
  *   4. the vector fitted on the full-size frames, or dropped (FS_OFIT); a turn fitted to the cells round it (FS_OTURN: a swung sword);
  *   5. a window that b brings or that a had (FS_ONEW, FS_OBOX, FS_OGRO): shown whole from b, a dialogue does not come or go in halves (the
  *      game it uncovers stays where b has it: moved by the camera's model it was often wrong by far). Also on a cut that only the window makes
- *      (FS_ODIR; a large menu: the rest of b is mostly explained). Alone (sobj_in.window) it takes a
+ *      (FS_ODIR; a large menu: the rest of b is mostly explained), and one with four straight sides that only one of the two frames has (FS_OEDGE to FS_OSUM:
+ *      a menu over most of the picture leaves little beside it to judge by, and a fast turn of the camera looks the same but for these). Alone (sobj_in.window) it takes a
  *      third of the time;
  * per picture: the vectors at their place at t (FS_OAT), what each cell needs (FS_OCLS), and FS_ODRAW over the picture. Pixels without a trusted motion
  * keep the mix. */
@@ -22,8 +23,8 @@
 #include "sharpen_obj_fs.h"
 
 struct sobj {
-    GLuint res, pack, dil, pick, dens, search, best, vote, fit[2], turn[2], isnew, box, gro, dir, zone, move, cov, cls, draw[2];
-    struct rt pk, lbr, o5, o4, o3, n1, n2, at, ta, cl;
+    GLuint res, pack, dil, pick, dens, search, best, vote, fit[2], turn[2], isnew, box, gro, dir, edge, blk, side, sum, zone, move, cov, cls, draw[2];
+    struct rt pk, lbr, o5, o4, o3, n1, n2, at, ta, cl, ed, eb, sd, su;
     struct { long long a, b; struct rt rs, rd, ob, nw, zn, cv, dr, tn; } c[2];
     int next;
 };
@@ -33,7 +34,7 @@ struct sobj *sobj_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const
     struct sobj *o = calloc(1, sizeof *o);
     if (!o) return NULL;
     const struct { GLuint *p; const char *fs; } ps[] = { { &o->res, FS_ORES }, { &o->dil, FS_ODIL }, { &o->pick, FS_OPICK }, { &o->dens, FS_ODENS }, { &o->pack, FS_OPACK }, { &o->best, FS_OBEST }, { &o->search, FS_OSEARCH }, { &o->vote, FS_OVOTE },
-        { &o->isnew, FS_ONEW }, { &o->box, FS_OBOX }, { &o->gro, FS_OGRO }, { &o->dir, FS_ODIR }, { &o->zone, FS_OZONE }, { &o->move, FS_OAT }, { &o->cov, FS_OCOV }, { &o->cls, FS_OCLS }, { &o->fit[1], FS_OFIT }, { &o->turn[1], FS_OTURN }, { &o->draw[1], FS_ODRAW } };
+        { &o->isnew, FS_ONEW }, { &o->box, FS_OBOX }, { &o->gro, FS_OGRO }, { &o->dir, FS_ODIR }, { &o->edge, FS_OEDGE }, { &o->blk, FS_OBLK }, { &o->side, FS_OSIDE }, { &o->sum, FS_OSUM }, { &o->zone, FS_OZONE }, { &o->move, FS_OAT }, { &o->cov, FS_OCOV }, { &o->cls, FS_OCLS }, { &o->fit[1], FS_OFIT }, { &o->turn[1], FS_OTURN }, { &o->draw[1], FS_ODRAW } };
     unsigned n = sizeof ps / sizeof *ps;
     for (unsigned i = 0; i < n; i++) *ps[i].p = prog(ps[i].fs);
     o->fit[0] = prog_2d(FS_OFIT); o->turn[0] = prog_2d(FS_OTURN); o->draw[0] = prog_2d(FS_ODRAW);
@@ -55,6 +56,17 @@ static void clear(const struct rt *r, int vec)  /* to no vector (enc(0)), or to 
     glBindFramebuffer(GL_FRAMEBUFFER, r->fbo); glClearColor(vec ? 127.0f / 255.0f : 0, vec ? 0.5f : 0, vec ? 127.0f / 255.0f : 0, vec ? 0.5f : 0); glClear(GL_COLOR_BUFFER_BIT);
 }
 
+/* the menu's sides, one of four passes */
+static void menu(struct sobj *o, const struct sobj_in *i, int step)
+{
+    struct rt *r[] = { &o->ed, &o->eb, &o->sd, &o->su };
+    const GLuint p[] = { o->edge, o->blk, o->side, o->sum };
+    pass(p[step], r[step]); glUniform2f(glGetUniformLocation(P, "sz"), (float)i->lw, (float)i->lh);
+    if (step == 0 || step == 3) { T("la", 0, i->la); T("lb", 1, i->lb); if (step) T("sd", 2, o->sd.tex); }
+    else { T("ed", 0, r[step - 1]->tex); glUniform1f(glGetUniformLocation(P, "ew"), 1.0f / (float)r[step - 1]->w); }
+    tri();
+}
+
 int sobj_pair(struct sobj *o, GLuint (*ens)(struct rt *, int, int), const struct sobj_in *i, int ow, int oh)
 {
     GLenum tg = i->ext ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
@@ -65,7 +77,7 @@ int sobj_pair(struct sobj *o, GLuint (*ens)(struct rt *, int, int), const struct
         int w = i->lw, h = i->lh, w2 = (w + 3) / 4, h2 = (h + 3) / 4, w3 = (w + 7) / 8, h3 = (h + 7) / 8;
         struct rt *rs = &o->c[k].rs, *rd = &o->c[k].rd, *ob = &o->c[k].ob, *zn = &o->c[k].zn, *nw = &o->c[k].nw, *cv = &o->c[k].cv, *dr = &o->c[k].dr, *tn = &o->c[k].tn, *pk = &o->pk, *o3 = &o->o3, *o4 = &o->o4, *n1 = &o->n1, *n2 = &o->n2;
         if (!ens(rs, w, h) || !ens(rd, w, h) || !ens(&o->lbr, w, h) || !ens(pk, w2, h2) || !ens(o3, w2, h2) || !ens(o4, w2, h2) || !ens(ob, w2, h2) || !ens(cv, w2, h2) || !ens(&o->at, w2, h2)
-            || !ens(&o->o5, w2 * 12, h2 * 12) || !ens(zn, w3, h3) || !ens(nw, w2, h2) || !ens(n1, w2, h2) || !ens(n2, w2, h2) || !ens(tn, w2, h2) || !ens(dr, 1, 1)) return -1;
+            || !ens(&o->o5, w2 * 12, h2 * 12) || !ens(zn, w3, h3) || !ens(nw, w2, h2) || !ens(n1, w2, h2) || !ens(n2, w2, h2) || !ens(tn, w2, h2) || !ens(dr, 1, 1) || !ens(&o->ed, w > h ? w : h, 4) || !ens(&o->eb, (o->ed.w + 15) / 16, 2) || !ens(&o->sd, 2, 2) || !ens(&o->su, 2, 2)) return -1;
         int pv = i->lp && o->c[k ^ 1].a >= 0 && o->c[k ^ 1].b == i->ida;
         GLuint pt = pv ? o->c[k ^ 1].rs.tex : 0;
         pass(o->res, rs); T("la", 0, i->la); T("lb", 1, i->lb); T("mv", 2, i->mv); T("gmv", 3, i->gmv); T("gk", 4, i->gk); T("pv", 5, pt); tri();
@@ -86,8 +98,10 @@ int sobj_pair(struct sobj *o, GLuint (*ens)(struct rt *, int, int), const struct
         if (pv) {
             pass(o->isnew, n1); T("rs", 0, rs->tex); T("ob", 1, ob->tex); T("pv", 2, pt); T("la", 3, i->la); T("lb", 4, i->lb); T("mv", 5, i->mv); T("gmv", 6, i->gmv); T("gk", 7, i->gk); T("lp", 8, i->lp); v2("px", w, h); tri();
             pass(o->box, n2); T("tex", 0, n1->tex); tri();
-            pass(o->gro, nw); T("tex", 0, n2->tex); tri();
-            pass(o->dir, dr); T("nw", 0, nw->tex); T("rs", 1, rs->tex); tri();
+            for (int j = 0; j < 4; j++) menu(o, i, j);
+            for (int j = 0; j < 2; j++) {
+                pass(j ? o->dir : o->gro, j ? dr : nw); T("tex", 0, n2->tex); T("nw", 1, j ? nw->tex : n2->tex); T("rs", 2, rs->tex); T("sd", 3, o->su.tex); glUniform2f(glGetUniformLocation(P, "sz"), (float)w, (float)h); tri();
+            }
         } else { clear(nw, 0); clear(dr, 0); }
         pass(o->zone, zn); T("ob", 0, ob->tex); T("nw", 1, nw->tex); T("gk", 2, i->gk); T("dr", 3, dr->tex); v2("spx", w2, h2); tri();
         if (i->window) clear(cv, 0);
@@ -119,7 +133,7 @@ int sobj_draw(struct sobj *o, GLuint (*ens)(struct rt *, int, int), const struct
 void sobj_trim(struct sobj *o)
 {
     if (!o) return;
-    struct rt *r[] = { &o->pk, &o->lbr, &o->o5, &o->o4, &o->o3, &o->n1, &o->n2, &o->at, &o->ta, &o->cl };
+    struct rt *r[] = { &o->pk, &o->lbr, &o->o5, &o->o4, &o->o3, &o->n1, &o->n2, &o->at, &o->ta, &o->cl, &o->ed, &o->eb, &o->sd, &o->su };
     for (unsigned i = 0; i < sizeof r / sizeof *r + 16; i++) {
         unsigned j = i - sizeof r / sizeof *r;
         struct rt *c = &o->c[j / 8 & 1].rs, *t = i < sizeof r / sizeof *r ? r[i] : c + j % 8;

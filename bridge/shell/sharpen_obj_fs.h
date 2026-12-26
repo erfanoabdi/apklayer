@@ -178,15 +178,54 @@ static const char *FS_OBOX =  /* 7 x 7 cells round it nearly all new, and strong
     "precision highp float;\n"
     "uniform sampler2D tex; uniform vec2 px; varying vec2 uv;\n"
     "void main() { vec2 m = vec2(0.0); for (int y = -3; y <= 3; y++) for (int x = -3; x <= 3; x++) m += texture2D(tex, uv + vec2(float(x), float(y)) * px).rg; m /= 49.0; gl_FragColor = vec4(m.x > 0.9 && m.y > 0.2 ? 1.0 : 0.0); }\n";
-static const char *FS_OGRO =  /* the square back, a cell wider */
+/* A menu's four sides. FS_OEDGE, per column (rows 0 and 1: half the points each, read as their mean) and per row (rows 2 and 3) of the 1/4 level, but for the middle sixth: how much of 32 points along it has an edge there that the other frame
+ * has not: of a window b brings (red), of one that a had (green). Along the picture's middle, which every large menu covers. FS_OBLK: the best of 16, and which (one long loop in
+ * FS_OSIDE took 0.04 ms). FS_OSIDE: the best column left and right (x 0), the best row above and below (x 1), for the two
+ * kinds (y): how much of it in 31sts, and where. FS_OSUM: the same places, how much of the whole side. RECT: a menu found, and where: together 0.85 of the four sides (menus 0.9 to 1, the turns and cuts of the test footage up to 0.77),
+ * and not one of each kind: a panel that moves or grows, or another in its place, is not a new one */
+#define SIDES "uniform sampler2D sd; vec4 S; vec4 side(float k) { vec4 u = floor(texture2D(sd, vec2(0.25, 0.25 + 0.5 * k)) * 255.0 + 0.5), v = floor(texture2D(sd, vec2(0.75, 0.25 + 0.5 * k)) * 255.0 + 0.5); vec4 h = vec4(u.x, v.x, u.z, v.z); S = floor(h / 8.0) / 31.0; return mod(h, 8.0) * 256.0 + vec4(u.y, v.y, u.w, v.w); }\n"
+#define RECT SIDES \
+    "uniform vec2 sz; vec4 R;\n" \
+    "float sum(float k) { side(k); return min(min(S.x, S.y), min(S.z, S.w)) < 0.44 ? 0.0 : dot(S, vec4(0.25)); }\n" \
+    "bool rect() { float a = sum(0.0), b = sum(1.0); if (max(a, b) < 0.85 || min(a, b) > 0.8) return false; R = (side(a > b ? 0.0 : 1.0) + 1.0) / sz.xyxy; return true; }\n"
+#define EDGE "uniform sampler2D la; uniform sampler2D lb; uniform vec2 sz;\n" \
+    "vec2 two(vec2 p) { return vec2(texture2D(la, p / sz).r, texture2D(lb, p / sz).r); }\n" \
+    "vec2 edge(vec2 p, vec2 o) { p = floor(p) + 0.5; vec2 d = two(p + o) - two(p); return step(0.04, min(abs(d.yx), abs(d.y - d.x))) / 32.0; }\n"
+static const char *FS_OEDGE =
+    "precision highp float;\n" EDGE
+    "void main() { gl_FragColor = vec4(0.0); vec2 c = floor(gl_FragCoord.xy), m = vec2(0.0); bool up = c.y < 1.5; float n = up ? sz.x : sz.y; if (c.x < 1.0 || c.x > n - 3.0 || abs(c.x + 1.0 - 0.5 * n) < 0.08 * n) return;\n"
+    "  for (int i = 0; i < 16; i++) { float f = (2.0 * float(i) + mod(c.y, 2.0) + 0.5) / 32.0; m += 2.0 * (up ? edge(vec2(c.x, mix(0.38, 0.62, f) * sz.y), vec2(1.0, 0.0)) : edge(vec2(mix(0.36, 0.64, f) * sz.x, c.x), vec2(0.0, 1.0))); }\n"
+    "  gl_FragColor = vec4(m, 0.0, 1.0); }\n";
+static const char *FS_OSUM =
+    "precision highp float;\n" EDGE SIDES
+    "void main() { vec2 c = floor(gl_FragCoord.xy); vec4 r = side(c.y); gl_FragColor = vec4(0.0); if (min(min(S.x, S.y), min(S.z, S.w)) < 0.4) return; vec2 m = vec2(0.0), a = r.xy + 3.0, b = r.zw - 2.0;\n"
+    "  for (int i = 0; i < 32; i++) { vec2 p = mix(a, b, (float(i) + 0.5) / 32.0), u, v; if (c.x < 0.5) { u = edge(vec2(r.x, p.y), vec2(1.0, 0.0)); v = edge(vec2(r.z, p.y), vec2(1.0, 0.0)); } else { u = edge(vec2(p.x, r.y), vec2(0.0, 1.0)); v = edge(vec2(p.x, r.w), vec2(0.0, 1.0)); }\n"
+    "    m += c.y < 0.5 ? vec2(u.x, v.x) : vec2(u.y, v.y); }\n"
+    "  vec4 q = texture2D(sd, (c + 0.5) * 0.5), h = floor(q * 255.0 + 0.5); gl_FragColor = vec4((mod(h.x, 8.0) + 8.0 * floor(m.x * 31.0 + 0.5)) / 255.0, q.y, (mod(h.z, 8.0) + 8.0 * floor(m.y * 31.0 + 0.5)) / 255.0, q.w); }\n";
+static const char *FS_OBLK =  /* of equal ones the outermost */
     "precision highp float;\n"
-    "uniform sampler2D tex; uniform vec2 px; varying vec2 uv;\n"
-    "void main() { float m = 0.0; for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec2 o = vec2(float(x), float(y)); m = max(m, texture2D(tex, uv + (2.0 * o - 0.5 * sign(o)) * px).r); } gl_FragColor = vec4(step(0.2, m)); }\n";
+    "uniform sampler2D ed; uniform float ew; uniform vec2 sz;\n"
+    "void main() { vec2 c = floor(gl_FragCoord.xy), m = vec2(0.0), at = m; float far = c.x * 16.0 > 0.5 * (c.y < 0.5 ? sz.x : sz.y) ? 0.001 : -0.001;\n"
+    "  for (int i = 0; i < 16; i++) { float f = float(i); vec2 e = texture2D(ed, vec2((c.x * 16.0 + f + 0.5) * ew, 0.25 + 0.5 * c.y)).rg, q = e + far * f; if (e.x > 0.0 && q.x > m.x + far * at.x) { m.x = e.x; at.x = f; } if (e.y > 0.0 && q.y > m.y + far * at.y) { m.y = e.y; at.y = f; } }\n"
+    "  gl_FragColor = vec4(m.x, at.x / 255.0, m.y, at.y / 255.0); }\n";
+static const char *FS_OSIDE =
+    "precision highp float;\n"
+    "uniform sampler2D ed; uniform float ew; uniform vec2 sz;\n"
+    "vec2 pack(vec2 m) { return vec2(floor(m.x * 31.0 + 0.5) * 8.0 + floor(m.y / 256.0), mod(m.y, 256.0)) / 255.0; }\n"
+    "void main() { vec2 c = floor(gl_FragCoord.xy), a = vec2(0.0), b = a; float n = c.x < 0.5 ? sz.x : sz.y;\n"
+    "  float l = ceil(n / 16.0) - 1.0; for (int i = 0; i < 64; i++) { float f = float(i); if (2.0 * f > l) break; vec4 e = floor(texture2D(ed, vec2((f + 0.5) * ew, 0.25 + 0.5 * c.x)) * 255.0 + 0.5), g = floor(texture2D(ed, vec2((l - f + 0.5) * ew, 0.25 + 0.5 * c.x)) * 255.0 + 0.5);\n"
+    "    vec2 q = (c.y < 0.5 ? e.xy : e.zw) * vec2(1.0 / 255.0, 1.0) + vec2(0.0, f * 16.0), r = (c.y < 0.5 ? g.xy : g.zw) * vec2(1.0 / 255.0, 1.0) + vec2(0.0, (l - f) * 16.0); if (q.x > a.x && q.y < 0.5 * n) a = q; if (r.x > b.x && r.y > 0.5 * n) b = r; }\n"
+    "  gl_FragColor = vec4(pack(a), pack(b)); }\n";
+
+static const char *FS_OGRO =  /* the square back, a cell wider; or the menu */
+    "precision highp float;\n"
+    "uniform sampler2D tex; uniform vec2 px; varying vec2 uv;\n" RECT
+    "void main() { if (rect()) { gl_FragColor = vec4(all(greaterThan(uv + 0.5 * px, R.xy)) && all(lessThan(uv - 0.5 * px, R.zw)) ? 1.0 : 0.0); return; } float m = 0.0; for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec2 o = vec2(float(x), float(y)); m = max(m, texture2D(tex, uv + (2.0 * o - 0.5 * sign(o)) * px).r); } gl_FragColor = vec4(step(0.2, m)); }\n";
 
 static const char *FS_ODIR =  /* 1 x 1: whether b is explained outside it: the pair is no cut but for the window (green; 0.2 to 0.4 beside a menu of 40 % of the picture) */
     "precision highp float;\n"
-    "uniform sampler2D nw; uniform sampler2D rs;\n"
-    "void main() { vec2 n = vec2(0.0); for (int y = 0; y < 18; y++) for (int x = 0; x < 32; x++) { vec2 p = (vec2(float(x), float(y)) + 0.5) / vec2(32.0, 18.0); if (texture2D(nw, p).r < 0.5) n += vec2(step(0.1, texture2D(rs, p).g), 1.0); }\n"
+    "uniform sampler2D nw; uniform sampler2D rs;\n" RECT
+    "void main() { if (rect()) { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); return; } vec2 n = vec2(0.0); for (int y = 0; y < 18; y++) for (int x = 0; x < 32; x++) { vec2 p = (vec2(float(x), float(y)) + 0.5) / vec2(32.0, 18.0); if (texture2D(nw, p).r < 0.5) n += vec2(step(0.1, texture2D(rs, p).g), 1.0); }\n"
     "  gl_FragColor = vec4(0.0, n.x < 0.45 * n.y ? 1.0 : 0.0, 0.0, 1.0); }\n";
 
 static const char *FS_OZONE =  /* 1/32: an object near (red), a new window (green) */

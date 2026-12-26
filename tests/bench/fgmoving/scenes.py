@@ -161,3 +161,10 @@ def dialog(rng, g, opens=True, menu=False, fast=False):
     for X in (20, w - 120): q[h - 48:h - 14, X:X + 100] = (70, 120, 220, 1); put(text_patch('Yes' if X == 20 else 'No', 17, (255, 255, 255), 0), X + 32, h - 40)
     A = np.stack([over(ab[n], p) if (n >= 3) == opens else ab[n] for n in range(len(ab))])
     return A, gt, p, (x, y, w, h)
+TURNS = [(-250, -150), (-200, -150), (-300, -100), (-250, 0), (250, 150), (-350, -200), (630, 0), (500, 0), (400, 0), (560, 60), (-630, 0), (600, -100)]
+def turn(g, d):
+    """a fast turn: the footage twice as large, the picture d pixels further along in frames 2 and 3 (a flick of the camera); pictures 1 and 3 half way. With these TURNS a rule that took any large
+    change for a menu showed b whole in 7 of the 144 (error 10 -> 30: Fallout4, GTAV, MINECRAFT)"""
+    ab, gt = footage(g); big = lambda f: np.asarray(Image.fromarray(np.clip(f, 0, 255).astype(np.uint8)).resize((2 * W, 2 * H), Image.BICUBIC)).astype(np.float32)
+    cut = lambda f, x, y: big(f)[360 + y:360 + y + H, 640 + x:640 + x + W]
+    return np.stack([cut(ab[n], *(d if n in (2, 3) else (0, 0))) for n in range(5)]), {k: cut(gt[k], d[0] // 2, d[1] // 2) for k in (1, 3)}
