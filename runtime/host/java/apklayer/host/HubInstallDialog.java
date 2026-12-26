@@ -137,6 +137,7 @@ final class HubInstallDialog {
                         if (shown.w != Math.round(W * zoom)) {  // a new window: a rebuffer keeps the old one's size on screen
                             send(channel, WINDOW_DESTROY, buf(4).putInt(1));
                             shown = show(channel, file, shm, heading, desktop(q, secret, zoom), null);
+                            if (secret != null) send(channel, TEXT_INPUT, buf(8).putInt(1).putInt(1));  // the input method was the old window's
                         }
                         cw = shown.w; ch = shown.h;  // shown 1:1
                     }
