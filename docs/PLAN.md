@@ -25,7 +25,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Ubuntu Touch: Lomiri has no window raise; Back to the caller's window is untested there.
 - Droidian: with the screen off, the power saver freezes apklayer, so setup or an app install stalls until it wakes.
 - Droidian: no real sensors when sensorfwd does not answer (seen beside Waydroid's sensor service); apklayer uses the fake ones.
-- X11: PRIMARY not bridged; 150 % untried; dialog parenting.
+- X11: PRIMARY not bridged (no middle-click paste into or out of apps).
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
 - Video encoding is software only (needs an Android-side build; the server is in the owner's use).

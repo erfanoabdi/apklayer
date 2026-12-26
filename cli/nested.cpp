@@ -86,12 +86,17 @@ bool launch(const Layout& l, const std::string& binary) {
     return listening(sock);
 }
 
-// The desktop's DPI as KDE on X11 publishes it (xsettingsd.conf "Xft/DPI <dpi * 1024>"), 0 when unknown: 144 at 150 %.
+// The desktop's DPI as KDE on X11 publishes it in xsettingsd.conf, 0 when unknown: 144 at 150 %. "Xft/DPI <dpi * 1024>", or (Plasma 5.27) only
+// "Gdk/UnscaledDPI <dpi * 1024 per window scale>" beside "Gdk/WindowScalingFactor <n>".
 int xftDpi() {
     std::stringstream conf(readFile(join(getenvOr("HOME", ""), ".config/xsettingsd/xsettingsd.conf")).value_or(""));
-    for (std::string line; std::getline(conf, line);)
-        if (line.rfind("Xft/DPI ", 0) == 0) return atoi(line.c_str() + 8) / 1024;
-    return 0;
+    int dpi = 0, unscaled = 0, scale = 1;
+    for (std::string line; std::getline(conf, line);) {
+        if (line.rfind("Xft/DPI ", 0) == 0) dpi = atoi(line.c_str() + 8);
+        else if (line.rfind("Gdk/UnscaledDPI ", 0) == 0) unscaled = atoi(line.c_str() + 16);
+        else if (line.rfind("Gdk/WindowScalingFactor ", 0) == 0) scale = atoi(line.c_str() + 24);
+    }
+    return (dpi ? dpi : unscaled * scale) / 1024;
 }
 
 bool startNested(const Layout& l) {
