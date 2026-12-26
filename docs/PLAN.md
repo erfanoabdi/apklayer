@@ -49,6 +49,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - cage: our title bar is off the screen, with a black strip below (not in fullscreen).
 - Video with ANGLE on NVIDIA: fixed in source, vulkan.apklayer's prebuilts to update; arm64 not run.
 - arm32 on x86_64: gamepads, large video.
+- ARM bridge: an app's data folder is now searched for libraries by name, not only allowed (PR #27).
 - Desktop: the Android keyboard window keeps the size it had at focus; Back goes to the app.
 - Clipboard: no paste in manager on Lomiri; UT copies HTML/images as text.
 - Android Auto: wired rerun, usb-moded handover, fastboot resets, wireless.
