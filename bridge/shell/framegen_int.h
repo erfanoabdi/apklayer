@@ -182,6 +182,7 @@ void fgc_gpu_measure(struct fgwin *fg, double us);
 void fgc_stats_motion(struct fgwin *fg, double pos, long long idx);  /* a commit: its picture's place on the app's clock, its refresh */
 void fgc_lat_measure(struct fgwin *fg, double us);
 double fgc_room_us(struct fgwin *fg);                        /* a pair's first picture done sooner than this: the GPU has room */
+int fgc_one_turn(struct fgwin *fg);
 void fgc_newest(struct fgwin *fg, double us, int first);            /* a pair's first picture, submit to done */
 int fgc_may_sleep(struct fgwin *fg);                         /* the refreshes before the next picture's may go without a commit */
 long long fgc_wake_us(struct fgwin *fg);                     /* then: when to commit it */

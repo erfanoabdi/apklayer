@@ -129,6 +129,17 @@ static void pic_done(struct fgwin *fg, struct fgpic *p)
     if (fg->s) sharpen_render_done(fg->s);
 }
 
+/* the first queued picture is committed as soon as it is drawn: it is late, or the newest frame alone behind a game that fills the GPU (fgc_one_turn). That one
+ * waited for the callback of the one before, which came just after it was done, as the compositor painted: missed by half a ms, it was painted a game frame later
+ * (81 ms old, not 40), and so was every one after it. One a refresh, as ever */
+static int at_once(struct fgwin *fg)
+{
+    long long T;
+    if (fg->late || !fg->shown || !fgc_one_turn(fg)) return fg->late;
+    fgc_next_display(fg, fgc_mono_us(), &T);
+    return T > fg->c_idx;
+}
+
 /* the fences that must wake the main loop: a late picture's (committed when drawn), those that hold back an app buffer or a dropped picture's slot, and
  * where a fence tells no signal time a pair's first one. The others are looked at when the next refresh or frame wakes it anyway: a wakeup less a picture */
 static void watch(struct fgwin *fg)
@@ -136,7 +147,7 @@ static void watch(struct fgwin *fg)
     for (int i = 0; i < fg->nq + fg->nz; i++) {
         struct fgpic *p = i < fg->nq ? &fg->q[i] : &fg->zq[i - fg->nq];
         if (p->ready || p->watched || p->fence < 0) continue;
-        int want = i >= fg->nq || (i == 0 && fg->late) || (p->first && fg->no_stamp);
+        int want = i >= fg->nq || (i == 0 && (fg->late || fgc_one_turn(fg))) || (p->first && fg->no_stamp);
         for (int k = 0; k < fg->nrel && !want; k++) want = p->a == fg->rel[k] || p->b == fg->rel[k];
         if (want) { sharpen_win_ep_add(p->fence); p->watched = 1; }
     }
@@ -778,7 +789,7 @@ void fgwin_poll(struct window *w)
             if (held) { long long now = fgc_mono_us(); revalidate(fg, now); if (!fg->late) plan(fg, now); }  /* it moves: its pictures now; still: its newer frame */
         }
     }
-    if (fg->late && fg->nq && fg->q[0].ready) {
+    if (at_once(fg) && fg->nq && fg->q[0].ready) {
         long long now = fgc_mono_us(), T;
         double disp = fgc_next_display(fg, now, &T), per = fgc_period_us(fg);
         if (fg->shown && disp - (double)(T - fg->q[0].idx) * per - (double)now < fgc_slack_us(fg, per)) { fg->due_late++; if (fgc_debug()) fg->st_miss++; }  /* done too late: in the slack, or past its refresh */
@@ -813,7 +824,7 @@ int fgwin_timeout(struct window *w)
 {
     struct fgwin *fg = w->fg;
     if (!fg || !(fg->nq || fg->nz || fg->spb >= 0 || fg->cycle_ms)) return -1;
-    if (fg->late && fg->nq && fg->q[0].ready) return 0;    /* drawn since the last poll (arrive's harvest took its fence out of the epoll): commit it now */
+    if (at_once(fg) && fg->nq && fg->q[0].ready) return 0;    /* drawn since the last poll (arrive's harvest took its fence out of the epoll): commit it now */
     if (!fg->asleep && !fg->wait_us) return 1000;
     long long left = (fg->wait_us ? fg->wait_us : fgc_wake_us(fg)) - fgc_mono_us();
     return left <= 0 ? 0 : left > 999000 ? 1000 : (int)((left + 999) / 1000);
