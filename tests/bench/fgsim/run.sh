@@ -9,6 +9,7 @@
 # SIM_LOAD (GPU times x so much, from SIM_LOAD_AT = 4 s for SIM_LOAD_S = 4 s), SIM_PJ (s: the display's phase jumps half a refresh so often), SIM_FAIL (that draw fails, and SIM_FAILS - 1 = 0 more after it: framegen must be on again 2 s, 8 s, ... later),
 # SIM_LATCH (ms: a commit made less than so long before a refresh shows one later), SIM_CB (ms: the spread by which frame callbacks come late, as KWin's do when a commit comes mid-refresh),
 # SIM_CJ (ms: the compositor composes and calls back this unevenly round its refreshes; the hidden KWin of a loaded PC: 2 to 3), SIM_SKIP (%: refreshes it lets go by), SIM_PASS (ms: the neural pass on each frame, no picture can be drawn while it runs),
+# SIM_BUSY (ms: another program's pass holds the GPU so long, every SIM_BUSYP = 16.7 ms: our draws and the game's frames wait for its end),
 # SIM_MODE=burst (SIM_BN = 2 frames SIM_BD = 8 ms apart, then SIM_GAP = 3 s idle, SIM_BUFS = 8 app buffers): how long the last frame of each takes to the screen,
 # SIM_STEPS=60,30 or 60@120,60@240 (the game's rate and the display's, in turn, SIM_STEP_S = 8 s each; per phase its first second and the rest, and when the stride settled),
 # SIM_GAME (ms: a game that fills the GPU and that our pictures share it with, in place of SIM_MODE's; its knobs SIM_SCHED, SIM_G*, SIM_RING: gpu.h; old against new over a table of cases: overload.py),

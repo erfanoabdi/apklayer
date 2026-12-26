@@ -90,6 +90,8 @@ static int last_a = -9, last_b = -9;
 static double shown_slot = -1;
 static double slot_ms[64]; static int slot_new[64];
 static int timed_on, timed_f = -1; static double timed_ms, timed_us = -1;  /* the GL timer: the last timed picture's fence and cost, the result read */
+static double busy_ms, busy_per;  /* SIM_BUSY, SIM_BUSYP: another program's pass holds the GPU so long, so often */
+static double past_busy(double t) { double d = busy_ms > 0 ? fmod(t, busy_per) : 0; return d < busy_ms ? t + busy_ms - d : t; }
 static double pass_ms, next_arr;  /* SIM_PASS: the neural pass on the coming frame holds the GPU context so long before it arrives: no draw then */
 static int draw(int a, int b, float t, int *slot, int *fresh, int *fence)
 {
@@ -101,7 +103,7 @@ static int draw(int a, int b, float t, int *slot, int *fresh, int *fence)
     slot_ct[s] = a == b ? buf_ct[b] : buf_ct[a] + t * (buf_ct[b] - buf_ct[a]);
     slot_pos[s] = a == b ? buf_pos[b] : buf_pos[a] + t * (buf_pos[b] - buf_pos[a]);
     int copy = a == b, first = !copy && !(a == last_a && b == last_b); if (!copy) { last_a = a; last_b = b; }  /* one frame alone: no motion estimated */
-    double ms = copy ? copy_ms : first ? first_ms : other_ms, start = fmax(vt, gpu_free);
+    double ms = copy ? copy_ms : first ? first_ms : other_ms, start = past_busy(fmax(vt, gpu_free));
     if (vt >= 1e6 + load_at * 1e6 && vt < 1e6 + (load_at + load_s) * 1e6) ms *= load;
     if (!lit && !copy && !no_obj) ms += obj_ms;
     if (lit && !copy) ms *= light_x;
@@ -177,7 +179,7 @@ int main(void)
     hz_mhz = (int)(env("SIM_SAYS", hz) * 1000);
     first_ms = env("SIM_FIRST", 4); other_ms = env("SIM_OTHER", 0.8); copy_ms = env("SIM_COPY", 0.3);
     light_x = env("SIM_LIGHT", 0); obj_ms = env("SIM_OBJ", 0); load = env("SIM_LOAD", 1); load_at = env("SIM_LOAD_AT", 4); load_s = env("SIM_LOAD_S", 4); fail_at = (long)env("SIM_FAIL", 0); fails = (long)env("SIM_FAILS", 1);
-    pass_ms = env("SIM_PASS", 0);
+    pass_ms = env("SIM_PASS", 0); busy_ms = 1000 * env("SIM_BUSY", 0); busy_per = 1000 * env("SIM_BUSYP", 16.7);
     const char *mode = getenv("SIM_MODE") ? getenv("SIM_MODE") : "combat";
     static struct window win; strcpy(win.title, "sim"); win.configured = 1; win.surface = (struct wl_surface *)&surf_dummy; win.w = 1280; win.h = 720; win.plain_buf = -1;
     for (int i = 0; i < 16; i++) app_free[i] = 1;
@@ -206,7 +208,7 @@ int main(void)
         else if (nphs || !strcmp(mode, "steady")) dt = 1e6 / (nphs ? ph->fps : alt > 0 && fmod(c - 1e6, 2 * alt) >= alt ? env("SIM_FPS2", 30) : env("SIM_FPS", 30)) * (1 + env("SIM_DJ", 0.02) * gauss()); \
         else { fps += 0.3 * gauss(); fps = fmin(30, fmax(18, fps)); dt = 1e6 / fps * exp(env("SIM_SIG", 0.18) * gauss()); \
                double u = rnd(); if (u < 0.03) dt += 30000 + 50000 * rnd(); else if (u < 0.033) dt += 300000; } \
-        next_c = c + dt; next_arr = next_c + 1000 * (env("SIM_RENDER", 15) + env("SIM_RJ", burst ? 0 : 2) * fabs(gauss())); } while (0)
+        next_c = c + dt; next_arr = next_c + 1000 * (env("SIM_RENDER", 15) + env("SIM_RJ", burst ? 0 : 2) * fabs(gauss())); next_arr = past_busy(next_arr); } while (0)
     #define FIRE() do { int fire[64], nfi = 0; for (int i = 0; i < 4096 && nfi < 64; i++) if (cbs[i].live && cbs[i].l) fire[nfi++] = i; \
                 for (int k = 0; k < nfi; k++) { int i = fire[k]; if (!cbs[i].live) continue; cbs[i].live = 0; if (!k) wakes++; cbs[i].l->done(cbs[i].data, (struct wl_callback *)(long)(i + 1), 0); } } while (0)
     double cb_t = 1e18;
