@@ -20,6 +20,7 @@
 #include <set>
 #include <vector>
 
+#include "../FramePace.h"
 #include "EglAttach.h"
 #include "EglHost.h"
 
@@ -55,6 +56,7 @@ struct Window {
     int64_t presentationTime = 0;  // eglPresentationTimeANDROID for the next frame (0 = none)
     WindowAttach* attach = nullptr;  // the zero-copy present (null: every frame is copied)
     bool reportedImportFailure = false;
+    frame_pace pace = FRAME_PACE_INIT;  // apklayer patch: ../FramePace.h
 };
 constexpr int kAsyncBufferCount = 6;  // the window's buffers (dequeued + undequeued) at swap interval 0: the gbm_surface's four plus copy targets
 std::recursive_mutex windowsLock;
@@ -334,7 +336,7 @@ void resizeWindow(Window* win) {
     ALOGI("window %p resized %ux%u -> %ux%u", win, oldW, oldH, win->width, win->height);
 }
 
-EGLBoolean swapWindow(EGLDisplay dpy, EGLSurface surface) {
+EGLBoolean swapWindow(EGLDisplay dpy, EGLSurface surface, frame_pace* pace) {
     std::lock_guard<std::recursive_mutex> lock(windowsLock);
     Window* win = windowOf(surface);
     if (!win) return host<EGLBoolean (*)(EGLDisplay, EGLSurface)>("eglSwapBuffers")(dpy, surface);
@@ -342,10 +344,29 @@ EGLBoolean swapWindow(EGLDisplay dpy, EGLSurface surface) {
     if (win->attach && !importForcedToFail()) win->attach->reclaim(win->gbmSurface);
     EGLBoolean ok = host<EGLBoolean (*)(EGLDisplay, EGLSurface)>("eglSwapBuffers")(dpy, win->host);
     if (!ok) return ok;
+    int end = apklayer::pace::enabled() ? gpuFence(dpy) : -1;
     EGLBoolean presented = presentToWindow(dpy, *win);
+    if (apklayer::pace::enabled()) {
+        apklayer::pace::presented(&win->pace, end);
+        if (end >= 0) close(end);
+        // the wait is the caller's, without windowsLock: a copy with a fence of its own, as another thread may destroy the window meanwhile
+        if (win->pace.on && win->pace.fence >= 0) { *pace = win->pace; pace->fence = dup(win->pace.fence); }
+    }
     uint32_t w, h;
     if (windowSize(win->native, &w, &h) && (w != win->width || h != win->height)) resizeWindow(win);
     return presented;
+}
+
+// apklayer patch: where the driver submits a frame's first GL work cannot be told, so the wait for the last frame's end (FramePace.h) is at the end of the swap
+EGLBoolean pacedSwap(EGLDisplay dpy, EGLSurface surface) {
+    frame_pace pace = FRAME_PACE_INIT;
+    EGLBoolean ok = swapWindow(dpy, surface, &pace);
+    if (!pace.on) return ok;
+    frame_pace_wait(&pace);
+    if (pace.fence >= 0) close(pace.fence);
+    std::lock_guard<std::recursive_mutex> lock(windowsLock);
+    if (Window* win = windowOf(surface)) { win->pace.waited = 1; win->pace.idle = pace.idle; win->pace.slept = pace.slept; }
+    return ok;
 }
 
 }  // namespace
@@ -409,7 +430,7 @@ EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig cfg, EGLNativeWindow
     return win;
 }
 
-EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) { return swapWindow(dpy, surface); }
+EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) { return pacedSwap(dpy, surface); }
 
 // The swap interval of the current draw surface is the Android window's (interval 0 = the BufferQueue's async mode: frames are not held back
 // for SurfaceFlinger's vsync, as with Android's own libEGL); the host's gbm surface has nothing to throttle.
@@ -432,7 +453,7 @@ EGLBoolean eglPresentationTimeANDROID(EGLDisplay, EGLSurface surface, EGLnsecsAN
     return EGL_TRUE;
 }
 
-EGLBoolean eglSwapBuffersWithDamageKHR(EGLDisplay dpy, EGLSurface surface, const EGLint*, EGLint) { return swapWindow(dpy, surface); }
+EGLBoolean eglSwapBuffersWithDamageKHR(EGLDisplay dpy, EGLSurface surface, const EGLint*, EGLint) { return pacedSwap(dpy, surface); }
 EGLBoolean eglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface surface, const EGLint* rects, EGLint n) { return eglSwapBuffersWithDamageKHR(dpy, surface, rects, n); }  // GeckoView asks for the EXT name
 // HWUI announces the frame's damage with it before drawing; every swap here presents the whole buffer, so there is nothing to tell the host
 // (forwarding failed with EGL_BAD_SURFACE: the handle is ours, not the host's, and HWUI aborts on the failure)
@@ -449,6 +470,7 @@ EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface) {
             dropCache(*w);
             EGLBoolean ok = host<EGLBoolean (*)(EGLDisplay, EGLSurface)>("eglDestroySurface")(dpy, w->host);
             gbmFn<void (*)(void*)>("gbm_surface_destroy")(w->gbmSurface);
+            frame_pace_end_all(&w->pace);
             delete w;
             return ok;
         }

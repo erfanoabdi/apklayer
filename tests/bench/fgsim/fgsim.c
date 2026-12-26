@@ -228,9 +228,9 @@ int main(void)
         double t = fmin(fmin(fmin(next_vs, wake_t), fmin(next_arr, fence_t)), cb_t);
         if (g_on) {  /* the GPU's and the game's events come first */
             double gd = g_due(bufs), ge = fmin(run_end, gd);
-            if (go_n) next_arr = fmax(vt, next_arr < 1e18 ? next_arr : vt);
+            if (go_n) next_arr = fmax(vt, g_out[go_h].at);
             t = fmin(t, next_arr);
-            if (ge <= t && !go_n) { vt = ge; if (run_end <= gd) g_step(); else g_game(bufs); continue; }
+            if (ge <= t && (!go_n || g_out[go_h].at > ge)) { vt = ge; if (run_end <= gd) g_step(); else g_game(bufs); continue; }
         }
         vt = t;
         if (t != next_vs && t != cb_t) wakes++;
