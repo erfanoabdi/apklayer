@@ -73,49 +73,32 @@ std::string hostGles(const Layout& layout, const Env& env) {
     return version;
 }
 
-// Android 17's EGL loader searches /system/lib{,64} for the "angle" driver suffix. ANGLE ships with the package,
-// while Debian's Android runtime is unpacked per user; link the package-owned drivers into that runtime on demand.
-bool angleLibrariesAvailable(const Layout& layout, std::string& reason) {
-    std::string system = join(layout.native, "android-root/system");
-    std::string packaged = join(layout.angle, "angle/vendor");
+// Android 17's EGL loader looks for ANGLE as /system/lib{,64}/lib*_angle.so. The package's own set is chosen per process, by APKLAYER_ANGLE_LIBS (the path
+// layer, bridge/native/paths.c, and NativeLoader read it) and the linker's search path, never by links in the runtime: several builds share one runtime,
+// and a test build's links dangled there once its folder was gone. *packaged: that set's directory, "" where the runtime's own copies serve (an arm64
+// package or a build without ANGLE). Returns the linker's search path, "" with *reason when neither has every library.
+std::string angleLibraryPath(const Layout& layout, std::string* packaged, std::string* reason) {
     static const char* libs[] = {"libEGL_angle.so", "libGLESv1_CM_angle.so", "libGLESv2_angle.so"};
-    bool packageHasAll = true, runtimeHasAll = true;
 #if defined(__aarch64__)
     static const char* abis[] = {"lib64"};  // no 32-bit guests on arm64
 #else
     static const char* abis[] = {"lib64", "lib"};
 #endif
-    for (const char* abi : abis)
-        for (const char* name : libs) {
-            packageHasAll = packageHasAll && exists(join(join(packaged, std::string(abi) + "/egl"), name));
-            runtimeHasAll = runtimeHasAll && exists(join(join(system, abi), name));
+    auto complete = [&](const std::string& root, const std::string& below) {  // exists follows links: another build's dangling one is no library
+        std::string path;
+        for (const char* abi : abis) {
+            const std::string dir = join(root, abi + below);
+            for (const char* name : libs) if (!exists(join(dir, name))) return std::string();
+            path += (path.empty() ? "" : ":") + dir;
         }
-    // Without the package's ANGLE (an arm64 package, a build without it) the runtime's own copies serve.
-    if (!packageHasAll) {
-        if (runtimeHasAll) return true;
-        reason = "missing packaged ANGLE library under " + packaged;
-        return false;
-    }
-    // The package's ANGLE always wins: each runtime entry becomes a link to it, replacing a copy a runtime brought (a Meson install with
-    // android_runtime=true, an older bundle) or a link to elsewhere, so a package update's ANGLE reaches apps at their next start.
-    for (const char* abi : abis) {
-        std::string dir = join(system, abi);
-        makeDirs(dir);
-        for (const char* name : libs) {
-            std::string path = join(dir, name), target = join(join(packaged, std::string(abi) + "/egl"), name);
-            char current[4096];
-            ssize_t n = readlink(path.c_str(), current, sizeof(current) - 1);
-            if (n > 0 && std::string(current, n) == target) continue;
-            std::string temp = path + ".apklayer-link";
-            unlink(temp.c_str());
-            if (symlink(target.c_str(), temp.c_str()) != 0 || rename(temp.c_str(), path.c_str()) != 0) {
-                unlink(temp.c_str());
-                reason = "cannot link packaged ANGLE library " + path;
-                return false;
-            }
-        }
-    }
-    return true;
+        return path;
+    };
+    const std::string vendor = join(layout.angle, "angle/vendor");
+    std::string path = complete(vendor, "/egl");
+    *packaged = path.empty() ? "" : vendor;
+    if (path.empty()) path = complete(join(layout.native, "android-root/system"), "");
+    if (path.empty()) *reason = "missing packaged ANGLE library under " + vendor;
+    return path;
 }
 
 // Vulkan presentation (VK_ANDROID_native_buffer in aosp/hals/graphics/vulkan/Driver.cpp) where the host has a GPU device that imports dma-bufs:
@@ -350,6 +333,7 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
     env.erase("APKLAYER_ANGLE_ACTIVE");
     env.erase("APKLAYER_ANGLE_DEVICE");
     env.erase("APKLAYER_ANGLE_GLES");
+    env.erase("APKLAYER_ANGLE_LIBS");
     for (const std::string& dir : split(getenvOr("XDG_DATA_DIRS", "/usr/local/share:/usr/share"), ':'))
         if (dir != runtimeShare && dir != angleShare) dataDirs += ":" + dir;
     if (deviceGraphics(layout, instance)) deviceGraphicsEnv(instance, env, layout.java.empty() ? "lib64" : "lib");  // a layout with its own JVM: the 32-bit one
@@ -419,9 +403,10 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
         fprintf(stderr, "apklayer: ANGLE's GLES backend needs libapklayer_egl.so; using native GLES\n");
         useAngle = false;
     }
+    std::string anglePath, anglePackaged;
     if (useAngle) {
         std::string reason;
-        if (!angleLibrariesAvailable(layout, reason)) {
+        if (anglePath = angleLibraryPath(layout, &anglePackaged, &reason); anglePath.empty()) {
             if (angleMode == "on") die("ANGLE GLES libraries are not installed (" + reason + ")");
             fprintf(stderr, "apklayer: ANGLE GLES libraries are unavailable (%s); using native GLES\n", reason.c_str());
             useAngle = false;
@@ -469,9 +454,9 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
                 passthrough = name + (passthrough.empty() ? std::string() : "," + passthrough);
         }
         // Android's EGL loader asks for /system/lib{,64}/lib*_angle.so, but bionic_translation
-        // opens libraries on the host filesystem. Add the runtime's mapped system dirs explicitly.
-        std::string androidSystem = join(layout.native, "android-root/system");
-        env["BIONIC_LD_LIBRARY_PATH"] = join(androidSystem, "lib64") + ":" + join(androidSystem, "lib") + ":" + env["BIONIC_LD_LIBRARY_PATH"];
+        // opens libraries on the host filesystem. Add their directories explicitly.
+        if (!anglePackaged.empty()) env["APKLAYER_ANGLE_LIBS"] = anglePackaged;
+        env["BIONIC_LD_LIBRARY_PATH"] = anglePath + ":" + env["BIONIC_LD_LIBRARY_PATH"];
         std::string vendorLib = layout.java.empty() ? "lib64" : "lib";
         if (!angleDevice)  // graphics = device already set it, with the vendor's VNDK dirs the Mali driver's dependencies need
             env["BIONIC_VENDOR_LD_LIBRARY_PATH"] = "/vendor/" + vendorLib + ":/vendor/" + vendorLib + "/egl:/vendor/" + vendorLib + "/hw";

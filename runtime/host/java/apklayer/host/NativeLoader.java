@@ -246,10 +246,12 @@ public final class NativeLoader {
         if (nativeRoot != null) {
             String system = new File(nativeRoot, "android-root/system").getAbsolutePath();
             String abiDir = "32".equals(System.getProperty("sun.arch.data.model")) ? "lib" : "lib64";
-            if (new File(system, abiDir + "/libEGL_angle.so").isFile()) {
+            String packaged = System.getenv("APKLAYER_ANGLE_LIBS");  // the package's own ANGLE for this process (cli/env.cpp); else a copy in the runtime
+            File angle = packaged == null || packaged.isEmpty() ? new File(system, abiDir) : new File(packaged, abiDir + "/egl");
+            if (new File(angle, "libEGL_angle.so").isFile()) {
                 // SurfaceFlinger and app EGL load ANGLE from their own linker namespaces. Preserve both namespace paths when the
                 // runtime's Android libEGL loader replaces the environment paths with its device-library paths.
-                String anglePath = new File(system, abiDir).getAbsolutePath();
+                String anglePath = angle.getAbsolutePath();
                 systemPath = systemPath.isEmpty() ? anglePath : systemPath + ":" + anglePath;
                 appPath = appPath.isEmpty() ? anglePath : appPath + ":" + anglePath;
             }
