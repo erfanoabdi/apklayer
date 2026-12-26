@@ -48,7 +48,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Video with ANGLE on NVIDIA: fixed in source, vulkan.apklayer's prebuilts to update; arm64 not run.
 - Codecs, sandbox on and no camera: `processinfo` is not served, so a codec reclaim stalls 10 s.
 - arm32 on x86_64: gamepads, large video.
-- ARM bridge: an app's data folder is now searched for libraries by name, not only allowed (PR #27).
 - Clipboard: no paste in manager on Lomiri; UT copies HTML/images as text.
 - Android Auto: wired rerun, usb-moded handover, fastboot resets, wireless.
 - Build server: stale `.find-ignore`; codec2 crop patch only on the server.

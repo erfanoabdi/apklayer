@@ -4,6 +4,9 @@ The four entries below and the menus together: 93 unit tests pass, 3 skipped; `f
 - Large menus: one is known by four straight sides that only one of the two frames has, and is shown whole. `fgmoving`, seeds not used for tuning, share torn: opening 13.5 -> 3.7 %, closing 13.8 -> 7.6 %, in fast motion 14.3 -> 3.7 and 14.9 -> 8.2 %. 648 fast turns: no picture changed (the dropped rule got 7 of 144 wrong). 0.02 ms a picture at 1080p. Without a border about a third of the menus is missed; menus at the picture's edge and small dialogues as before.
 - The rebuilt x86_64 ANGLE in Android apps: hello-gles1 passes; hello-glformats gives the same verdict on all 404 checks with the old library, the new one and a split at every draw (168 fail with each); hello-glbench fill 1805 fps with and without, draws 2559 -> 2510 fps. The 32-bit library has not run.
 
+## 2026-12-26: ARM bridge: an app's data folder is allowed by full path, not searched by name (PR #27 follow-up)
+- The bridge namespace got the data folder as search path and permitted path; now only as permitted path, as Android's (`native_bridge.c`, NativeLoader). hello-arm64 asserts it: a copy of its library in the data folder is not found by name and loads by path. MacBook x86_64 (berberis arm64), PASS.
+
 ## 2026-12-26: the desktop drag has an icon
 - The app's drag shadow is the icon of the desktop drag it turns into (MSG_DRAG_ICON 62, bridge/shell/dragicon.c). UTM: `dnd-wayland` checks the shell made a 48x48 icon; how it looks was not captured.
 
