@@ -8,6 +8,12 @@
 - Against pacing the game's frames (branch r22-amd, FramePace.h), one run each, pictures/s and age: 60 Hz x2 pacing 49.7, 66 ms (45 % of them late); pieces 59.7, 57 ms; both 59.8, 51 ms. 144 Hz x4: 48.5, 54; 143.9, 55; 143.8, 51.
 - Not covered: `gles-angle=off`, Vulkan games (a pass cannot be split outside the game; NVIDIA serves others between passes there). The rebuilt Android libraries (x86_64, x86) have not run in an app yet; the arm64 and Linux ones are not rebuilt.
 
+## 2026-12-26: the first window is filtered while frame generation is still being made (RTX 5060 Ti PC, hidden KWin; no phone, AMD or Intel)
+With an empty shader cache (first start on a PC, or after a driver update) NVIDIA's driver compiles frame generation's programs for 3 s or more; the window was unfiltered until then.
+- After 0.4 s without the pass, another process (`apklayer-shell --stand-in`, `sharpen_stand.c`) filters the window with SGSR 1 until frame generation takes over. A 30 fps game, 768x480 in 1280x800, 2 runs a side: first filtered picture 3.65 -> 0.57 and 0.60 s after the first frame, first generated one 3.65 -> 3.70 s; between filtered pictures at most 35 ms, the app never waits over 50 ms for a buffer. With a full cache as before (0.28 to 0.30 s, no other process). On a busy PC (load 6 to 15) the old build took 8 s or more. A neural window has SGSR 1 until then: 0.56 s.
+- NVIDIA only (Mesa was not measured). `APKLAYER_FILTER_STANDIN=0`: off. Tests `framegen-life-standin*`: it dies, hangs, never answers, the window is resized or closed.
+- Tried, dropped: a helper that fills the driver's shader cache (3.26 s -> 0.24 s for the next process of the same program name; but a process reads that cache once, at its first use of GL, and the shell had used it by then: it compiled for 3 s again); our own file of program binaries and ZeroFG's pipelines (3.26 -> 2.1 s: the binaries load in 31 ms, but each program is compiled again at its first draw, 1.8 s).
+
 ## 2026-12-26: frame generation, second round, and ANGLE per process (RTX 5060 Ti PC, hidden KWin; short runs on AMD; no real game, real monitor, Intel or phone)
 Frame generation, everything below merged. `framegen-load.py` old against new, 2 runs a side at 60, 144 and 180 Hz, spare / half / full-long / bound-long: pictures a second as before; 86 unit tests pass, 3 skipped; `framegen-window.py` 8 of 8.
 - Behind a game slower than the display that fills the GPU, a picture is 41 ms old, not 81 (24 fps at 60, 144 and 180 Hz): it is committed when it is drawn, and nothing in between (`fgc_one_turn`).
