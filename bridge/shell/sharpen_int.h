@@ -54,7 +54,7 @@ struct sharpen {
 #ifdef HAVE_SHARPEN_ZFG
     struct zfg_buf zin[BUFS];                     /* the app buffers as ZeroFG imports them (one plane; fd -1: none) */
     struct zfg *zfg; int zfg_tried, zfg_fail;     /* frame generation by ZeroFG (sharpen_zfg.h); NULL: our motion pass; zfg_fail: failures in a row, 3 or more: given up (zfg_impl) */
-    double zfg_until, zfg_s, zfg_busy_t;          /* then: when it is started again and the wait in use (s); since when its next context has been busy (s, 0: not) */
+    double zfg_until, zfg_s;                      /* then: when it is started again and the wait in use (s) */
     struct slot zmid[MIDS];                       /* ZeroFG's picture at its own size, before FS_ZCAS sharpens it into the output slot */
     int zmid_new[MIDS];                           /* zmid made since its last draw: one glFinish before FS_ZCAS reads it (sharpen_fg.c) */
     int zrd[MIDS];                                /* the end of GL's last read of each zmid / gmid (a sync fd; -1: over), which ZeroFG's next picture in it waits for */
@@ -138,6 +138,7 @@ int sh_slot_make(struct sharpen *s, struct slot *o, int w, int h); /* a dmabuf o
 void sh_slot_free(struct sharpen *s, struct slot *o);
 void sh_slot_trim(struct sharpen *s, int i);                       /* free output slot i gives its buffer back (sharpen_trimmed tells the window) */
 void sh_gpu_end(struct sharpen *s);                                /* waited for, or (s->async) a native fence in s->fence */
+int sh_gpu_done(struct sharpen *s, int ms);
 double sh_now(void);                                               /* CLOCK_MONOTONIC, s */
 void sh_up_pass(struct sharpen *s, GLenum tgt, GLuint tex, int sw, int sh, struct slot *o, int ow, int oh, float sharp);  /* sharpen_fg.c: SGSR 1 from a texture into o */
 void sh_draw(void);                                                /* the fullscreen triangle */
