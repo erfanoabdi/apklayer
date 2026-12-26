@@ -113,7 +113,7 @@ public final class AppHost implements Runnable {
             public void configure(int w, int h, int scalePct, int dpi, int navPx, int outputW, int outputH, int imePx, boolean mobileStyle) {
                 outputPxW = outputW;
                 outputPxH = outputH;
-                mobile = mobileStyle;
+                mobile = HostImeWindow.phone = mobileStyle;
                 hostResize(w, h, scalePct, dpi, navPx);
                 // the host's on-screen keyboard (the phones' Maliit): the IME's insets, apart from the bar; softInputMode does the rest
                 if (imePx != imeShown) System.out.println("[apklayer] host keyboard " + (imeShown = imePx) + " px");
@@ -639,7 +639,7 @@ public final class AppHost implements Runnable {
         logicalDpi = dpi;
         System.out.println("[apklayer] configure " + w + "x" + h + " @" + scalePct + "% -> " + wdp
                 + "x" + hdp + "dp @" + dpi + "dpi (" + pw + "x" + ph + " px), navigation bar " + navPx + " px");
-        org.robolectric.shadows.NavigationBarInset.set(navPx);
+        org.robolectric.shadows.NavigationBarInset.set(HostImeWindow.navBar = navPx);
         NativeWindowResize.resizing(new ArrayList<>(stack));
         // before the app sees the new shape: a Camera1 app opens or sets its display orientation from onConfigurationChanged or the view's size
         HostCameraShadows.windowShape(h > w);

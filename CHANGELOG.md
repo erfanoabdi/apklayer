@@ -1,3 +1,6 @@
+## 2026-12-26: an Android keyboard on a phone
+On the Droidian phone an enabled Android IME (hello.system's) was covered twice: the phone's own keyboard opened over it, and it sat under the navigation bar; Back took the inset away but left it drawn. In mobile style the field is no longer handed to the host's text input, the keyboard's window goes above the bar, and a hidden input-method window is hidden (InputMethodService leaves that to system_server; a GONE relayout brings no surface). Checked with real touches: show, type, Back, again, Back twice.
+
 ## 2026-12-26: Back closes the phone's keyboard first
 With the on-screen keyboard up, the navigation bar's Back went to the app (hello.input's only activity ended). The shell now takes the keyboard down and stops there, as Android does: Maliit's reported area, else `sm.puri.OSK0` `Visible` (phosh-osk-stub, Squeekboard). Checked on the Droidian phone with real touches (uinput) and grim; Lomiri and Lipstick not run.
 

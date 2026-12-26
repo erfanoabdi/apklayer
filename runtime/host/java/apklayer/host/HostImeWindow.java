@@ -25,7 +25,7 @@ import org.robolectric.shadows.NavigationBarInset;
 public final class HostImeWindow {
     private HostImeWindow() {}
 
-    private static final String STACK = "apklayer.stack", WIDTH = "apklayer.w", HEIGHT = "apklayer.h", DPI = "apklayer.dpi", APP = "apklayer.app";
+    private static final String STACK = "apklayer.stack", WIDTH = "apklayer.w", HEIGHT = "apklayer.h", DPI = "apklayer.dpi", NAV = "apklayer.nav", APP = "apklayer.app";
     private static final int SHOWN = 1, TOUCH = 2, HIDE = 3;
 
     // ---- the app's half ----
@@ -35,6 +35,9 @@ public final class HostImeWindow {
     private static boolean touching;  // the gesture under way began on the keyboard
 
     static int height() { return height; }
+
+    static boolean phone;  // mobile window style (the shell's CONFIGURE)
+    static int navBar;     // its navigation bar over the screen's bottom (px): the keyboard sits above it
 
     /** What the field sends along: where the keyboard draws and how to answer. Main thread. */
     static void offer(EditorInfo info) {
@@ -46,6 +49,7 @@ public final class HostImeWindow {
         info.extras.putInt(WIDTH, screen.widthPixels);
         info.extras.putInt(HEIGHT, screen.heightPixels);
         info.extras.putInt(DPI, screen.densityDpi);
+        info.extras.putInt(NAV, navBar);
         info.extras.putParcelable(APP, app);
         info.imeOptions |= EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI;  // desktop windows are landscape: not the whole screen
     }
@@ -108,6 +112,7 @@ public final class HostImeWindow {
 
     private static InputMethodService service;
     private static Messenger client;
+    private static int below;  // the app's navigation bar, under the keyboard
 
     /** The keyboard is about to start input on a field (ShadowHostInputMethodService). Main thread. */
     static void target(InputMethodService ime, EditorInfo info) {
@@ -117,6 +122,7 @@ public final class HostImeWindow {
         Messenger next = extras.getParcelable(APP, Messenger.class);
         if (client != null && !client.getBinder().equals(next.getBinder())) tell(0);  // another app's field now: the one before has no keyboard
         client = next;
+        below = extras.getInt(NAV);
         org.robolectric.shadows.VirtualDisplays.STACKS.put(android.view.Display.DEFAULT_DISPLAY, extras.getInt(STACK));
         int dpi = extras.getInt(DPI);
         HostConfiguration.resize("w" + extras.getInt(WIDTH) * 160 / dpi + "dp-h" + extras.getInt(HEIGHT) * 160 / dpi + "dp-" + dpi + "dpi", List.of());
@@ -128,7 +134,16 @@ public final class HostImeWindow {
     static void shown(boolean up) {
         if (client == null) return;
         View decor = service.getWindow().getWindow().getDecorView();
-        if (!up) { tell(0); return; }
+        if (!up) {
+            service.getWindow().hide();  // InputMethodService leaves its window up: taking it off the screen is system_server's part
+            tell(0);
+            return;
+        }
+        android.view.WindowManager.LayoutParams at = service.getWindow().getWindow().getAttributes();
+        if (at.y != below) {
+            at.y = below;  // from the bottom (the window's gravity): the app composes its navigation bar there
+            service.getWindow().getWindow().setAttributes(at);
+        }
         decor.removeOnLayoutChangeListener(measured);
         decor.addOnLayoutChangeListener(measured);
         measure(decor);
@@ -140,7 +155,7 @@ public final class HostImeWindow {
         if (!decor.isShown() || decor.getHeight() == 0) return;
         InputMethodService.Insets insets = new InputMethodService.Insets();
         service.onComputeInsets(insets);
-        tell(decor.getHeight() - insets.contentTopInsets);
+        tell(decor.getHeight() - insets.contentTopInsets + below);
     }
 
     private static void tell(int px) {
