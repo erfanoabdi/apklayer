@@ -35,6 +35,7 @@
 #include "df_cam.h"
 #include "df_cut.h"
 #include "df_dense.h"
+#include "df_dense_rg.h"
 #include "df_down.h"
 #include "df_final.h"
 #include "df_final_phase.h"
@@ -369,6 +370,8 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
   // guided by colour (256) and the sharp colour in four taps (1024, real_sharp4 in df_final.comp), and
   // the HUD hold also keeps a HUD out of the moving world beside it (2048, on_hud there). Without halo_fill_ no halo disguise (512).
   int ProductOpts() const { return !product_ ? 0 : (final_light_ ? (kProductOpts & ~256) | 1024 | 2048 : kProductOpts) & ~(halo_fill_ ? 0 : 512); }
+  // apklayer patch: nothing reads the guide luma beside the flow (the colour-guided read, the halo disguise): the flow textures hold the flow alone
+  bool FlowAlone() const { return product_ && (ProductOpts() & (256 | 512)) == 0; }
   // The final pass's form: the texture form, the sharp colour, the compact words, the output written here and the cleanup only around doubts.
   int FinalOpts() const { return 1 | 2 | 1024 | 2048 | (starts_ ? 64 : 0) | (product_ ? 4096 | 8192 : 0)
                                  | (final_candidates_ ? 128 : 0) | (final_candidates_ == 1 ? 256 : 0); }  // apklayer patch: final_candidates_
@@ -456,8 +459,8 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     }
     const Level& finest = levels_[finest_];
     for (OwnedImage& image : flow_image_) {
-      // RGBA16F: rg the flow, b its Real's luma at the texel (the guide of the colour-guided read), a free.
-      const Status status = image.Create(vulkan_, dispatch_, finest.w, finest.h, VK_FORMAT_R16G16B16A16_SFLOAT, work);
+      // RGBA16F: rg the flow, b its Real's luma at the texel (the guide of the colour-guided read), a free. apklayer patch: RG16F without a guide (FlowAlone).
+      const Status status = image.Create(vulkan_, dispatch_, finest.w, finest.h, FlowAlone() ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT, work);
       if (status != Status::kSuccess) return status;
     }
     Status status = Status::kSuccess;
@@ -623,6 +626,8 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
     // Known when a pipeline is built: the direction (the eight-patch search and the densification, one pipeline each), the final pass's form (the texture form, the sharp colour, the compact words, the output written here
     // and the cleanup only around doubts), the densification's weight exponent, the listed cleanup.
     const int final_opts = FinalOpts();
+    const uint32_t* dense_code = FlowAlone() ? zerofg_df_dense_rg_spv : zerofg_df_dense_spv;
+    const size_t dense_bytes = FlowAlone() ? sizeof(zerofg_df_dense_rg_spv) : sizeof(zerofg_df_dense_spv);
     const bool ok =
         MakePass(&passes_[uint32_t(Stage::kCrop)], zerofg_rc3_crop_spv, sizeof(zerofg_rc3_crop_spv), {kSampler, kImage}, 24, 2 * frame_contexts_) &&
         MakePass(&passes_[uint32_t(Stage::kDown)], zerofg_df_down_spv, sizeof(zerofg_df_down_spv), DfBindings(false), 64, sets * frame_contexts_) &&
@@ -632,8 +637,8 @@ class DfContext final : public AlgorithmContext, public DenseFlowSource {
         (!use_quad_ || MakePass(&passes_[uint32_t(Stage::kPatch1)], patch_code, patch_bytes, DfBindings(false, true), 64, sets, 1)) &&
         // apklayer patch: the densification's weight exponent 8 (upstream 1, DIS's average): where an object's patches and the background's
         // overlap a pixel, the one that matches it wins instead of a blend of both motions (edges of moving objects; df_dense.comp)
-        MakePass(&passes_[uint32_t(Stage::kDense)], zerofg_df_dense_spv, sizeof(zerofg_df_dense_spv), DfBindings(false), 64, sets, 0, 8) &&
-        MakePass(&passes_[uint32_t(Stage::kDense1)], zerofg_df_dense_spv, sizeof(zerofg_df_dense_spv), DfBindings(false), 64, sets, 1, 8) &&
+        MakePass(&passes_[uint32_t(Stage::kDense)], dense_code, dense_bytes, DfBindings(false), 64, sets, 0, 8) &&
+        MakePass(&passes_[uint32_t(Stage::kDense1)], dense_code, dense_bytes, DfBindings(false), 64, sets, 1, 8) &&
         MakePass(&passes_[uint32_t(Stage::kFinal)], zerofg_df_final_spv, sizeof(zerofg_df_final_spv), DfBindings(true, true), 64, frame_contexts_, 0, final_opts) &&
         MakePass(&passes_[uint32_t(Stage::kClean)], zerofg_df_clean_t_spv, sizeof(zerofg_df_clean_t_spv), DfBindings(true, true), 64, frame_contexts_, 0, 1) &&
         MakePass(&passes_[uint32_t(Stage::kCList)], zerofg_df_clist_spv, sizeof(zerofg_df_clist_spv), DfBindings(false, true), 64, 1) &&

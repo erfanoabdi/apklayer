@@ -27,8 +27,13 @@ layout(binding = 13) uniform sampler2D realA;
 layout(binding = 14) uniform sampler2D realB;
 layout(binding = 15) uniform sampler2D flowT0;
 layout(binding = 16) uniform sampler2D flowT1;
+#ifdef DF_FLOW_RG  // apklayer patch: the flow alone, half the bytes of every read, where nothing reads the guide (no 256 and no 512 in DF_PRODUCT_OPTS)
+layout(binding = 17, rg16f) uniform writeonly image2D flowO0;
+layout(binding = 18, rg16f) uniform writeonly image2D flowO1;
+#else
 layout(binding = 17, rgba16f) uniform writeonly image2D flowO0;   // rg: the flow; b: its own Real's luma at that texel (the guide of full_flow_g)
 layout(binding = 18, rgba16f) uniform writeonly image2D flowO1;
+#endif
 
 // The mobile patch search (df_patch_t): per level, I0's luma and its central differences packed (T, gx, gy) in an RGBA16F texture per Real
 // (df_grad writes them through the storage views), so a patch pixel costs one fetch instead of five.
@@ -73,6 +78,7 @@ layout(constant_id = 1) const int DF_OPTS = 0;
 // RZ+ (2026-11-20): 32 the camera's shift as a start of the patch search (df_cam.comp), 64 the HUD hold (df_final.comp), 128 the cut
 // over the lit points (df_cut.comp).
 layout(constant_id = 2) const int DF_PRODUCT_OPTS = 0;
+#define DF_LIGHT ((DF_PRODUCT_OPTS & 1024) != 0)  // apklayer patch: integrated GPUs (CreateInfo::final_light): the cheaper forms
 // RZ+: the camera search's reach on the coarsest level, in its pixels (+-12 on a ~40 px wide level is about +-380 px at 1280).
 #define DF_CAM_R 12
 // RZ+ HUD hold: a pixel within DF_HUD_BAR in place, with texture, for DF_HUD_PAIRS pairs in a row is the screen.
@@ -267,6 +273,11 @@ vec3 grad_at(bool b_side, int x, int y) {
 // The finest flow and, beside it, the luma of the flow's own Real at that texel (the level the flow is solved on): the guide full_flow_g reads
 // with the flow in the same gathers, written here for free.
 void store_flow_t(int d, int x, int y, vec2 f) {
+#ifdef DF_FLOW_RG
+  if (d != 0) imageStore(flowO1, ivec2(x, y), vec4(f, 0.0, 0.0));
+  else imageStore(flowO0, ivec2(x, y), vec4(f, 0.0, 0.0));
+#else
   if (d != 0) imageStore(flowO1, ivec2(x, y), vec4(f, tex_at(true, x, y), 0.0));
   else imageStore(flowO0, ivec2(x, y), vec4(f, tex_at(false, x, y), 0.0));
+#endif
 }
