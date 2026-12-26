@@ -2182,6 +2182,12 @@ public final class Translator {
          */
         void emitPrologue() {
             zeroInitRegisterSlots();
+            if ("<clinit>".equals(method.name()) && method.isStatic() && !mw.owner.staticClassValues.isEmpty()) {
+                for (String[] literal : mw.owner.staticClassValues) {
+                    emitClassLiteral(out, literal[1]);
+                    out.fieldOp(CodeWriter.PUTSTATIC, ownerName, literal[0], "Ljava/lang/Class;");
+                }
+            }
             int firstParamReg = code.registersSize() - code.insSize();
             int slot = 0;
             int reg = firstParamReg;
@@ -4778,6 +4784,17 @@ public final class Translator {
     /** The wrapper class whose TYPE field holds the primitive `desc`'s Class
      *  (javac's spelling of int.class etc.), or null when `desc` is not a
      *  primitive descriptor. V is included: void.class is Void.TYPE. */
+    /** Push the Class object for a DEX type descriptor (primitive descriptors
+     *  use the wrapper's TYPE field, as const-class must). */
+    static void emitClassLiteral(CodeWriter out, String desc) {
+        String wrapper = primitiveWrapper(desc);
+        if (wrapper != null) {
+            out.fieldOp(CodeWriter.GETSTATIC, wrapper, "TYPE", "Ljava/lang/Class;");
+        } else {
+            out.ldcClass(DexFile.internalName(desc));
+        }
+    }
+
     static String primitiveWrapper(String desc) {
         if (desc == null || desc.length() != 1) return null;
         switch (desc.charAt(0)) {
