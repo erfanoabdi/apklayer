@@ -95,6 +95,7 @@ final class HostInput {
 
     /** Motion into the app: a window whose activity takes an InputQueue (NativeActivity) gets it through its ViewRootImpl's pipeline, whose native stage feeds that queue; UiAutomation goes to the views. */
     private void deliverMotion(InputEvent event) {
+        if (event instanceof MotionEvent e && (event = HostDrag.motion(e)) == null) return;
         List<View> views = org.robolectric.util.ReflectionHelpers.getField(android.view.WindowManagerGlobal.getInstance(), "mViews");
         View root = HostWindows.topWindow(views, -1, -1);
         android.view.ViewRootImpl impl = root == null ? null : root.getViewRootImpl();

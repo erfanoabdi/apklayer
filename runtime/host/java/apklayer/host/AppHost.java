@@ -213,8 +213,10 @@ public final class AppHost implements Runnable {
         text.shell = shell;
         text.clipboard.shell = shell;
         text.followShowRequests();
+        if (shell != null) HostDrag.toDesktop = text.clipboard::dragOut;
         app.getSystemService(android.content.ClipboardManager.class).addPrimaryClipChangedListener(text::onAppClipboardChanged);
         HostKeyStore.install();
+        HostDrag.install();
         AppEnvironment.installSystemPackage(app);
         // the manifest providers were created before Application.onCreate (ShadowHostInstrumentation)
         if (System.getProperty("apklayer.webviewprovider") != null) { // Android's RuntimeInit installs a handler that logs and kills the process; Chromium's JniAndroid calls it
@@ -357,6 +359,7 @@ public final class AppHost implements Runnable {
         for (String tag; shell != null && (tag = shell.pollLayout()) != null; took = true) HostInputMethods.layout(tag);
         for (String clip; shell != null && (clip = shell.pollClipboard()) != null; took = true) text.clipboardIn(clip);
         for (ShellClient.ClipRich rich; shell != null && (rich = shell.pollClipboardRich()) != null; took = true) text.clipboard.in(rich);
+        for (ShellClient.Hover h; shell != null && (h = shell.pollHover()) != null; took = true) HostDrop.hover(h);  // before the drop, as sent
         for (ShellClient.Drop d; shell != null && (d = shell.pollDrop()) != null; took = true) HostDrop.drop(text.clipboard.read(d.clip(), true), d.x(), d.y());
         for (; !script.isEmpty() && script.firstKey() <= elapsed; took = true) scriptRunner.runStep(script.pollFirstEntry().getValue());
 

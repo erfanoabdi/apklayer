@@ -25,7 +25,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Wanted: stop an instance when no app is running (#25; would end background notifications).
 - Droidian: with the screen off, the power saver freezes apklayer, so setup or an app install stalls until it wakes.
 - Droidian: no real sensors when sensorfwd does not answer (seen beside Waydroid's sensor service); apklayer uses the fake ones.
-- Drag and drop: no hover feedback, no app to desktop.
+- Drag and drop: inside an app only the source window; no icon on a drag to the desktop.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
 - Flaky tests: credentials, spare-race, native-surface.
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
@@ -58,11 +58,10 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - 3DMark through its UI; frame generation in a real game, over 60 Hz, on GNOME and wlroots, on AMD and Intel.
 - Scaled single layer; fp16 filter speed on a phone.
 - videoview: assert which GPU ran.
-- NewPipe fullscreen player.
 - X23 recheck (codec list too); Lipstick with the new vsync source.
 - MacBook: 25 stale dbus sessions (owner's).
-- Input: real wheel, stylus, mouse capture; RTL and layouts; text-input-v3 on GNOME, KWin, Phosh.
-- Packaging: double-click APK, Flatpak portal, deb via pkexec, NVIDIA sandbox, a day with the sandbox, JDK 25 speed on phones, system-app reinstall.
+- Input: real stylus; RTL and layouts; text-input-v3 and mouse capture on KWin, Phosh.
+- Packaging: Flatpak portal, deb via pkexec, NVIDIA sandbox, a day with the sandbox, JDK 25 speed on phones, system-app reinstall.
 - Hardware: NFC, Bluetooth pairing, USB serial, push.
 - Phones: Sailfish (keyboard, Bluetooth, location, tests), UT (rotation, dialogs), Halium HALs, notifications.
 - By a person: file chooser, pkexec, Google sign-in, audio by ear, keyboard look, window raise on KWin.

@@ -20,9 +20,15 @@ public class Main extends Activity {
         zone.setText("drop here");
         zone.setOnDragListener((v, e) -> {
             if (e.getAction() == DragEvent.ACTION_DRAG_STARTED) System.out.println("[hello-drop] started " + e.getClipDescription());
+            if (e.getAction() == DragEvent.ACTION_DRAG_LOCATION) System.out.println("[hello-drop] location " + (int) e.getX() + "," + (int) e.getY());
             if (e.getAction() == DragEvent.ACTION_DROP) log(e.getClipData());
+            if (e.getAction() == DragEvent.ACTION_DRAG_ENDED) System.out.println("[hello-drop] ended taken=" + e.getResult());
             return true;
         });
+        zone.setOnLongClickListener(v -> v.startDragAndDrop(android.content.ClipData.newPlainText("l", "local drag"), new android.view.View.DragShadowBuilder(v) {  // a magenta square, for the screenshot check
+            @Override public void onProvideShadowMetrics(android.graphics.Point size, android.graphics.Point touch) { size.set(48, 48); touch.set(24, 24); }
+            @Override public void onDrawShadow(android.graphics.Canvas canvas) { canvas.drawColor(android.graphics.Color.MAGENTA); }
+        }, "local", android.view.View.DRAG_FLAG_GLOBAL));
         EditText edit = new EditText(this);
         edit.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}

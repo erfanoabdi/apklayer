@@ -215,7 +215,11 @@ int main(int argc, char** argv) {
     if (cmd == "reconvert" && n == 2) return reconvert(layout, inst, args[1]);
     if (cmd == "run" && n == 2) {
         std::string target = args[1];
-        if (exists(target)) target = installApp(layout, inst, {target});
+        if (exists(target)) {
+            dieNotifies = !isatty(2);
+            target = installApp(layout, inst, {target});
+            dieNotifies = false;
+        }
         return runApp(layout, inst, target, RunMode::App);
     }
     if (opens) return openCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));

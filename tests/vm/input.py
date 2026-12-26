@@ -170,7 +170,10 @@ try:
                     owner.stdin.close()
                 elif 'script: hover:3,0' in line:
                     keys('combo:ctrl+30', 'combo:ctrl+47')  # select all, real paste
+                    x, y = locate(420)
+                    keys(f'abs:{x},{y}', 'wheel:1')  # one notch up over the empty layout
                 elif 'script: hover:4,0' in line:
+                    assert any(re.search(r'\[hello-input\] wheel v=-?1\.0 ', line) for line in seen), 'the real wheel notch did not reach the app'  # the sign is the desktop's natural-scroll setting
                     assert '[hello-input] text=host-copy' in '\n'.join(seen), 'host selection did not reach field'
                     checks.add('host-clipboard')
                     x, y = locate(168)

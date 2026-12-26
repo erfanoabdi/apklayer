@@ -21,6 +21,42 @@ Frame generation
 - 2026-12-25 (#24): no on-screen keyboard in apklayer-manager on Ubuntu Touch: Slint asks through text-input-v3 only. The text fields now drive Maliit (manager/src/osk.cpp); a keyboard swiped away takes the focus with it, so a tap brings it back. Checked on haydn (UT 24.04): search and New instance, typing, Backspace, swipe away and tap again. Also there: F-Droid search types with suggestions, and after a maliit-server restart the running shell connects again. The first tap on F-Droid's search box showed no keyboard 2 times in 3: a Compose field asks as it takes focus, before HostTextBridge had seen it, and the request was dropped. The request now waits its turn and picks up the field first: 3 of 3 fresh starts, and `tests/run input` passes.
 - 2026-12-25 (#24): Lomiri/Lipstick keyboard: the shell connected to Maliit once; after maliit-server restarted (or was not up at the first try) it stayed without a keyboard until the shell ended. It reconnects at the next focus or show (bridge/shell/maliit.c; checked against a fake server restarted under the real code, not yet on a phone).
 - 2026-12-25: setup hung for ever on a Droidian phone whose sensorfwd does not answer: the sensors HAL exited, was given up on, and SensorService (the stack's readiness) waited for it. A backend that exits 1 is now restarted as the fake one (cli/stack.cpp; checked on UTM with sensorfw, not on that phone).
+## 2026-12-25: two test failures that were the tests'
+- `exit-deadline spare` failed under load when another, healthy spare was ready and taken; it now only refuses the signalled one.
+- `input-desktop`'s wheel notch moved to its own script step, away from the typing it delayed.
+- The drag shadow's builder is held weakly. UTM: two loaded runs of input, activities, input-desktop, dnd-wayland, view, webview, permissions pass.
+
+## 2026-12-25: the drag shadow is drawn
+- ShadowHostDragShadowBuilder keeps the app's newest builder; HostDrag draws it on the window's overlay under the pointer. UTM: `dnd-wayland` checks the pixels in a screenshot mid-drag.
+
+## 2026-12-25: an app's drag goes on to the desktop
+- A `DRAG_FLAG_GLOBAL` drag with data that leaves the window with the button held becomes a `wl_data_device` drag (MSG_DRAG_OUT 61, the clipboard's export for files, HTML, images). The app gets DRAG_ENDED(false) at the hand-off. UTM GNOME: real long press and drag from hello.drop onto a GTK window; `dnd-wayland`, `clipboard-rich`, `input` pass; `input-desktop` failed once in that batch on typing order and passed alone.
+
+## 2026-12-25: drag and drop inside an app
+- `View.startDragAndDrop` returned true and nothing followed: Robolectric's window session only records the data. HostDrag wraps the session and turns the holding pointer into DragEvents (the app's touch is cancelled). No shadow is drawn, one window. UTM: `dnd-wayland` with a new long-press drag passes.
+- `activities` run beside five groups fails on "the launch took the ending spare", with and without this change and the day's cache change; alone it passed 3 of 3.
+
+## 2026-12-25: a refused APK opened from the desktop says why
+- `run <file>` without a terminal sends the refusal as a notification (gdbus); the five PackageManager refusals go through `die` with their exit codes. UTM: an unsigned APK posts it; group `installer` passes.
+
+## 2026-12-25: a real mouse wheel reaches the app
+- `uinput-keys wheel:` sent nothing: its first handler wrote to the keyboard device. Fixed (it also sends the high-resolution axis), and the tool is rebuilt when its source is newer. `input-desktop` now scrolls one real notch on GNOME (natural scrolling there, so the app sees -1); passes.
+
+## 2026-12-25: killed installs left their staging folders
+- `apps/.install.*` stayed when the installing process was killed (82 folders, 1.9 GB on the UTM VM). The next install removes those untouched for a day. UTM: old ones gone, today's kept; group `installer` passes.
+
+## 2026-12-25: opening an APK file on GNOME
+- Source install (`run %f`): `gio open` on a signed APK installs and shows the app; an unsigned one is refused with the reason only in the journal. With the manager, the file opens its install dialog.
+
+## 2026-12-25: NewPipe's fullscreen player checked
+- UTM, `tests/vm/newpipe-fullscreen.sh`, silent: the fullscreen button fills the 1280x1024 window (SurfaceView [0,0][1280,1024]). The picture is squashed to 5:4: the SD stream is 720x576 with 64:45 pixels (16:9) and NewPipe 0.29.3 sizes the view from width/height alone (VideoPlayerUi.onVideoSizeChanged), as it would on a phone.
+
+## 2026-12-25: GNOME input checks
+- UTM: `input`, `input-lang`, `input-desktop` (real typing, IBus preedit: text-input-v3) and `keymap-mouse` (a real uinput mouse locked by Mutter) pass.
+
+## 2026-12-25: apps see a desktop drag while it hovers
+- The shell sends MSG_DRAG 132 while a drag is over a window; views get DRAG_STARTED, LOCATION (ENTERED/EXITED) and ENDED. The data is read only on drop, so the hover's description is the offer's one type (a file drag says `text/uri-list`), and the drop then runs as its own sequence, as before. UTM GNOME: `dnd-wayland` passes with a new hover check; X11 (`dnd`) not run.
+
 ## 2026-12-25: not reproduced on UTM
 - `APKLAYER_AOT=off` (the Droidian libjvm crash): hello.input started 3 of 3 times, no fatal error.
 - Groups credentials, spare-race, native-surface: 5 passes each, 2 of them beside five other groups. Still listed as flaky; none seen failing.

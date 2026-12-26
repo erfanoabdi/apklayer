@@ -58,6 +58,7 @@ def drag(box, down, expect):
     instance.keys('drag:250,%d,750,%d' % (y0, 40 + int(960 * down)))
     until('the drag entering the app', lambda: log().count('dnd enter') > enters, 5)
     until('the app logging ' + expect, lambda: any(expect in l for l in seen[mark:]), 10)
+    return seen[mark:]
 
 
 try:
@@ -81,7 +82,9 @@ try:
     time.sleep(1)
     instance.keys('abs:500,500', 'click', 'combo:super+%d' % KEY_LEFT)  # a click on the source (centred, above the app) focuses it: the left half
     time.sleep(1.5)  # the tiling animation and the apps' resize
-    drag(0, 0.25, 'item 0 text=dragged text')
+    lines = drag(0, 0.25, 'item 0 text=dragged text')
+    assert sum('[hello-drop] location' in l for l in lines) > 1, 'no hover: the drop itself gives one location: %r' % lines
+    print('PASS desktop drag hovering -> DragEvent locations before the drop', flush=True)
     print('PASS desktop text -> OnDragListener', flush=True)
     drag(1, 0.25, 'len=70000 sha=' + hashlib.sha1(data.read_bytes()).hexdigest())
     print('PASS desktop file -> content Uri with the same bytes', flush=True)
@@ -90,6 +93,25 @@ try:
     print('PASS desktop PNG -> content Uri with the same bytes', flush=True)
     drag(0, 0.75, '[hello-drop] edit=dragged text')
     print('PASS desktop text -> EditText (no listener)', flush=True)
+    mark = len(seen)  # a drag the app starts itself (long press, View.startDragAndDrop), dropped a little further on
+    instance.inject('hello.drop', 'press:60,60')
+    time.sleep(1)
+    instance.inject('hello.drop', 'move:140,120')
+    time.sleep(1)
+    held = tmp / 'held.png'
+    subprocess.run(['bin/apklayer', 'screenshot', 'hello.drop', str(held)], env=ENV, check=True, capture_output=True)
+    from PIL import Image
+    rgb = Image.open(held).convert('RGB').tobytes()
+    magenta = sum(r > 150 and g < 90 and b > 150 for r, g, b in zip(rgb[0::3], rgb[1::3], rgb[2::3]))
+    assert magenta > 1000, 'no drag shadow on the window: %d magenta pixels' % magenta
+    print('PASS the drag shadow is drawn while dragging (%d px)' % magenta, flush=True)
+    instance.inject('hello.drop', 'release:140,120')
+    until('the app\'s own drag dropped and ended', lambda: any('item 0 text=local drag' in l for l in seen[mark:]) and any('ended taken=true' in l for l in seen[mark:]), 10)
+    print('PASS startDragAndDrop inside the app -> drop on its OnDragListener', flush=True)
+    # the app's global drag, long-pressed with the real pointer (the app: right half) and released on the source window (its text box: top left)
+    instance.keys('abs:750,250', 'down', 'sleep:1000', 'abs:700,250', 'abs:520,240', 'abs:300,220', 'abs:250,200', 'sleep:500', 'up')
+    until('the desktop window receiving the app\'s drag', lambda: 'source got local drag' in src_out, 10)
+    print('PASS app drag (DRAG_FLAG_GLOBAL) -> dropped on a desktop window', flush=True)
 finally:
     instance.stop()
     for p in reversed(procs):

@@ -132,6 +132,11 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
     if (!exists(l.hostClasses()) || !exists(l.dex2jvmJar()))
         die("not built: no " + l.hostClasses() + " (docs/INSTALL.md: meson setup, ninja, meson install)");
     makeDirs(l.appsDir);
+    // staging of installs that were killed (atexit below covers a failure only): untouched for a day, none of them runs any more
+    for (const std::string& entry : listDir(l.appsDir)) {
+        struct stat st{};
+        if (entry.rfind(".install.", 0) == 0 && stat(join(l.appsDir, entry).c_str(), &st) == 0 && time(nullptr) - st.st_mtime >= 86400) removeTree(join(l.appsDir, entry));
+    }
     char pattern[4096];
     snprintf(pattern, sizeof pattern, "%s/.install.XXXXXX", l.appsDir.c_str());
     if (!mkdtemp(pattern)) die("cannot create a temporary directory in " + l.appsDir);
@@ -239,29 +244,24 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
     std::string old = join(dir, "info.properties");
     // an update as Android allows it (INSTALL_FAILED_UPDATE_INCOMPATIBLE, INSTALL_FAILED_VERSION_DOWNGRADE): the same signer, no lower version unless asked
     if (property(info, "signer").empty()) {  // PackageManagerService refuses an APK without a readable signing certificate
-        std::cerr << "apklayer: INSTALL_PARSE_FAILED_NO_CERTIFICATES: " << name << " is not signed" << std::endl;
-        std::exit(kInstallUnsigned);
+        die("INSTALL_PARSE_FAILED_NO_CERTIFICATES: " + name + " is not signed", kInstallUnsigned);
     }
     if (!property(info, "missingLibraries").empty()) {  // PackageManagerService: a required <uses-library> the device does not have
-        std::cerr << "apklayer: INSTALL_FAILED_MISSING_SHARED_LIBRARY: " << pkg << " requires " << property(info, "missingLibraries") << std::endl;
-        std::exit(kInstallMissingLibrary);
+        die("INSTALL_FAILED_MISSING_SHARED_LIBRARY: " + pkg + " requires " + property(info, "missingLibraries"), kInstallMissingLibrary);
     }
     if (!property(info, "signerMismatch").empty()) {
-        std::cerr << "apklayer: INSTALL_FAILED_UPDATE_INCOMPATIBLE: " << pkg << " is installed with another signature" << std::endl;
-        std::exit(kInstallIncompatible);
+        die("INSTALL_FAILED_UPDATE_INCOMPATIBLE: " + pkg + " is installed with another signature", kInstallIncompatible);
     }
     if (exists(old) && !allowDowngrade && atoll(property(info, "versionCode").c_str()) < atoll(property(old, "versionCode").c_str())) {
-        std::cerr << "apklayer: INSTALL_FAILED_VERSION_DOWNGRADE: " << pkg << " " << property(old, "versionCode") << " is installed, this is "
-                  << property(info, "versionCode") << " (install -d allows it)" << std::endl;
-        std::exit(kInstallDowngrade);
+        die("INSTALL_FAILED_VERSION_DOWNGRADE: " + pkg + " " + property(old, "versionCode") + " is installed, this is "
+                  + property(info, "versionCode") + " (install -d allows it)", kInstallDowngrade);
     }
     // the route of its native code (extracted into the staging directory, so a refused app leaves nothing behind)
     std::string route = extractLibs(l, tmp);
     if (route.empty()) {
-        std::cerr << "apklayer: INSTALL_FAILED_NO_MATCHING_ABIS: " << pkg << " has native libraries only for ABIs this machine cannot run (it runs "
-                  << kAbi << (*kBridgeAbi && exists(join(l.androidLibs, kBridgeLib)) ? std::string(", ") + kBridgeAbi : std::string())
-                  << (l.hasArm32() || l.hasArm32Bridge() ? ", armeabi-v7a, armeabi" : "") << ")" << std::endl;
-        std::exit(kInstallNoMatchingAbis);
+        die("INSTALL_FAILED_NO_MATCHING_ABIS: " + pkg + " has native libraries only for ABIs this machine cannot run (it runs "
+                  + kAbi + (*kBridgeAbi && exists(join(l.androidLibs, kBridgeLib)) ? std::string(", ") + kBridgeAbi : std::string())
+                  + (l.hasArm32() || l.hasArm32Bridge() ? ", armeabi-v7a, armeabi" : "") + ")", kInstallNoMatchingAbis);
     }
     makeDirs(dir);
     std::string oldUid = property(old, "uid");

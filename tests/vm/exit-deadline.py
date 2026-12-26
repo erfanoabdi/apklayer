@@ -68,7 +68,8 @@ try:
         run, lines, jvm = launch()
         taken = any('app spare taken' in l for l in lines)
         print('[exit-deadline] spare: the launch right after the spare\'s SIGTERM %s' % ('took it' if taken else 'started cold'), flush=True)
-        assert not taken and jvm != spare[0], 'the launch took the ending spare:\n' + ''.join(lines[-20:])
+        # another spare may be ready by now: only the signalled one is no launch's
+        assert jvm != spare[0], 'the launch took the ending spare %d (taken=%s)\n' % (jvm, taken) + ''.join(l for l in lines if 'spare' in l)
         status, took, log = end(run, jvm, lines)
         refused = [l for l in log.splitlines() if 'spare is not for this launch' in l]
         print('[exit-deadline] spare: %s' % (refused[0].strip() if refused else 'its holder was gone already'), flush=True)
