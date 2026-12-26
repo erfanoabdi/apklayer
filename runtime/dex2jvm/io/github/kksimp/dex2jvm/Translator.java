@@ -241,11 +241,27 @@ public final class Translator {
     static void translate(DexMethod method, ClassFileWriter.MethodWriter mw,
                           DexType.ClassHierarchy hierarchy, InitRepointPlan repoints,
                           SuperInterfacePlan superIfaces, boolean allowOutlining) {
+        boolean stripWas = DynamicAnalysisStrip.arm(allowOutlining);
+        try {
+            translateWithRescue(method, mw, hierarchy, repoints, superIfaces, allowOutlining);
+        } finally {
+            DynamicAnalysisStrip.arm(stripWas);
+        }
+    }
+
+    private static void translateWithRescue(DexMethod method, ClassFileWriter.MethodWriter mw,
+                          DexType.ClassHierarchy hierarchy, InitRepointPlan repoints,
+                          SuperInterfacePlan superIfaces, boolean allowOutlining) {
         DexCode code = method.code();
         if (code == null) return;
         MethodTranslator done = translateOnce(method, code, mw, hierarchy, repoints,
                                               superIfaces, null, null);
         if (!allowOutlining) return;
+
+        if (done.mainWriter.measuredLength() > MethodSplitter.codeLimit()
+                && ConstantSwitchTable.rewrite(method, code, mw)) {
+            return;
+        }
 
         // MethodOutliner first: it is the older, narrower transform, it leaves
         // the method's own control flow untouched, and where it applies it is
@@ -936,6 +952,7 @@ public final class Translator {
 
         void run() {
             decoded = InstructionDecoder.decode(code.insns());
+            decoded = DynamicAnalysisStrip.strip(decoded, dex, code, method);
             catchAllWide = NARROW_TRY && MONITOR_SAFE_TRY && !wideHandlers && !narrowCatchAll
                     && hasMonitorEnter(decoded);
             List<TypeInference.TryBlock> tries = buildTryBlocks();
@@ -992,6 +1009,8 @@ public final class Translator {
                         branchTargets(tries), elisionBarriers(), decoded,
                         MethodSplitter.liveAfterConst(norm, types, tries, locals));
             }
+            liveBefore = MethodSplitter.liveBeforeEach(norm, types, tries, locals);
+            planResultFusion(norm, tries);
 
             if (split != null) { runSplit(norm, tries); return; }
 
@@ -1007,6 +1026,7 @@ public final class Translator {
                 }
             }
 
+            prepareAliases(norm, tries);
             emitPrologue();
             emitBody(norm);
             // A region that runs to the last instruction has no following
@@ -1037,6 +1057,19 @@ public final class Translator {
          * ConstReadingElision is not armed (every ordinary translation).
          */
         Map<Integer, Integer> deadConstReadings;
+
+        /** move-result offset -> following static invoke that consumes it as its only operand. */
+        private final java.util.Map<Integer, Integer> fusedResultInvokes = new java.util.HashMap<>();
+        private final java.util.Set<Integer> skipFusedResultStores = new java.util.HashSet<>();
+        private int carriedResultInvoke = -1;
+        private java.util.BitSet[] liveBefore;
+
+        private boolean aliasEnabled;
+        private final java.util.Map<Long, Long> aliases = new java.util.HashMap<>();
+        private java.util.Map<Long, Integer> aliasBitIndex;
+        private java.util.Set<Integer> aliasLeaders;
+        private java.util.BitSet[] aliasHandlerLive;
+        private java.util.BitSet[] aliasLiveAfterNormal;
 
         /** Offsets where an outline chunk or a split part begins or ends, and
          *  MonitorCover stub sites: locals are read there in ways it.uses does
@@ -2182,6 +2215,12 @@ public final class Translator {
          */
         void emitPrologue() {
             zeroInitRegisterSlots();
+            if ("<clinit>".equals(method.name()) && method.isStatic() && !mw.owner.staticClassValues.isEmpty()) {
+                for (String[] literal : mw.owner.staticClassValues) {
+                    emitClassLiteral(out, literal[1]);
+                    out.fieldOp(CodeWriter.PUTSTATIC, ownerName, literal[0], "Ljava/lang/Class;");
+                }
+            }
             int firstParamReg = code.registersSize() - code.insSize();
             int slot = 0;
             int reg = firstParamReg;
@@ -2244,8 +2283,236 @@ public final class Translator {
 
         // ----------------------------------------------------------- body
 
+        /** Fuse move-result followed immediately by a static call consuming that one primitive operand:
+         *  duplicate the result for its local store and leave one copy on the stack for the call. */
+        private void planResultFusion(List<TypeInference.Insn> norm, List<TypeInference.TryBlock> tries) {
+            fusedResultInvokes.clear();
+            skipFusedResultStores.clear();
+            if (!DynamicAnalysisStrip.armed()) return;
+            java.util.Set<Integer> targets = branchTargets(tries);
+            Map<Long, Integer> slotIndex = null;
+            if (liveBefore != null) {
+                slotIndex = new HashMap<>();
+                List<Locals.Entry> entries = locals.entries();
+                for (int k = 0; k < entries.size(); k++)
+                    slotIndex.put(((long) entries.get(k).register << 8) | (entries.get(k).scalar & 0xff), k);
+            }
+            for (int i = 0; i + 1 < norm.size(); i++) {
+                TypeInference.Insn a = norm.get(i);
+                if (TypeInference.familyOf(a.opcode) != TypeInference.F_MOVE_RESULT) continue;
+                int j = i + 1;
+                boolean blocked = false;
+                while (j < norm.size() && TypeInference.familyOf(norm.get(j).opcode) == TypeInference.F_NOP) {
+                    if (targets.contains(norm.get(j).offset)) blocked = true;
+                    j++;
+                }
+                if (blocked || j >= norm.size()) continue;
+                TypeInference.Insn b = norm.get(j);
+                if (TypeInference.familyOf(b.opcode) != TypeInference.F_INVOKE_STATIC) continue;
+                if (targets.contains(b.offset) || repoints.containsKey(b.offset)) continue;
+                TypeInference.InsnTypes at = types.typesFor(a.offset), bt = types.typesFor(b.offset);
+                if (at == null || bt == null || at.defs.length != 1 || bt.uses.length != 1) continue;
+                TypeInference.Def d = at.defs[0];
+                TypeInference.Use u = bt.uses[0];
+                if (u.register != d.register || u.definitelyNull) continue;
+                int scalar = u.scalar;
+                if (scalar == DexType.OBJ || (d.scalars & scalar) == 0) continue;
+                fusedResultInvokes.put(a.offset, b.offset);
+                if (liveBefore != null && j + 1 < norm.size() && slotIndex != null) {
+                    java.util.BitSet liveAfter = (java.util.BitSet) liveBefore[j + 1].clone();
+                    for (TypeInference.TryBlock t : tries) {
+                        if (b.offset < t.startOffset || b.offset >= t.endOffset) continue;
+                        for (TypeInference.Catch c : t.catches) {
+                            int h = -1;
+                            for (int k = 0; k < norm.size(); k++) if (norm.get(k).offset == c.handlerOffset) { h = k; break; }
+                            if (h >= 0) liveAfter.or(liveBefore[h]);
+                        }
+                    }
+                    boolean dead = true;
+                    int[] bits = sameCategory(DexType.scalarBits(d.scalars), d.wide);
+                    if (bits.length == 0) dead = false;
+                    for (int bit : bits) {
+                        Integer idx = slotIndex.get(((long) d.register << 8) | (bit & 0xff));
+                        if (idx == null || liveAfter.get(idx)) { dead = false; break; }
+                    }
+                    if (dead) skipFusedResultStores.add(a.offset);
+                }
+            }
+        }
+
+        private static long aliasKey(int register, int scalar) {
+            return ((long) register << 8) | (scalar & 0xff);
+        }
+
+        private void prepareAliases(List<TypeInference.Insn> norm, List<TypeInference.TryBlock> tries) {
+            aliasEnabled = false;
+            aliases.clear();
+            if (!DynamicAnalysisStrip.armed() || liveBefore == null || liveBefore.length != norm.size()
+                    || outline != null || split != null) return;
+            aliasEnabled = true;
+            aliasLeaders = branchTargets(tries);
+            List<Locals.Entry> entries = locals.entries();
+            aliasBitIndex = new HashMap<>();
+            for (int i = 0; i < entries.size(); i++)
+                aliasBitIndex.put(aliasKey(entries.get(i).register, entries.get(i).scalar), i);
+            int[] off = new int[norm.size()];
+            Map<Integer, Integer> offIndex = new HashMap<>();
+            for (int i = 0; i < norm.size(); i++) { off[i] = norm.get(i).offset; offIndex.put(off[i], i); }
+            int bits = entries.size();
+            aliasLiveAfterNormal = new java.util.BitSet[norm.size()];
+            for (int i = 0; i < norm.size(); i++) {
+                java.util.BitSet b = null;
+                for (int succ : normalSuccessors(norm.get(i))) {
+                    Integer si = offIndex.get(succ);
+                    if (si == null && succ >= 0) {
+                        int lo = 0, hi = off.length;
+                        while (lo < hi) { int mid = (lo + hi) >>> 1; if (off[mid] < succ) lo = mid + 1; else hi = mid; }
+                        if (lo < off.length) si = lo;
+                    }
+                    if (si != null && liveBefore[si] != null) {
+                        if (b == null) b = new java.util.BitSet(bits);
+                        b.or(liveBefore[si]);
+                    }
+                }
+                aliasLiveAfterNormal[i] = b;
+            }
+            aliasHandlerLive = new java.util.BitSet[norm.size()];
+            for (TypeInference.TryBlock t : tries) {
+                int lo = 0, hi = off.length;
+                while (lo < hi) { int mid = (lo + hi) >>> 1; if (off[mid] < t.startOffset) lo = mid + 1; else hi = mid; }
+                int start = lo;
+                lo = start; hi = off.length;
+                while (lo < hi) { int mid = (lo + hi) >>> 1; if (off[mid] < t.endOffset) lo = mid + 1; else hi = mid; }
+                int end = lo;
+                for (TypeInference.Catch c : t.catches) {
+                    Integer h = offIndex.get(c.handlerOffset);
+                    if (h == null || liveBefore[h] == null) continue;
+                    for (int k = start; k < end; k++) {
+                        if (aliasHandlerLive[k] == null) aliasHandlerLive[k] = new java.util.BitSet(bits);
+                        aliasHandlerLive[k].or(liveBefore[h]);
+                    }
+                }
+            }
+        }
+
+        private static boolean isControlTransfer(TypeInference.Insn in) {
+            switch (TypeInference.familyOf(in.opcode)) {
+                case TypeInference.F_RETURN:
+                case TypeInference.F_THROW:
+                case TypeInference.F_GOTO:
+                case TypeInference.F_IF:
+                case TypeInference.F_IFZ:
+                case TypeInference.F_SWITCH:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private long aliasRoot(long key) {
+            Long r;
+            while ((r = aliases.get(key)) != null && r != key) key = r;
+            return key;
+        }
+
+        private int aliasBit(long key) {
+            Integer b = aliasBitIndex.get(key);
+            return b == null ? -1 : b;
+        }
+
+        private void materializeAlias(long destKey) {
+            Long root = aliases.remove(destKey);
+            if (root == null) return;
+            int dr = (int) (destKey >> 8), ds = (int) (destKey & 0xff);
+            int rr = (int) (root >> 8), rs = (int) (root & 0xff);
+            int dslot = locals.slotOrMinusOne(dr, ds);
+            int rslot = locals.slotOrMinusOne(rr, rs);
+            if (dslot < 0 || rslot < 0) return;
+            out.varOp(loadOp(ds), rslot);
+            out.varOp(storeOp(ds), dslot);
+        }
+
+        private void materializeIfLive(java.util.BitSet live) {
+            if (aliases.isEmpty() || live == null) return;
+            for (Long d : new java.util.ArrayList<>(aliases.keySet())) {
+                int b = aliasBit(d);
+                if (b >= 0 && live.get(b)) materializeAlias(d);
+            }
+        }
+
+        private void materializeAllAliases() {
+            for (Long d : new java.util.ArrayList<>(aliases.keySet())) materializeAlias(d);
+        }
+
+        private void setAlias(long destKey, long srcKey) {
+            long root = aliasRoot(srcKey);
+            for (Long other : new java.util.ArrayList<>(aliases.keySet())) {
+                Long r = aliases.get(other);
+                if (r != null && r == destKey) materializeAlias(other);
+            }
+            aliases.remove(destKey);
+            if (root == destKey) return;
+            int dslot = locals.slotOrMinusOne((int) (destKey >> 8), (int) (destKey & 0xff));
+            int rslot = locals.slotOrMinusOne((int) (root >> 8), (int) (root & 0xff));
+            if (dslot < 0 || rslot < 0) return;
+            aliases.put(destKey, root);
+        }
+
+        private void aliasDefKeys(TypeInference.InsnTypes it, java.util.Set<Long> out) {
+            if (it == null) return;
+            for (TypeInference.Def d : it.defs)
+                for (int scalar : DexType.scalarBits(d.scalars))
+                    if (scalar != DexType.NONE) out.add(aliasKey(d.register, scalar));
+        }
+
+        private void beforeAliasInsn(int idx, TypeInference.Insn insn, TypeInference.InsnTypes it,
+                                     List<TypeInference.Insn> norm) {
+            if (!aliasEnabled || aliases.isEmpty()) return;
+            if (aliasLeaders.contains(insn.offset)) aliases.clear();
+            if (isControlTransfer(insn)) {
+                materializeAllAliases();
+                return;
+            }
+            java.util.Set<Long> defs = new java.util.HashSet<>();
+            aliasDefKeys(it, defs);
+            java.util.BitSet handlerLive = TypeInference.canThrow(insn.opcode) ? aliasHandlerLive[idx] : null;
+            for (Long dest : new java.util.ArrayList<>(aliases.keySet())) {
+                Long root = aliases.get(dest);
+                if (root == null) continue;
+                boolean rootDefined = defs.contains(root);
+                boolean destDefined = defs.contains(dest);
+                int b = aliasBit(dest);
+                boolean liveAfter = b >= 0 && aliasLiveAfterNormal[idx] != null && aliasLiveAfterNormal[idx].get(b);
+                boolean liveHandler = b >= 0 && handlerLive != null && handlerLive.get(b);
+                if (liveHandler) materializeAlias(dest);
+                else if (rootDefined && !destDefined && liveAfter) materializeAlias(dest);
+            }
+        }
+
+        private void afterAliasInsn(int idx, TypeInference.Insn insn, TypeInference.InsnTypes it,
+                                    List<TypeInference.Insn> norm) {
+            if (!aliasEnabled) return;
+            int fam = TypeInference.familyOf(insn.opcode);
+            if (fam != TypeInference.F_MOVE && fam != TypeInference.F_MOVE_WIDE) {
+                java.util.Set<Long> defs = new java.util.HashSet<>();
+                aliasDefKeys(it, defs);
+                for (Long dest : new java.util.ArrayList<>(aliases.keySet())) {
+                    Long root = aliases.get(dest);
+                    if (defs.contains(dest) || (root != null && defs.contains(root))) aliases.remove(dest);
+                }
+            }
+            boolean boundary = idx + 1 >= norm.size() || !types.isReachable(norm.get(idx + 1).offset)
+                    || aliasLeaders.contains(norm.get(idx + 1).offset);
+            if (boundary) {
+                java.util.BitSet liveNext = idx + 1 < norm.size() ? liveBefore[idx + 1] : null;
+                materializeIfLive(liveNext);
+                aliases.clear();
+            }
+        }
+
         void emitBody(List<TypeInference.Insn> norm) {
-            for (TypeInference.Insn insn : norm) {
+            for (int insnIndex = 0; insnIndex < norm.size(); insnIndex++) {
+                TypeInference.Insn insn = norm.get(insnIndex);
                 // Redirect emission into (or back out of) a hoisted region
                 // BEFORE anything for this instruction is written, so the
                 // instruction's own label is marked in the writer that will
@@ -2263,7 +2530,9 @@ public final class Translator {
                 if (!types.isReachable(insn.offset)) continue;
                 TypeInference.InsnTypes it = types.typesFor(insn.offset);
                 try {
+                    beforeAliasInsn(insnIndex, insn, it, norm);
                     emitOne(insn, it);
+                    afterAliasInsn(insnIndex, insn, it, norm);
                 } catch (TranslationException e) {
                     throw e;
                 } catch (RuntimeException e) {
@@ -2285,12 +2554,23 @@ public final class Translator {
                     emitMove(insn, it);
                     break;
 
-                case TypeInference.F_MOVE_RESULT:
+                case TypeInference.F_MOVE_RESULT: {
                     // The value is already on the stack: the preceding invoke /
                     // filled-new-array left it there, or the handler entry left
                     // the exception there. Just store it.
-                    storeDefs(it);
+                    Integer fused = fusedResultInvokes.get(insn.offset);
+                    if (fused != null) {
+                        if (!skipFusedResultStores.contains(insn.offset)) {
+                            TypeInference.Def d = it.defs[0];
+                            out.op(d.wide ? CodeWriter.DUP2 : CodeWriter.DUP);
+                            storeDefs(it);
+                        }
+                        carriedResultInvoke = fused;
+                    } else {
+                        storeDefs(it);
+                    }
                     break;
+                }
 
                 case TypeInference.F_RETURN:
                     emitReturn(insn, it);
@@ -2559,10 +2839,23 @@ public final class Translator {
         // ------------------------------------------------- family helpers
 
         void emitMove(TypeInference.Insn insn, TypeInference.InsnTypes it) {
-            // A move must be replayed once per scalar reading the destination
-            // needs, because each reading lives in its own local. The source
-            // register holds the same value under each of those readings.
             int src = (int) insn.args[1];
+            if (aliasEnabled) {
+                for (TypeInference.Def d : it.defs) {
+                    for (int scalar : DexType.scalarBits(d.scalars)) {
+                        int from = locals.slotOrMinusOne(src, scalar);
+                        int to = locals.slotOrMinusOne(d.register, scalar);
+                        if (from < 0 || to < 0) continue;
+                        if (scalar == DexType.OBJ) {
+                            out.varOp(loadOp(scalar), from);
+                            out.varOp(storeOp(scalar), to);
+                        } else {
+                            setAlias(aliasKey(d.register, scalar), aliasKey(src, scalar));
+                        }
+                    }
+                }
+                return;
+            }
             for (TypeInference.Def d : it.defs) {
                 for (int scalar : DexType.scalarBits(d.scalars)) {
                     int from = locals.slotOrMinusOne(src, scalar);
@@ -2845,10 +3138,12 @@ public final class Translator {
                                                                      desc, rr.name);
                 }
             }
+            int skipUses = deferred ? 1 : 0;
+            if (carriedResultInvoke == insn.offset) { skipUses = 1; carriedResultInvoke = -1; }
             pushInvokeUses(it, invokeRequiredTypes(specialReceiver ? ownerName
                     : (protectedOwner != null ? protectedOwner : owner), proto,
                     family != TypeInference.F_INVOKE_STATIC, it.uses.length),
-                    deferred ? 1 : 0);
+                    skipUses);
             if (rp != null) for (int i = 0; i < rp.padCount; i++) out.op(CodeWriter.ACONST_NULL);
 
             int op;
@@ -3369,7 +3664,8 @@ public final class Translator {
                 out.op(CodeWriter.ACONST_NULL);
                 return;
             }
-            int slot = locals.slotOrMinusOne(u.register, u.scalar);
+            long root = aliasEnabled ? aliasRoot(aliasKey(u.register, u.scalar)) : aliasKey(u.register, u.scalar);
+            int slot = locals.slotOrMinusOne((int) (root >> 8), (int) (root & 0xff));
             if (slot < 0) {
                 throw new TranslationException("no local for v" + u.register
                     + " scalar " + DexType.scalarToString(u.scalar));
@@ -3400,7 +3696,8 @@ public final class Translator {
                 pushUse(it, i);
                 return;
             }
-            int slot = locals.slotOrMinusOne(u.register, u.scalar);
+            long root = aliasEnabled ? aliasRoot(aliasKey(u.register, u.scalar)) : aliasKey(u.register, u.scalar);
+            int slot = locals.slotOrMinusOne((int) (root >> 8), (int) (root & 0xff));
             if (slot < 0) {
                 throw new TranslationException("no local for v" + u.register
                     + " scalar " + DexType.scalarToString(u.scalar));
@@ -3423,7 +3720,8 @@ public final class Translator {
                 pushUse(it, i);
                 return;
             }
-            out.varOp(loadOp(scalar), locals.slotOrMinusOne(u.register, scalar));
+            long root = aliasEnabled ? aliasRoot(aliasKey(u.register, scalar)) : aliasKey(u.register, scalar);
+            out.varOp(loadOp(scalar), locals.slotOrMinusOne((int) (root >> 8), (int) (root & 0xff)));
             if (u.checkCastTo != null) out.typeOp(CodeWriter.CHECKCAST, u.checkCastTo);
         }
 
@@ -4245,14 +4543,25 @@ public final class Translator {
         static Locals allocate(TypeInference.Result types, List<TypeInference.Insn> code,
                                int registerCount, int argSlots) {
             Locals l = new Locals(argSlots);
+            // Assign the most frequently accessed register/type slots below 256 (one-byte
+            // local indices, no wide prefix); first-seen order pushed the hot parameters and
+            // loop counters into wide slots and pushed X/03wn.A07 over code_length.
+            java.util.Map<Long, Integer> uses = new java.util.HashMap<>();
             for (TypeInference.Insn insn : code) {
                 TypeInference.InsnTypes it = types.typesFor(insn.offset);
                 if (it == null) continue;
-                for (TypeInference.Use u : it.uses) l.ensure(u.register, u.scalar);
-                for (TypeInference.Def d : it.defs) {
-                    for (int scalar : DexType.scalarBits(d.scalars)) l.ensure(d.register, scalar);
-                }
+                for (TypeInference.Use u : it.uses)
+                    if (u.scalar != DexType.NONE) uses.merge(key(u.register, u.scalar), 1, Integer::sum);
+                for (TypeInference.Def d : it.defs)
+                    for (int scalar : DexType.scalarBits(d.scalars))
+                        if (scalar != DexType.NONE) uses.merge(key(d.register, scalar), 1, Integer::sum);
             }
+            List<Long> keys = new ArrayList<>(uses.keySet());
+            keys.sort((a, b) -> {
+                int c = Integer.compare(uses.get(b), uses.get(a));
+                return c != 0 ? c : Long.compare(a, b);
+            });
+            for (long k : keys) l.ensure((int) (k >> 8), (int) (k & 0xff));
             return l;
         }
 
@@ -4778,6 +5087,17 @@ public final class Translator {
     /** The wrapper class whose TYPE field holds the primitive `desc`'s Class
      *  (javac's spelling of int.class etc.), or null when `desc` is not a
      *  primitive descriptor. V is included: void.class is Void.TYPE. */
+    /** Push the Class object for a DEX type descriptor (primitive descriptors
+     *  use the wrapper's TYPE field, as const-class must). */
+    static void emitClassLiteral(CodeWriter out, String desc) {
+        String wrapper = primitiveWrapper(desc);
+        if (wrapper != null) {
+            out.fieldOp(CodeWriter.GETSTATIC, wrapper, "TYPE", "Ljava/lang/Class;");
+        } else {
+            out.ldcClass(DexFile.internalName(desc));
+        }
+    }
+
     static String primitiveWrapper(String desc) {
         if (desc == null || desc.length() != 1) return null;
         switch (desc.charAt(0)) {

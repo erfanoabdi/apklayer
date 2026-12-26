@@ -93,6 +93,13 @@ public final class Instruction {
     // Position and identity.
     // ------------------------------------------------------------------
 
+    /** A synthetic real NOP that preserves an original instruction's address
+     *  and width, so replacing a removed instruction keeps every offset valid. */
+    static Instruction nopLike(int address, int size) {
+        return new Instruction(address, Opcodes.NOP, Opcodes.formatOf(Opcodes.NOP), size,
+                0, 0, 0, 0, 0L, NO_INDEX, null, NO_TARGET, PayloadKind.NONE);
+    }
+
     /** Offset of this instruction within the method, in 16-bit code units. */
     public int address() {
         return address;
