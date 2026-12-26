@@ -16,4 +16,8 @@ void scopeSpawn(Spawn& spec, const std::string& unit);
 // there, or alwaysOnToo and it runs in the instance's always-on unit (apklayer-instance@<id>.service: the stack and hub it starts are its own).
 void enterOwnUnit(std::string unit, bool alwaysOnToo = false);
 
+// While this process lives: thaws apklayerd and the instance's always-on unit every 2 s. Droidian's mobile-power-saver freezes every user service
+// (and app-*.scope) when the screen goes off, so a setup or install waited for the screen; our scopes are left running.
+void keepThawed(const std::string& instance);
+
 }  // namespace apklayer

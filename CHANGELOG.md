@@ -1,3 +1,6 @@
+## 2026-12-27: Droidian: an install no longer waits for the screen
+mobile-power-saver (on logind's idle hint, some 30 s after the screen goes off) writes cgroup.freeze of every user service and app-*.scope; other scopes run on. It reads no inhibitor, and its blacklist is the user's setting. `apklayer install` and `reconvert` now leave the caller's unit for a scope of their own, and they and `setup` thaw apklayerd and the instance unit (systemd ThawUnit) every 2 s while they run. Volla Quintus, screen locked, services frozen: an install did not finish within 150 s before, 31 s after. Not covered: a terminal or manager window frozen with the screen off reads no output until it wakes.
+
 ## 2026-12-26: Droidian: a still page stayed blank
 A WAYLAND_DEBUG shell during blank starts of hello.wvprobe: the last buffer was committed about 0.1 s after "page finished" with full damage, the frame callback answered, and the screen still showed the previous picture 10 s later; a later grim showed the page with no new commit. So phoc (hwcomposer, android_wlegl) had the frame and did not show it. The shell now commits a gralloc window's last frame once more after 100 ms without a new one. Volla Quintus: blank in 4 of 7 starts before, 0 of 6 with the new shell (grim).
 

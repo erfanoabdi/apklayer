@@ -23,7 +23,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Ubuntu Touch WhatsApp (#26): media download, logged-out screen and first-sync hang not explained; OMX allocator and microphone grant fixes not checked on a phone.
 - Ubuntu Touch: apklayer's window can stay frozen after switching away during setup, until Lomiri restarts (#18).
 - Ubuntu Touch: Lomiri has no window raise; Back to the caller's window is untested there.
-- Droidian: with the screen off, the power saver freezes apklayer, so setup or an app install stalls until it wakes.
 - Droidian: no real sensors when sensorfwd does not answer (seen beside Waydroid's sensor service); apklayer uses the fake ones.
 - X11: PRIMARY not bridged (no middle-click paste into or out of apps).
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
