@@ -326,6 +326,7 @@ void window_frame(struct window *w, int buf, const int32_t *damage)
 /* Android's Back: KEYCODE_BACK down and up to the app (the title bar's and the navigation bar's Back). */
 void window_send_back(struct window *w, int from_navbar)
 {
+    if (text_input_back(w)) return;
     int32_t down[5] = { W_ID(w), 0, 4 /* KEYCODE_BACK */, 0, from_navbar ? KEYMETA_NAVBAR : 0 };
     int32_t up[5] = { W_ID(w), 1, 4, 0, 0 };
     send_msg(W_TARGET(w), MSG_KEY, down, 5);

@@ -1,6 +1,7 @@
 /* Input method (zwp_text_input_v3): preedit/commit text from the compositor's IME to the focused app. Compositors without it (Lipstick,
  * Lomiri) show their on-screen keyboard through Maliit's D-Bus (maliit.c), which delivers through text_input_send. */
 #include "shell.h"
+#include <gio/gio.h>
 #include "text-input-v3-client-protocol.h"
 #include "utf16.h"
 
@@ -193,6 +194,29 @@ void text_input_enable(struct window *w, int enable)
         zwp_text_input_v3_add_listener(text_input, &ti_listener, NULL);
     }
     if (entered_window == w) apply_enabled();
+}
+
+/* Android's Back with the keyboard up takes the keyboard down and stops there. Maliit reports its area (ime_px); the text-input-v3 keyboards of
+ * phones (phosh-osk-stub, Squeekboard) say whether they show on the session bus. A desktop has neither: Back goes to the app. */
+int text_input_back(struct window *w)
+{
+    if (!w->text_input_enabled) return 0;
+    int up = w->ime_px > 0;
+    if (text_mgr && w == ime_window) {
+        GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+        GVariant *r = bus ? g_dbus_connection_call_sync(bus, "sm.puri.OSK0", "/sm/puri/OSK0", "org.freedesktop.DBus.Properties", "Get",
+            g_variant_new("(ss)", "sm.puri.OSK0", "Visible"), G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 200, NULL, NULL) : NULL;
+        if (r) {
+            GVariant *v;
+            g_variant_get(r, "(v)", &v);
+            up = g_variant_is_of_type(v, G_VARIANT_TYPE_BOOLEAN) && g_variant_get_boolean(v);
+            g_variant_unref(v);
+            g_variant_unref(r);
+        }
+        if (bus) g_object_unref(bus);
+    }
+    if (up) text_input_enable(w, 4);
+    return up;
 }
 
 void text_input_forget_window(struct window *w)

@@ -1,3 +1,6 @@
+## 2026-12-26: Back closes the phone's keyboard first
+With the on-screen keyboard up, the navigation bar's Back went to the app (hello.input's only activity ended). The shell now takes the keyboard down and stops there, as Android does: Maliit's reported area, else `sm.puri.OSK0` `Visible` (phosh-osk-stub, Squeekboard). Checked on the Droidian phone with real touches (uinput) and grim; Lomiri and Lipstick not run.
+
 ## 2026-12-26: frame generation, third round, merged (RTX 5060 Ti PC, hidden KWin; no real game, real monitor, AMD, Intel or phone)
 The four entries below and the menus together: 93 unit tests pass, 3 skipped; `framegen-window.py` passes all 9 cases; old against new under load (60 Hz x2, 144 Hz x4; spare, half, full-long, bound-long, game25, game40; one run each) no difference over 2.2 ms or 1 % of the pictures. All 162 GL shaders compile on Mesa (llvmpipe).
 - ZeroFG without our second pass (the default on integrated GPUs, `APKLAYER_FRAMEGEN_HYBRID=0`) never started on NVIDIA in the shell: a new instance's fence was 0, not -1, so GL waited on the GPU for file 0 and after 10 s that passed for a GPU reset, over and over. In the code since 2026-12-12. Mesa not checked: AMD worked in the short runs of this week. New case `integrated-x2-30`.

@@ -312,6 +312,7 @@ void send_bytes(struct client *c, uint32_t type, const char *data, size_t len); 
 void text_input_enable(struct window *w, int enable);  /* enable 2: show the keyboard again, 4: hide it (the field keeps it) */
 void text_input_kind(const struct window *w, uint32_t *hint, uint32_t *purpose);  /* the field's text-input-v3 content type */
 void text_input_forget_window(struct window *w);  /* textinput.c */
+int text_input_back(struct window *w);             /* textinput.c: Back closed the host keyboard (1: the app gets none) */
 void clipboard_init(void);
 extern const struct wl_touch_listener touch_listener;  /* touch.c */  /* clipboard.c */
 void clipboard_push(struct window *w);  /* clipboard.c */
