@@ -134,18 +134,21 @@ final class DynamicAnalysisStrip {
                 livenessChanged = false;
                 for (int i = n - 1; i >= 0; i--) {
                     long[] out = new long[words];
+                    // a throwing instruction has not written its destination on the handler edge, so handler
+                    // liveness is not killed by def
+                    long[] thrown = new long[words];
                     if (removed[i]) {
                         if (fall[i] >= 0) orInto(out, liveIn, fall[i] * words, words);
                     } else {
                         int[] ss = succ[i];
                         if (ss != null) for (int s : ss) orInto(out, liveIn, s * words, words);
                         int[] es = exSucc[i];
-                        if (es != null) for (int e : es) orInto(out, liveIn, e * words, words);
+                        if (es != null) for (int e : es) orInto(thrown, liveIn, e * words, words);
                     }
                     int base = i * words;
                     for (int w = 0; w < words; w++) {
                         long nv = removed[i] ? out[w]
-                                : (use[base + w] | (out[w] & ~def[base + w]));
+                                : (use[base + w] | (out[w] & ~def[base + w]) | thrown[w]);
                         if (nv != liveIn[base + w]) {
                             liveIn[base + w] = nv;
                             livenessChanged = true;
