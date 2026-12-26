@@ -4,6 +4,13 @@ A WAYLAND_DEBUG shell during blank starts of hello.wvprobe: the last buffer was 
 ## 2026-12-26: processinfo in the sandbox too
 - Without lazy services (the sandbox) and with no camera, cameraserver now runs from the start for `processinfo`; the stack does not wait for it (it registers only once the hub answers). UTM sandbox: `check processinfo` found (not found before); `sandbox`, `camera`, `codec2` pass.
 
+## 2026-12-26: Godot shader crash: the lite tier's memory elimination
+- Build log (server, `gsi_x86_64 userdebug`, `APKLAYER_NATIVE_BRIDGE=arm64`, `flock -n ~/los24-build.lock m libberberis_arm64`, incremental, nothing removed, logs `~/los24-build-bt-*.log`, script `~/los24-build-btdiag.sh`): lite 0342-0428 and native_bridge_support 0001-0004 applied first (the stash of 2026-12-20 is exactly lite 0342-0428). Why: find and fix the miscompile behind `BERBERIS_LITE_MEM_ELIM`.
+
+## 2026-12-26: av 0001-0009 into the prebuilts
+- Build log (server `aer_erfan_ubuntu`, `gsi_arm64 userdebug`, `flock -n ~/los24-build.lock m libsfplugin_ccodec libcodec2_client`, incremental, nothing removed, log `~/los24-build-av07-1.log`): patches/aosp/frameworks/av 0001-0009 applied to the server's frameworks/av (they were in its stash only). Why: the prebuilt libsfplugin_ccodec was never built with 0007. Result: built (4:35, `BUILDEXIT=0`). libcodec2_client is bit-identical to the 2026-12-21 haydn-checked build, libcodec2_vndk to the prebuilt.
+- Local prebuilts commit (branch `av-prebuilts`, not pushed): arm64 libsfplugin_ccodec (new, same exported and imported symbols), libcodec2_client (0008), libapklayer_cameraserver (0009; the 2026-12-21 haydn-checked bytes). Lock rows updated. Not run anywhere: Parallels was unreachable, no haydn any more. The codec2 crop patch is already in `aosp/` (0ef0a75c).
+
 ## 2026-12-26: Droidian: blank WebView reproduced, AOT=off not
 Volla Quintus, apklayer 0.5.27.8. hello.wvprobe (static page with a field): the screen (grim) stayed blank 10 s after "page finished" in 2 of 3 starts while SurfaceFlinger's screenshot had the text, and showed it after that screenshot; not fixed. APKLAYER_AOT=off with its own cache directory: 30 starts with the archive and at least 8 that wrote it (hello.input), no SIGSEGV, no hs_err.
 

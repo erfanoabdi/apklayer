@@ -11,7 +11,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Next release
-- The haydn camera and codec fixes (av 0001-0009) are not in the prebuilts.
+- The arm64 libs with av 0007-0009 are a local prebuilts commit (`av-prebuilts`): to push and pin.
 
 ## Droidian
 - Vendor codec service can deadlock and needs a reboot.
@@ -48,7 +48,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - arm32 on x86_64: gamepads, large video.
 - Clipboard: no paste in manager on Lomiri; UT copies HTML/images as text.
 - Android Auto: wired rerun, usb-moded handover, fastboot resets, wireless.
-- Build server: stale `.find-ignore`; codec2 crop patch only on the server.
+- Build server: stale `vendor/apklayer/.find-ignore`; builds use the partial copy `vendor/apklayer-wgpu` (owner's to remove).
 
 ## Checks still to run
 - Back from a screen another app opened: the caller's window comes to the front with real input (phone, Droidian).
