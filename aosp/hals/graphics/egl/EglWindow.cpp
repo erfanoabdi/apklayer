@@ -15,9 +15,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <vector>
 
 #include "../FramePace.h"
@@ -46,8 +48,8 @@ struct Window {
     EGLConfig cfg;
     ANativeWindow* native;
     void* gbmSurface;
-    EGLSurface host;
-    uint32_t width, height;
+    std::atomic<EGLSurface> host;  // these three are read by other threads without `lock`
+    std::atomic<uint32_t> width, height;
     EGLint visual;
     // the swap's cached images: the GL objects belong to cacheCtx's share group
     EGLContext cacheCtx = EGL_NO_CONTEXT;
@@ -57,23 +59,32 @@ struct Window {
     WindowAttach* attach = nullptr;  // the zero-copy present (null: every frame is copied)
     bool reportedImportFailure = false;
     frame_pace pace = FRAME_PACE_INIT;  // apklayer patch: ../FramePace.h
+    // held for a whole swap, which can wait for the GPU (Mesa: until the frame before is done). One lock for every window kept the app's other threads out
+    // for as long as a game filled the GPU: HWUI's eglMakeCurrent never got it, and a SurfaceView was not shown (Vega 8)
+    std::mutex lock;
+    bool gone = false;  // destroyed while another thread waited for `lock`
 };
+using WindowRef = std::shared_ptr<Window>;  // whoever uses a window keeps it
 constexpr int kAsyncBufferCount = 6;  // the window's buffers (dequeued + undequeued) at swap interval 0: the gbm_surface's four plus copy targets
-std::recursive_mutex windowsLock;
-std::set<Window*> windows;
+std::mutex windowsLock;  // the map alone, never held during a call into the driver or the window; taken with or without a Window's lock, not before one
+std::map<Window*, WindowRef> windows;
 
-Window* windowOf(EGLSurface s) {  // windowsLock held
-    auto* w = static_cast<Window*>(s);
-    return windows.count(w) ? w : nullptr;
+WindowRef windowOf(EGLSurface s) {
+    std::lock_guard<std::mutex> lock(windowsLock);
+    auto it = windows.find(static_cast<Window*>(s));
+    return it == windows.end() ? nullptr : it->second;
+}
+void addWindow(Window* w) {
+    std::lock_guard<std::mutex> lock(windowsLock);
+    windows.emplace(w, WindowRef(w));
 }
 ANativeWindow* nativeOf(EGLSurface s) {  // the Android window of one of our window surfaces, else null
-    std::lock_guard<std::recursive_mutex> lock(windowsLock);
-    Window* w = windowOf(s);
+    WindowRef w = windowOf(s);
     return w ? w->native : nullptr;
 }
 EGLSurface appSurface(EGLSurface host) {  // reverse, for eglGetCurrentSurface
-    std::lock_guard<std::recursive_mutex> lock(windowsLock);
-    for (Window* w : windows) if (w->host == host) return w;
+    std::lock_guard<std::mutex> lock(windowsLock);
+    for (auto& [w, ref] : windows) if (w->host == host) return w;
     return host;
 }
 
@@ -231,7 +242,7 @@ EGLBoolean presentToWindow(EGLDisplay dpy, Window& w) {
     if (readStatus != complete || drawStatus != complete) {
         if (!w.reportedImportFailure) {
             ALOGE("window present %ux%u: DMA-BUF GPU import failed (read 0x%x, draw 0x%x), frame cancelled",
-                  w.width, w.height, readStatus, drawStatus);
+                  w.width.load(), w.height.load(), readStatus, drawStatus);
             w.reportedImportFailure = true;
         }
         nw->cancelBuffer(nw, dst, -1);
@@ -268,7 +279,7 @@ bool windowSize(ANativeWindow* nw, uint32_t* w, uint32_t* h) {
 // (apklayer_gfx_window_modifiers, probe-tested there: Mesa allocates the surface's buffers at the first draw, too late to fall back). A plain
 // gbm_surface is implicit: iris makes it LINEAR on Arc, Meteor Lake and later, radeonsi tiled but exported as DRM_FORMAT_MOD_INVALID. No modifier,
 // no gbm_surface_create_with_modifiers2 (Mesa < 21.3) or a refused surface: the plain calls below, as before. The first call is made by
-// eglCreateWindowSurface outside windowsLock; a resize (under it) finds the HAL's list cached and only allocates the probe.
+// eglCreateWindowSurface outside any lock; a resize (under the window's) finds the HAL's list cached and only allocates the probe.
 EGLSurface hostSurfaceOnGbm(EGLDisplay dpy, EGLConfig cfg, EGLint visual, uint32_t w, uint32_t h, void** gbmOut) {
     auto create = gbmFn<void* (*)(void*, uint32_t, uint32_t, uint32_t, uint32_t)>("gbm_surface_create");
     auto createWithModifiers = gbmFn<void* (*)(void*, uint32_t, uint32_t, uint32_t, const uint64_t*, unsigned, uint32_t)>("gbm_surface_create_with_modifiers2");
@@ -327,21 +338,24 @@ void resizeWindow(Window* win) {
     bool wasRead = host<EGLSurface (*)(EGLint)>("eglGetCurrentSurface")(EGL_READ) == oldHost;
     if (!attachHostSurface(win)) { win->host = oldHost; win->gbmSurface = oldGbm; win->width = oldW; win->height = oldH; return; }
     if (wasDraw || wasRead)
-        host<PFNEGLMAKECURRENTPROC>("eglMakeCurrent")(cur, wasDraw ? win->host : host<EGLSurface (*)(EGLint)>("eglGetCurrentSurface")(EGL_DRAW),
-                                                      wasRead ? win->host : host<EGLSurface (*)(EGLint)>("eglGetCurrentSurface")(EGL_READ), ctx);
+        host<PFNEGLMAKECURRENTPROC>("eglMakeCurrent")(cur, wasDraw ? win->host.load() : host<EGLSurface (*)(EGLint)>("eglGetCurrentSurface")(EGL_DRAW),
+                                                      wasRead ? win->host.load() : host<EGLSurface (*)(EGLint)>("eglGetCurrentSurface")(EGL_READ), ctx);
     dropCache(*win);  // the old gbm buffers go with their surface
     if (win->attach) win->attach->surfaceGone(oldGbm);
     host<EGLBoolean (*)(EGLDisplay, EGLSurface)>("eglDestroySurface")(win->dpy, oldHost);
     gbmFn<void (*)(void*)>("gbm_surface_destroy")(oldGbm);
-    ALOGI("window %p resized %ux%u -> %ux%u", win, oldW, oldH, win->width, win->height);
+    ALOGI("window %p resized %ux%u -> %ux%u", win, oldW, oldH, win->width.load(), win->height.load());
 }
 
 EGLBoolean swapWindow(EGLDisplay dpy, EGLSurface surface, frame_pace* pace) {
-    std::lock_guard<std::recursive_mutex> lock(windowsLock);
-    Window* win = windowOf(surface);
+    WindowRef ref = windowOf(surface);
+    Window* win = ref.get();
     if (!win) return host<EGLBoolean (*)(EGLDisplay, EGLSurface)>("eglSwapBuffers")(dpy, surface);
+    std::lock_guard<std::mutex> lock(win->lock);
+    if (win->gone) return fail(EGL_BAD_SURFACE);
     if (!win->native) return EGL_TRUE;  // a pbuffer is never presented
     if (win->attach && !importForcedToFail()) win->attach->reclaim(win->gbmSurface);
+    if (apklayer::pace::enabled()) frame_pace_swapping(&win->pace);
     EGLBoolean ok = host<EGLBoolean (*)(EGLDisplay, EGLSurface)>("eglSwapBuffers")(dpy, win->host);
     if (!ok) return ok;
     int end = apklayer::pace::enabled() ? gpuFence(dpy) : -1;
@@ -349,7 +363,7 @@ EGLBoolean swapWindow(EGLDisplay dpy, EGLSurface surface, frame_pace* pace) {
     if (apklayer::pace::enabled()) {
         apklayer::pace::presented(&win->pace, end);
         if (end >= 0) close(end);
-        // the wait is the caller's, without windowsLock: a copy with a fence of its own, as another thread may destroy the window meanwhile
+        // the wait is the caller's, without the window's lock: a copy with a fence of its own, as another thread may destroy the window meanwhile
         if (win->pace.on && win->pace.fence >= 0) { *pace = win->pace; pace->fence = dup(win->pace.fence); }
     }
     uint32_t w, h;
@@ -364,8 +378,7 @@ EGLBoolean pacedSwap(EGLDisplay dpy, EGLSurface surface) {
     if (!pace.on) return ok;
     frame_pace_wait(&pace);
     if (pace.fence >= 0) close(pace.fence);
-    std::lock_guard<std::recursive_mutex> lock(windowsLock);
-    if (Window* win = windowOf(surface)) { win->pace.waited = 1; win->pace.idle = pace.idle; win->pace.slept = pace.slept; }
+    if (WindowRef win = windowOf(surface)) { std::lock_guard<std::mutex> lock(win->lock); win->pace.waited = 1; win->pace.idle = pace.idle; win->pace.slept = pace.slept; }
     return ok;
 }
 
@@ -391,9 +404,8 @@ int apklayer::egl::gpuFence(EGLDisplay dpy) {
 }
 
 EGLSurface apklayer::egl::hostSurface(EGLSurface s) {  // the host's surface behind one of ours (anything else, EGL_NO_SURFACE included, is the host's already)
-    std::lock_guard<std::recursive_mutex> lock(windowsLock);
-    Window* w = windowOf(s);
-    return w ? w->host : s;
+    WindowRef w = windowOf(s);
+    return w ? w->host.load() : s;
 }
 
 extern "C" {
@@ -424,9 +436,8 @@ EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig cfg, EGLNativeWindow
     if (!format || native_window_set_buffers_format(nw, format) != 0)
         native_window_set_buffers_format(nw, HAL_PIXEL_FORMAT_RGBA_8888);
     win->attach = WindowAttach::create(nw);
-    std::lock_guard<std::recursive_mutex> lock(windowsLock);
-    windows.insert(win);
-    ALOGI("window surface %p: %ux%u, gbm format 0x%x", win, win->width, win->height, win->visual);
+    addWindow(win);
+    ALOGI("window surface %p: %ux%u, gbm format 0x%x", win, win->width.load(), win->height.load(), win->visual);
     return win;
 }
 
@@ -435,8 +446,7 @@ EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) { return pacedSwap
 // The swap interval of the current draw surface is the Android window's (interval 0 = the BufferQueue's async mode: frames are not held back
 // for SurfaceFlinger's vsync, as with Android's own libEGL); the host's gbm surface has nothing to throttle.
 EGLBoolean eglSwapInterval(EGLDisplay dpy, EGLint interval) {
-    std::lock_guard<std::recursive_mutex> lock(windowsLock);
-    Window* w = windowOf(appSurface(host<EGLSurface (*)(EGLint)>("eglGetCurrentSurface")(EGL_DRAW)));
+    WindowRef w = windowOf(appSurface(host<EGLSurface (*)(EGLint)>("eglGetCurrentSurface")(EGL_DRAW)));
     if (!w) return host<EGLBoolean (*)(EGLDisplay, EGLint)>("eglSwapInterval")(dpy, interval);
     if (w->native && w->native->setSwapInterval) w->native->setSwapInterval(w->native, interval < 0 ? 0 : interval);
     // Interval 0 renders faster than SurfaceFlinger releases: all four gbm buffers are out and the swap would wait for a release. With room in
@@ -446,9 +456,9 @@ EGLBoolean eglSwapInterval(EGLDisplay dpy, EGLint interval) {
 }
 
 EGLBoolean eglPresentationTimeANDROID(EGLDisplay, EGLSurface surface, EGLnsecsANDROID time) {
-    std::lock_guard<std::recursive_mutex> lock(windowsLock);
-    Window* w = windowOf(surface);
+    WindowRef w = windowOf(surface);
     if (!w) return fail(EGL_BAD_SURFACE);
+    std::lock_guard<std::mutex> lock(w->lock);
     w->presentationTime = time;
     return EGL_TRUE;
 }
@@ -460,22 +470,23 @@ EGLBoolean eglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface surface, const
 EGLBoolean eglSetDamageRegionKHR(EGLDisplay, EGLSurface, EGLint*, EGLint) { return EGL_TRUE; }
 
 EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface) {
+    WindowRef w = windowOf(surface);
+    if (!w) return host<EGLBoolean (*)(EGLDisplay, EGLSurface)>("eglDestroySurface")(dpy, surface);
+    std::lock_guard<std::mutex> lock(w->lock);  // after a swap of it on another thread; released before w, its last reference perhaps
+    if (w->gone) return fail(EGL_BAD_SURFACE);
+    w->gone = true;
     {
-        std::lock_guard<std::recursive_mutex> lock(windowsLock);
-        if (Window* w = windowOf(surface)) {
-            if (w->native) native_window_api_disconnect(w->native, kApiEgl);
-            delete w->attach;  // after the disconnect freed the queue's buffers
-            windows.erase(w);
-            if (w->native) w->native->common.decRef(&w->native->common);
-            dropCache(*w);
-            EGLBoolean ok = host<EGLBoolean (*)(EGLDisplay, EGLSurface)>("eglDestroySurface")(dpy, w->host);
-            gbmFn<void (*)(void*)>("gbm_surface_destroy")(w->gbmSurface);
-            frame_pace_end_all(&w->pace);
-            delete w;
-            return ok;
-        }
+        std::lock_guard<std::mutex> map(windowsLock);
+        windows.erase(w.get());
     }
-    return host<EGLBoolean (*)(EGLDisplay, EGLSurface)>("eglDestroySurface")(dpy, surface);
+    if (w->native) native_window_api_disconnect(w->native, kApiEgl);
+    delete w->attach;  // after the disconnect freed the queue's buffers
+    if (w->native) w->native->common.decRef(&w->native->common);
+    dropCache(*w);
+    EGLBoolean ok = host<EGLBoolean (*)(EGLDisplay, EGLSurface)>("eglDestroySurface")(dpy, w->host);
+    gbmFn<void (*)(void*)>("gbm_surface_destroy")(w->gbmSurface);
+    frame_pace_end_all(&w->pace);
+    return ok;
 }
 
 EGLSurface eglGetCurrentSurface(EGLint which) {
@@ -483,13 +494,10 @@ EGLSurface eglGetCurrentSurface(EGLint which) {
 }
 
 EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface surface, EGLint attribute, EGLint* value) {
-    {
-        std::lock_guard<std::recursive_mutex> lock(windowsLock);
-        if (Window* w = windowOf(surface)) {
-            if (attribute == EGL_WIDTH) { *value = w->width; return EGL_TRUE; }
-            if (attribute == EGL_HEIGHT) { *value = w->height; return EGL_TRUE; }
-            surface = w->host;
-        }
+    if (WindowRef w = windowOf(surface)) {
+        if (attribute == EGL_WIDTH) { *value = w->width; return EGL_TRUE; }
+        if (attribute == EGL_HEIGHT) { *value = w->height; return EGL_TRUE; }
+        surface = w->host;
     }
     return host<EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint, EGLint*)>("eglQuerySurface")(dpy, surface, attribute, value);
 }
@@ -598,8 +606,7 @@ EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig cfg, const EGLint* 
         return EGL_NO_SURFACE;
     }
     win->gbmSurface = gs; win->host = surface; win->width = w; win->height = h;
-    std::lock_guard<std::recursive_mutex> lock(windowsLock);
-    windows.insert(win);
+    addWindow(win);
     return win;
 }
 
