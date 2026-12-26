@@ -1,3 +1,6 @@
+## 2026-12-26: checks on the Droidian phone
+media = device: the container serves android.hidl.allocator but no OMX, so #26's OMX decoders cannot be checked there; c2 device codecs decode (hello.nativecodec -Dhello.device=true). hello.ndkcodec fails there because c2.mtk.avc.decoder starts at 64x64 and the fixture is 64x48. A RECORD_AUDIO answer is stored and the AudioRecord starts, but the phone's PipeWire has no capture source, so no data was seen. APKLAYER_AOT=off: three starts, no crash. "cannot open the display": the always-on unit starts at login before the compositor answers; it restarts and recovers. Sensors: sensorfwd there does not answer D-Bus.
+
 ## 2026-12-26: an Android keyboard on a phone
 On the Droidian phone an enabled Android IME (hello.system's) was covered twice: the phone's own keyboard opened over it, and it sat under the navigation bar; Back took the inset away but left it drawn. In mobile style the field is no longer handed to the host's text input, the keyboard's window goes above the bar, and a hidden input-method window is hidden (InputMethodService leaves that to system_server; a GONE relayout brings no surface). Checked with real touches: show, type, Back, again, Back twice.
 
