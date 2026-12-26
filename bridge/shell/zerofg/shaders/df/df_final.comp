@@ -15,11 +15,12 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 #define DF_HUD_LAND 0.16  // apklayer patch: how far the two samples differ (hud_l1: a green line on brown grass has its luma) before their places are looked up in the HUD hold
 #define DF_HUD_SOFT 0.15  // and how far the two Reals may be apart there (more than at rest: a soft edge)
-// apklayer patch, a see-through HUD (hud_share). Tuned on six games' footage without a HUD (no worse by more than 0.2 %) against see-through marks and text laid over it.
-#define DF_HUD_VEIL 0.04     // a pixel this near to what the motion brings is the world's
+// apklayer patch, a see-through HUD (hud_share). Tuned on six games' footage without a HUD against see-through marks and text laid over it.
+#define DF_HUD_VEIL 0.07     // a pixel this near to what the motion brings is the world's
 #define DF_HUD_REST 0.06     // how much of the change in place a see-through HUD may leave unexplained
-#define DF_HUD_TINT 0.05     // how far its own colour may be off from the pairs before
-#define DF_HUD_THROUGH 10u   // the pairs it takes: more than an opaque one's, a wrong motion in a moving world looks like it now and then
+#define DF_HUD_TINT 0.08     // how far its own colour may be off from the pairs before
+#define DF_HUD_BODY 0.05     // and how far outside of what its share of the pixel can hold
+#define DF_HUD_THROUGH 16u   // the pairs it takes: more than an opaque one's, a wrong motion in a moving world looks like it now and then
 #define DF_HUD_GAP 3u        // the pairs it may be missed for in between
 #define DF_HUD_MOST 20u      // a pair whose colour is off takes one from the run, from here at most
 #define DF_SHARP_SIDE 1.0  // apklayer patch (the light form): px of motion error the other Real's sample must be better by to be the sharpened one
@@ -83,17 +84,23 @@ bool on_hud(vec2 p, vec3 c, vec3 still, int W, int H) {
 
 // apklayer patch (DF_PRODUCT_OPTS 2048): a see-through HUD over a moving world. A pixel is share * world + (1 - share) * HUD, the HUD's part the same in A and B: so A and B
 // differ in place by share times what the world itself changes there, which the motion d (A to B) shows: B at p + d is A's world here, A at p - d is B's.
-// The share, or -1: the pixel is the world's (the motion explains it from one side). sure: that share explains the change.
-float hud_share(vec2 p, vec2 d, vec3 a, vec3 b, out vec3 wa, out vec3 wb, out bool sure) {
-  sure = false;
+// Returns 0: the pixel is the world's (the motion explains it), 1: explained from one side only, 2: not told apart, 3: a share explains the change, and what is
+// left (the HUD's colour times its own share) is one that share can hold.
+int hud_share(vec2 p, vec2 d, vec3 a, vec3 b, out vec3 wa, out vec3 wb, out float share, out float off) {
   wa = real_bil(1, p.x + d.x, p.y + d.y);
-  if (hud_l1(a, wa) < DF_HUD_VEIL) return -1.0;
   wb = real_bil(0, p.x - d.x, p.y - d.y);
-  if (hud_l1(b, wb) < DF_HUD_VEIL) return -1.0;
   const vec3 dn = wa - wb;
-  const float q = dot(dn, dn), s = clamp(dot(a - b, dn) / max(q, 1e-5), 0.0, 1.0);
-  sure = hud_l1(a - b, s * dn) < DF_HUD_REST;
-  return s;
+  share = clamp(dot(a - b, dn) / max(dot(dn, dn), 1e-5), 0.0, 1.0);
+  off = hud_l1(a - b, share * dn);
+  const float va = hud_l1(a, wa), vb = hud_l1(b, wb);
+  if (max(va, vb) < DF_HUD_VEIL) return 0;
+  if (min(va, vb) < DF_HUD_VEIL) return 1;
+  const vec3 own = a - share * wa;
+  return off < DF_HUD_REST && min(own.x, min(own.y, own.z)) > -DF_HUD_BODY && max(own.x, max(own.y, own.z)) < 1.0 - share + DF_HUD_BODY ? 3 : 2;
+}
+// Whether A and B are the HUD's known colour over the world's share of them.
+bool hud_same(vec3 own, float rest, vec3 a, vec3 b, vec3 wa, vec3 wb) {
+  return max(hud_l1(a - rest * wa, own), hud_l1(b - rest * wb, own)) < DF_HUD_TINT;
 }
 
 float sym_sad5(vec2 t, float x, float y) {
@@ -215,6 +222,7 @@ void main() {
         bool held = false;
         float share = -1.0;  // apklayer patch: the world's part of a see-through HUD's pixel (hud_share)
         vec3 wa, wb;
+        vec2 around_d = vec2(0.0);  // the motion that brings the world there
         if (hud) {
           // The cheap test first: most moving pixels differ in place and never fetch the four texture taps. The run is written only when
           // it changes (the lab's form, every pixel reading four taps and writing a 16-byte-strided word, cost 2.8 ms on the S20).
@@ -226,13 +234,36 @@ void main() {
             loose = stands >= 0.05;
           }
           const vec2 dab = pb - pa;
-          if ((DF_PRODUCT_OPTS & 2048) != 0 && !loose && most >= DF_HUD_BAR && dot(dab, dab) > 2.25) {
-            bool sure;
-            share = hud_share(vec2(px, py), dab, here_a, here_b, wa, wb, sure);
-            loose = sure;
-            if (share >= 0.0 && !sure) {  // not told apart this time: a pixel known for long enough a moment ago still is the HUD's
+          around_d = dab;
+          if ((DF_PRODUCT_OPTS & 2048) != 0 && !loose && most >= DF_HUD_BAR) {
+            const bool moves = dot(dab, dab) > 2.25;
+            float s, off = DF_HUD_REST;
+            int seen = moves ? hud_share(vec2(px, py), dab, here_a, here_b, wa, wb, s, off) : 2;
+            if (seen == 2 && off >= DF_HUD_REST) {
+              // The motion found here is the HUD's own (none) or explains nothing: the better of two motions beside it (up right, down left), a 13th of the height away.
+              if (!moves) seen = 0;
+              vec2 around = dab;
+              const float reach = float(H) / 13.0;
+              for (int k = 0; k < 2; ++k) {
+                const vec2 q = vec2(px, py) + (k == 0 ? reach : -reach) * vec2(1.0, -1.0);
+                const vec2 d = full_flow_t(0, sc, q.x, q.y);
+                if (dot(d, d) <= 2.25) continue;
+                vec3 na, nb;
+                float ns, noff;
+                const int n = hud_share(vec2(px, py), d, here_a, here_b, na, nb, ns, noff);
+                if (noff < off) { seen = n; around = d; wa = na; wb = nb; s = ns; off = noff; }
+              }
+              around_d = around;
+            }
+            loose = seen == 3;
+            if (seen != 0) share = s;
+            if (seen == 1 || seen == 2) {  // not told apart this time: a pixel known for long enough a moment ago still is the HUD's
               const uint word = acc[y * W + x];
               held = hud_age(word) <= DF_HUD_GAP && (word & 63u) >= DF_HUD_THROUGH;
+              if (held && seen == 1) {
+                const vec3 own = hud_own(word);
+                held = hud_same(own, hud_rest(own, here_a, here_b, wa, wb), here_a, here_b, wa, wb);
+              }
             }
           }
           // The run carries the pair it was last seen in (word = pair << 6 | run; pc.c.z = pair << 1, | 1 on the pair's first picture): a
@@ -248,7 +279,7 @@ void main() {
                 // Its colour as before: one pair more. Another: one less, not a new start (the share is a guess, off where the motion is).
                 const vec3 was = hud_own(word);
                 const float rest = hud_rest(was, here_a, here_b, wa, wb);
-                const bool same = max(hud_l1(here_a - rest * wa, was), hud_l1(here_b - rest * wb, was)) < DF_HUD_TINT;
+                const bool same = hud_same(was, rest, here_a, here_b, wa, wb);
                 own = same ? mix(was, 0.5 * (here_a + here_b - rest * (wa + wb)), 0.5) : run > 1u ? was : own;
                 next = same ? min(run + 1u, 63u) : min(run, DF_HUD_MOST) - 1u;
               }
@@ -269,6 +300,16 @@ void main() {
           veil = 0.5 * (here_a + here_b - share * (wa + wb));
 #endif
           veil_share = share;
+          if (around_d != pb - pa) {
+#ifdef ZFG_PHASE
+            pa = vec2(px, py) - pc.p.w * around_d;
+#else
+            pa = vec2(px, py) - 0.5 * around_d;
+#endif
+            pb = pa + around_d;
+            ca = real_bil(0, pa.x, pa.y);
+            cb = real_bil(1, pb.x, pb.y);
+          }
         } else if (held || (dis > pc.p.y && most * 1000.0 < float(pc.c.y))) {
           ca = here_a;
           cb = here_b;
