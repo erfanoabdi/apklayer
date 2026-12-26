@@ -487,8 +487,8 @@ static int slot_make(struct sharpen *s, struct slot *o, int w, int h)
     return -1;
 }
 
-/* The GPU work is done when this returns; the thread sleeps meanwhile (a native fence fd in poll) where the driver has them. */
-static void gpu_wait(struct sharpen *s)
+/* waits for the GPU work so far, asleep (a native fence fd in poll): 1 done, 0 not within ms, -1 the driver has no such fences */
+int sh_gpu_done(struct sharpen *s, int ms)
 {
     if (s->create_sync && s->destroy_sync && s->dup_fence) {
         EGLSyncKHR sy = s->create_sync(s->dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
@@ -499,14 +499,17 @@ static void gpu_wait(struct sharpen *s)
             if (fd >= 0) {
                 struct pollfd pf = { fd, POLLIN, 0 };
                 int r;
-                do r = poll(&pf, 1, 1000); while (r < 0 && errno == EINTR);
+                do r = poll(&pf, 1, ms); while (r < 0 && errno == EINTR);
                 close(fd);
-                if (r > 0) return;
+                return r > 0;
             }
         }
     }
-    glFinish();
+    return -1;
 }
+
+/* The GPU work is done when this returns */
+static void gpu_wait(struct sharpen *s) { if (sh_gpu_done(s, 1000) != 1) glFinish(); }
 
 /* The end of a pass: waited for (gpu_wait) or, for sharpen_render_async, a native fence fd of it in s->fence (-1: the GPU is done, glFinish where the
  * driver has no native fences). The shell's main thread never waits for the GPU then: the window commits when the fence signals (sharpen_win.c). */

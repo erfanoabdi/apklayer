@@ -18,18 +18,20 @@ struct zfg_buf { int fd; uint32_t fourcc; int w, h; uint32_t stride, offset; uin
  * shaders in its cache): zfg_ready tells. */
 struct zfg *zfg_start(const struct zfg_buf *probe, int w, int h, uint32_t fourcc);
 /* 1: the engine is ready for w x h of fourcc; 0: not yet (another size is made on the thread too; wait: done here before it returns); -1: no engine
- * (zfg_close it). The other calls here may be made at any time, zfg_draw only after a 1. */
+ * (zfg_close it); -2: it failed for now (out of memory, the device lost, a size that cannot be made): zfg_close it, a later zfg_start may work. The other calls here may be made at any time, zfg_draw only after a 1. */
 int zfg_ready(struct zfg *z, int w, int h, uint32_t fourcc, int wait);
 /* waits until the device is there (its engine may still be in the making): 1 a dedicated GPU, 0 not, -1 no device */
 int zfg_device(struct zfg *z);
+/* never waits long: an engine whose GPU work hangs is freed by a thread when that ends (zfg_closing: how many are) */
 void zfg_close(struct zfg *z);
+int zfg_closing(void);
 /* a dmabuf is gone (a forgotten app buffer, a freed output slot): its images are dropped (by the fd's inode) */
 void zfg_forget(struct zfg *z, int fd);
 /* the picture at t (strictly between 0 and 1) between a and b (sequence: increasing frame numbers, 0 unknown) into out, scaled to its size; wait_fd (-1 none,
  * consumed): the GL work that wrote a or b. *fence: a sync fd that signals when out is written (-1: already done). 0, or -1 (nothing recorded). */
 /* amt > 0: sharpened on the way (FS_ZCAS's CAS at that weight, in ZeroFG's own command buffer), only for an out that zfg_sharpens takes. */
-/* 1: the next frame context is still on the GPU (zfg_draw would wait for it on the CPU) */
-int zfg_busy(struct zfg *z);
+/* how long (s) the next frame context has been on the GPU (zfg_draw would wait for it on the CPU); 0: it is free. Also over 1 when an older one hangs */
+double zfg_busy(struct zfg *z);
 /* 1: zfg_draw can write out from a compute shader (storage usage with its modifier), so it can sharpen */
 int zfg_sharpens(struct zfg *z, const struct zfg_buf *out);
 /* 1: a buffer of this format and modifier, of the pictures' own size, is written by ZeroFG itself (unsharpened): no copy from its own picture */

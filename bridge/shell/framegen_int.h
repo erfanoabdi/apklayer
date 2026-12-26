@@ -12,6 +12,7 @@
 #define FG_CYCLE_MS 1000      /* no frame callback for this long: back to the plain present */
 #define FG_IDLE_FREE_MS 30000 /* no app frame for this long and nothing queued: the GPU memory goes back until the next one */
 #define FG_DRAIN_MS 50        /* cancelled draws: wait at most this for the GPU before their app buffers go back */
+#define FG_HANG_MS 1000        /* a picture not drawn after so long: the GPU hangs */
 #define FG_RETRY_S 2          /* off after a failure (latch_off): tried again after so long, four times as long each time it fails again ... */
 #define FG_RETRY_MAX_S 300    /* ... at most this ... */
 #define FG_RETRY_OK_MS 60000  /* ... and from the start once it ran for so long */
@@ -122,6 +123,7 @@ struct fgwin {
     struct fgpic q[FG_Q];     /* drawn ahead, by refresh (oldest first) */
     int nq;
     struct fgpic zq[FG_Q];    /* dropped while still drawing */
+    int hung;                 /* one of them, or of q, was not drawn within FG_HANG_MS (fgwin_poll) */
     int nz;
     int late;                 /* a refresh came before its picture was drawn: commit it when its fence signals (fgwin_poll) */
     double missed;            /* 0 to 1: how often a draw ended after its refresh lately (FG_MISS_UP): the margin grows with it (fgc_margin_us) */

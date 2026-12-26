@@ -3,7 +3,8 @@
  * 4 buffers a window. Counted: an app buffer that came back although the shell did not hold it, or while the compositor still shows it, or never; file
  * descriptors and memory left after the windows closed. Exit 77: no GPU for it.
  *   framegen-life [VAR=value...]: LIFE_WINDOWS 2, LIFE_SECS 3 (one round), LIFE_ROUNDS 2 (open, run, close), LIFE_HZ 240, LIFE_FPS 60, LIFE_FILTER 0|1,
- *   LIFE_NEURAL, LIFE_RESIZE (every so many frames), LIFE_CLOSE (ms: every window closed after so long, at random up to 2 x), LIFE_KEEP=1 (window 0 stays open), LIFE_STOP (ms: no callbacks from then on) */
+ *   LIFE_NEURAL, LIFE_RESIZE (every so many frames), LIFE_CLOSE (ms: every window closed after so long, at random up to 2 x), LIFE_KEEP=1 (window 0 stays open), LIFE_STOP (ms: no callbacks from then on),
+ *   LIFE_VK (Vulkan failures under ZeroFG: vk-fault.c), LIFE_SLOW (ms: a longer pass of the main loop fails), LIFE_STARVED (half seconds without a buffer that are fine: a hang costs one) */
 #include <fcntl.h>
 #include <gbm.h>
 #include <dirent.h>
@@ -12,6 +13,12 @@
 #include <time.h>
 #include "../../bridge/shell/shell.h"
 #include "../../bridge/shell/sharpen.h"
+#ifdef HAVE_SHARPEN_ZFG
+#include "vk-fault.h"
+int zfg_closing(void) __attribute__((weak));
+#else
+static int vkf_report(void) { return 0; }
+#endif
 
 enum { O_SURFACE = 1, O_BUFFER, O_PARAMS, O_CALLBACK, O_MGR };
 struct obj { int kind, gone, busy, win; void (**l)(void); void *data; struct obj *next; };
@@ -182,6 +189,7 @@ int main(int argc, char **argv)
     hz = env("LIFE_HZ", 240); filter = env("LIFE_FILTER", 1); neural = env("LIFE_NEURAL", 0);
     if (!filter) { ww = gw; wh = gh; }
     srand((unsigned)env("LIFE_SEED", 1));
+    long long worst = 0;
     int bad = 0, starved = 0, fd0 = 0, fd1 = 0, opened = 0;
     for (int i = 0; i < n; i++) if (alloc(i, gw, gh) < 0) { puts("SKIP: no GPU"); return 77; }
     for (int r = 0; r < rounds; r++) {
@@ -219,13 +227,19 @@ int main(int argc, char **argv)
         for (int i = 0; i < n; i++) win_close(i);
         /* the teardown is not waited for: it ends on the filter's worker thread, and exit() must not run the GL driver's end beside it */
         for (int i = 0; sharpen_jobs() && i < 3000; i++) usleep(10000);
+#ifdef HAVE_SHARPEN_ZFG
+        for (int i = 0; zfg_closing && zfg_closing() && i < 3000; i++) usleep(10000);  /* an engine whose GPU work hangs is freed when that ends */
+#endif
         printf("round %d: %d fds, %ld kB, %d threads, longest pass of the main loop %.0f ms, %.0f ms in passes over 16 ms\n", r, fds(), rss(), threads(), slow / 1000.0, held / 1000.0);
+        if (slow > worst) worst = slow;
         if (r == 0) fd0 = fds();
         fd1 = fds();
     }
     printf("%d windows opened, %ld frames, %ld commits; buffers back twice %d, back or drawn into while on screen %d, app starved (0.5 s) %d, objects used after their end %d, objects left %ld, fds %d -> %d\n",
            opened, total_frames, total_commits, errs_twice, errs_shown, starved, errs_gone, live_objs, fd0, fd1);
     if (!total_commits) { puts("SKIP: nothing shown"); return 77; }
-    bad = errs_twice || errs_shown || errs_gone || starved || live_objs || fd1 > fd0;
-    return bad;
+    bad = errs_twice || errs_shown || errs_gone || starved > env("LIFE_STARVED", 0) || live_objs || fd1 > fd0;
+    int most = env("LIFE_SLOW", 0), vk = vkf_report();  /* LIFE_SLOW: a longer pass of the main loop (ms) fails */
+    if (most && worst > most * 1000LL) { printf("the main loop stood still for %.0f ms\n", worst / 1000.0); bad = 1; }
+    return bad ? bad : vk;
 }

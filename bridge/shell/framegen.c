@@ -153,11 +153,17 @@ static void harvest(struct fgwin *fg)
     for (int i = 0; i < fg->nq; i++) {
         struct fgpic *p = &fg->q[i];
         struct pollfd pf = { p->fence, POLLIN, 0 };
-        if (!p->ready && (poll(&pf, 1, 0) > 0 || t - p->ms > 1000)) pic_done(fg, p);
+        if (p->ready) continue;
+        int end = poll(&pf, 1, 0) > 0;
+        if (!end && t - p->ms <= FG_HANG_MS) continue;
+        if (!end) fg->hung = 1;
+        pic_done(fg, p);
     }
     for (int i = 0; i < fg->nz; i++) {
         struct pollfd pf = { fg->zq[i].fence, POLLIN, 0 };
-        if (poll(&pf, 1, 0) > 0 || t - fg->zq[i].ms > 1000) {
+        int end = poll(&pf, 1, 0) > 0;
+        if (end || t - fg->zq[i].ms > FG_HANG_MS) {
+            if (!end) fg->hung = 1;
             pic_done(fg, &fg->zq[i]);
             if (fg->s) sharpen_slot_release(fg->s, fg->zq[i].slot);
             fg->zq[i--] = fg->zq[--fg->nz];
@@ -759,8 +765,12 @@ void fgwin_poll(struct window *w)
         fg->on_ms = now_ms();
         fprintf(stderr, "[shell] %s: frame generation is tried again\n", w->title);
     }
-    if (fg->cycle_ms && now_ms() - fg->cycle_ms > FG_CYCLE_MS) { abort_to_plain(fg, 1); return; }  /* no callback for a second (occluded): plain until the next frame */
     harvest(fg);
+    if (fg->hung) {  /* each further picture would hold the app's buffers for a second too: its own frames instead, without GL */
+        fg->hung = 0;
+        if (!fg->dead) { latch_off(fg, "the GPU hangs"); return; }
+    }
+    if (fg->cycle_ms && now_ms() - fg->cycle_ms > FG_CYCLE_MS) { abort_to_plain(fg, 1); return; }  /* no callback for a second (occluded): plain until the next frame */
     if (fg->spb >= 0) {
         struct pollfd pf = { fg->sfence, POLLIN, 0 };
         int ok = poll(&pf, 1, 0) > 0;
@@ -807,7 +817,11 @@ int fgwin_timeout(struct window *w)
     struct fgwin *fg = w->fg;
     if (!fg || !(fg->nq || fg->nz || fg->spb >= 0 || fg->cycle_ms)) return -1;
     if (fg->late && fg->nq && fg->q[0].ready) return 0;    /* drawn since the last poll (arrive's harvest took its fence out of the epoll): commit it now */
-    if (!fg->asleep && !fg->wait_us) return 1000;
+    if (!fg->asleep && !fg->wait_us) {
+        long long t = now_ms(), end = t + 1000;            /* the oldest running draw's hang (harvest) */
+        for (int i = 0; i < fg->nq + fg->nz; i++) { const struct fgpic *p = i < fg->nq ? &fg->q[i] : &fg->zq[i - fg->nq]; if (!p->ready && p->ms + FG_HANG_MS + 1 < end) end = p->ms + FG_HANG_MS + 1; }
+        return end > t ? (int)(end - t) : 0;
+    }
     long long left = (fg->wait_us ? fg->wait_us : fgc_wake_us(fg)) - fgc_mono_us();
     return left <= 0 ? 0 : left > 999000 ? 1000 : (int)((left + 999) / 1000);
 }
