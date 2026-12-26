@@ -307,7 +307,7 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
     const std::string asked = join(inst.stateDir, "autostart-microg");
     if (pkg == "com.google.android.gms" && !exists(asked)) {
         writeFile(asked, "1\n");
-        if (!autostartOn(inst)) {
+        if (!autostartOn(inst) && !exists(join(inst.stateDir, "idle-stop"))) {
             printf("apklayer: Play services delivers push messages to closed apps: turning instance %s always on (`apklayer instance autostart %s off` undoes it)\n",
                    inst.id.c_str(), inst.id.c_str());
             autostartCommand(l, {inst.id, "on"});

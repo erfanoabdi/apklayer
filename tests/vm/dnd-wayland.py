@@ -117,6 +117,7 @@ try:
     # the app's global drag, long-pressed with the real pointer (the app: right half) and released on the source window (its text box: top left)
     instance.keys('abs:750,250', 'down', 'sleep:1000', 'abs:700,250', 'abs:520,240', 'abs:300,220', 'abs:250,200', 'sleep:500', 'up')
     until('the desktop window receiving the app\'s drag', lambda: 'source got local drag' in src_out, 10)
+    assert 'drag icon 48x48' in log(), 'the desktop drag got no icon (the app\'s shadow)'
     print('PASS app drag (DRAG_FLAG_GLOBAL) -> dropped on a desktop window', flush=True)
 finally:
     instance.stop()

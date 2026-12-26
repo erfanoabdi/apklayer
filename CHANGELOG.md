@@ -1,3 +1,8 @@
+## 2026-12-26: The shared storage before the app's first code (Pojav Glow·Worm)
+- Pojav Glow·Worm crashed at its start (`String.equals` on null in checkStorageRoot): it reads Environment.getExternalStorageDirectory in attachBaseContext and keeps it, and got Robolectric's temp directory, of no volume. The directory and its state are set before the Application is created now.
+- Environment.getExternalStorageState(path) says "unknown" for a path on no volume, as Android, not null.
+- New test group `earlystorage`; `nsc` and `density` pass. Pojav reaches its launcher and unpacks its Java runtimes; no Minecraft version was started.
+
 ## 2026-12-26: frame generation, third round, merged (RTX 5060 Ti PC, hidden KWin; no real game, real monitor, AMD, Intel or phone)
 The four entries below and the menus together: 93 unit tests pass, 3 skipped; `framegen-window.py` passes all 9 cases; old against new under load (60 Hz x2, 144 Hz x4; spare, half, full-long, bound-long, game25, game40; one run each) no difference over 2.2 ms or 1 % of the pictures. All 162 GL shaders compile on Mesa (llvmpipe).
 - ZeroFG without our second pass (the default on integrated GPUs, `APKLAYER_FRAMEGEN_HYBRID=0`) never started on NVIDIA in the shell: a new instance's fence was 0, not -1, so GL waited on the GPU for file 0 and after 10 s that passed for a GPU reset, over and over. In the code since 2026-12-12. Mesa not checked: AMD worked in the short runs of this week. New case `integrated-x2-30`.
@@ -13,6 +18,22 @@ The four entries below and the menus together: 93 unit tests pass, 3 skipped; `f
 - Now each window has a lock of its own, and the common one is held only to look a window up. 8 of 8 runs show every frame (light 162 to 163, 40 ms: 91 in 2 s). Window kinds (vsync, novsync, msaa, 10 bit, fp16) made and destroyed in turn: no error on Vega 8, and on an RTX 5060 Ti without ANGLE the same rates as before. Not run: a real game, Intel, arm64.
 - The frame pace (`APKLAYER_FRAME_PACE=1`) in that app: it never began, as after Mesa's swap the last frame always looks done; now looked at before the swap, it begins, and gains nothing: 40 ms frames at 1080p, 60 Hz x2, two runs a side, 18.9 and 18.6 -> 18.9 and 18.9 pictures/s, 145 and 147 -> 146 and 146 ms old. The app's frame goes through SurfaceFlinger's copy first (likely: that misses the 2 ms gap and waits behind the game's next frame); the test client has no such step, so its figures below do not hold for apps. It stays off.
 - hello-glbench: scene `fill<n>` (n times round the loop; an app does not see `GLBENCH_ITER`).
+
+## 2026-12-26: turn an instance off when no app is open (#25)
+- `apklayer instance idle-stop <id> on|off`, a switch on the manager's instance page with a warning. The hub then ignores background component hosts and started services, and runs `apklayer stop` when the last app closes; it turns always-on off, and setup and a microG install leave it off. UTM: `push` (new phase idle-stop) passes; the page was looked at at 700 px, not on a phone.
+
+## 2026-12-26: Godot 4 shader crash on x86_64: the arm64 build only, translator bug suspected (MacBook; no fix)
+- Pomodorot 0.13.3 (F-Droid, arm64 through berberis): Godot's built-in glslang rejects its own shaders ('max' ambiguous, 'return' type does not match, double to float) with null shaders, then SIGSEGV. The same with `translation-mode lite` and the default two gears; the x86_64 build of the same release: none. `interpret` showed none in 30 s, but whether it got as far as compiling shaders was not checked. The Godot 4.3 editor's Mobile and Compatibility scenes pass translated (group `godot` needs Vulkan's "Using Device" line, which did not reach the log there; checked by the magenta screenshot).
+- Also: the native `fault-chain` test passes on this host; its Debian 13 failure was already gone on 2026-12-26.
+
+## 2026-12-26: ARM bridge: an app's data folder is allowed by full path, not searched by name (PR #27 follow-up)
+- The bridge namespace got the data folder as search path and permitted path; now only as permitted path, as Android's (`native_bridge.c`, NativeLoader). hello-arm64 asserts it: a copy of its library in the data folder is not found by name and loads by path. MacBook x86_64 (berberis arm64), PASS.
+
+## 2026-12-26: the desktop drag has an icon
+- The app's drag shadow is the icon of the desktop drag it turns into (MSG_DRAG_ICON 62, bridge/shell/dragicon.c). UTM: `dnd-wayland` checks the shell made a 48x48 icon; how it looks was not captured.
+
+## 2026-12-26: PR #27 without its Redex part
+- Removed DynamicAnalysisStrip (profiling calls of one build tool's instrumentation): no per-app code (owner). The other parts match code by shape. Converter ABI 17. Instagram's largest methods may be stubs again.
 
 ## 2026-12-26: frame generation behind a game of one render pass a frame, NVIDIA (RTX 5060 Ti, hidden KWin; test loads, no Android app)
 - KWin and the shell got the GPU once a game frame behind such a game. GLES apps run on ANGLE (Vulkan) on NVIDIA by default, which also puts glFlush off to the end of the pass. Now ANGLE ends and submits a long pass about every 2 ms while frame generation is on in the settings (patches/angle 0009, `ANGLE_SPLIT_RENDER_PASS_MS`, cli/env.cpp).
@@ -42,6 +63,9 @@ With an empty shader cache (first start on a PC, or after a driver update) NVIDI
 
 ## 2026-12-26: Halium `media = device`: the HIDL allocator from the device (#26, not checked on a phone)
 The reporter's logs (Ubuntu Touch, Fairphone 5): playing a voice message failed to start the opus decoder, `ACodec: hidl allocator on port 0 is null` (NO_MEMORY): the device's OMX codecs take their byte buffers from `android.hidl.allocator@1.0`, which nothing in the instance serves. The media domain now forwards it to the host's hwservicemanager (`cli/providers.cpp`); where the device has none, nothing changes. Not built or run: no Halium device here.
+
+## 2026-12-26: processinfo without a camera
+- With no camera provider nothing served `processinfo`, and ResourceManagerService waited through its retries (10 s in #26's log). The stack now starts cameraserver when that name is looked up. UTM: `servicetool check processinfo` not found before, found after its start; `camera`, `codec2`, `camera-ndk` pass. The stall itself was not timed.
 
 ## 2026-12-26: drag and drop across an app's windows
 - A drag started in one window drops on another of the app's windows (a popup, a dialog). UTM: `dnd-wayland` drops on a PopupWindow; `view` passes.

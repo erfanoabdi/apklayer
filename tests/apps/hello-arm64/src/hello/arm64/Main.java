@@ -34,6 +34,7 @@ public class Main extends Activity {
     private static native String fidelity();
     private static native String oldHandlers();
     private static native String probeEnv();
+    private static native int dataLibrary(String path);
     private static native String zipDiff();
     private static String getPrimaryCpuAbi(android.content.pm.ApplicationInfo ai) { return field(ai, "primaryCpuAbi"); }
     private static String getSecondaryCpuAbi(android.content.pm.ApplicationInfo ai) { return field(ai, "secondaryCpuAbi"); }
@@ -139,10 +140,16 @@ public class Main extends Activity {
         log("profile " + android.os.Build.MANUFACTURER + " / " + android.os.Build.MODEL + " / " + android.os.Build.DEVICE + " / " + android.os.Build.BOARD + " / "
                 + android.os.Build.HARDWARE + " / " + android.os.Build.FINGERPRINT);
         log("profile cpu " + cpuProfile());
+        // a library in the app's data folder: loads by full path, is not found by name
+        java.io.File probe = new java.io.File(getDataDir(), "libdataprobe.so");
+        try { java.nio.file.Files.copy(new java.io.File(ai.nativeLibraryDir, "libhello.so").toPath(), probe.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING); }
+        catch (java.io.IOException e) { throw new AssertionError(e); }
+        int dataLib = dataLibrary(probe.getPath());  // 1: not by name, 2: by path
+        log("data folder library " + (dataLib == 3 ? "ok" : "WRONG bits " + dataLib));
         String zd = zipDiff();
         for (String line : zd.split("\n")) log("zipdiff " + line);  // Fennec x86 part 8: identical lines on arm64 and under the translator
         boolean ok = "aarch64".equals(cpu) && first == warm && call == 42 && thread == 100 && overloads && errno == 222 && fault == 1 && stack == 1 && sigq == 1
-                && auxv == 1 && verdef == 1 && handlers.isEmpty() && ids && proc == 15
+                && auxv == 1 && verdef == 1 && handlers.isEmpty() && ids && proc == 15 && dataLib == 3
                 && zd.contains("found 700 wrong 0") && zd.contains("greprefs@0") && zd.contains("siglongjmp=7");
         log(ok ? "PASS" : "FAIL first=" + first + " warm=" + warm);
         long t7 = System.nanoTime();

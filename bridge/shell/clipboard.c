@@ -467,10 +467,11 @@ static void src_cancelled(void *d, struct wl_data_source *s)
 {
     (void)d;
     if (s == our_source) our_source = NULL;
+    else dragicon_done();  /* a cancelled drag */
     source_destroy(s);
 }
 static void src_dnd_drop(void *d, struct wl_data_source *s) { (void)d; (void)s; }
-static void src_dnd_finished(void *d, struct wl_data_source *s) { (void)d; source_destroy(s); }  /* drags only: a selection's source never gets it */
+static void src_dnd_finished(void *d, struct wl_data_source *s) { (void)d; dragicon_done(); source_destroy(s); }  /* drags only: a selection's source never gets it */
 static void src_action(void *d, struct wl_data_source *s, uint32_t a) { (void)d; (void)s; (void)a; }
 static const struct wl_data_source_listener src_listener = {
     .target = src_target, .send = src_send, .cancelled = src_cancelled,
@@ -518,7 +519,9 @@ void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, si
     if (uris) wl_data_source_offer(s, "text/uri-list");
     if (drag_from) {  /* destroyed when the compositor says finished or cancelled */
         if (wl_data_source_get_version(s) >= WL_DATA_SOURCE_SET_ACTIONS_SINCE_VERSION) wl_data_source_set_actions(s, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
-        wl_data_device_start_drag(data_dev, s, drag_from, NULL, last_input_serial);
+        int scale = pointer_drag_scale();
+        wl_data_device_start_drag(data_dev, s, drag_from, dragicon_surface(), last_input_serial);
+        dragicon_show(scale);
         pointer_drag_taken();
         if (debug_input) fprintf(stderr, "[shell] drag from app (%zu bytes text)\n", tlen);
         return;

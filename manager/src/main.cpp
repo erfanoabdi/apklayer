@@ -132,9 +132,9 @@ public:
         if (!found) current_.clear();
         b.set_has_current_app(!current_.empty());
         auto instances = std::make_shared<slint::VectorModel<InstanceEntry>>();
-        bool running = false, binder = false;
+        bool running = false, binder = false, idleStop = false;
         for (const auto& r : s.instances) {
-            if (field(r, 0) == cli_.instance) binder = field(r, 2) == "1";
+            if (field(r, 0) == cli_.instance) binder = field(r, 2) == "1", idleStop = field(r, 5) == "1";
             InstanceEntry e;
             e.id = slint::SharedString(field(r, 0));
             e.running = field(r, 1) == "1";
@@ -146,6 +146,7 @@ public:
         }
         b.set_instances(instances);
         b.set_instance_running(running);
+        b.set_idle_stop(idleStop);
         std::string vpn;  // the instance's VPN (an app's VpnService, docs/VPN.md): "<session> (<app>), <all traffic|some routes>"
         for (const auto& r : s.vpn) if (field(r, 0) == "VPN") vpn = field(r, 2) + " (" + field(r, 1) + "), " + field(r, 5);
         b.set_vpn_text(slint::SharedString(vpn));
@@ -695,6 +696,7 @@ private:
                       refresh();
                   });
         });
+        b.on_set_idle_stop([this](bool on) { action(on ? "Turning it off when idle" : "Keeping it on", {"instance", "idle-stop", cli_.instance, on ? "on" : "off"}); });
         b.on_set_autostart([this](slint::SharedString id, bool on) { action(on ? "Turning always-on mode on" : "Turning always-on mode off", {"instance", "autostart", std::string(id), on ? "on" : "off"}, std::string(id)); });
         b.on_disconnect_vpn([this] { action("Disconnecting the VPN", {"vpn", "disconnect"}); });
         b.on_stop_instance([this](slint::SharedString id) { action("Stopping the instance", {"stop"}, std::string(id)); });

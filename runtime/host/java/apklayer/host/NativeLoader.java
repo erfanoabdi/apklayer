@@ -46,7 +46,7 @@ public final class NativeLoader {
     private static native int callOnLoad(long fn, ClassLoader loader);
 
     /** The native bridge (native_bridge.c): null when ready, else why not. */
-    private static native String bridgeInit(String bridge, String isa, String libdir, String codeCache);
+    private static native String bridgeInit(String bridge, String isa, String libdir, String dataDir, String codeCache);
 
     private static native long bridgeLoad(String path);
 
@@ -263,8 +263,7 @@ public final class NativeLoader {
             if (!arm.isFile()) arm = new File(nativeRoot, "arm32-bridge/libapklayer_arm32.so");
             String library = "arm".equals(bridge()) ? arm.getPath() : "libberberis_" + bridge() + ".so";  // docs/ARM32.md
             String appData = "/data/user/0/" + System.getProperty("apklayer.package", "");
-            String libdirs = appPath.isEmpty() ? appData : appPath + ":" + appData;
-            String error = bridgeInit(library, bridge(), libdirs, appData + "/code_cache");
+            String error = bridgeInit(library, bridge(), appPath, appData, appData + "/code_cache");
             if (error != null) throw new UnsatisfiedLinkError("native bridge: " + error);
             System.out.println("[apklayer] native bridge " + bridge() + " ready (" + (System.nanoTime() - start) / 1_000_000 + " ms)");
         }

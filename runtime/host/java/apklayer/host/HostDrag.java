@@ -15,8 +15,7 @@ import org.robolectric.util.ReflectionHelpers;
  * holds the drag is turned into DragEvents here. The app's touch is cancelled, views get STARTED, LOCATION, DROP and ENDED. Main thread only.
  * A DRAG_FLAG_GLOBAL drag with data that leaves the window becomes a desktop drag (the shell's wl_data_device).
  * All the app's windows get STARTED and ENDED, the one under the pointer the rest.
- * shortcut: a window that opens during the drag gets nothing. The shadow is left behind when the drag goes on to the desktop (the compositor's drag
- * has no icon).
+ * shortcut: a window that opens during the drag gets nothing.
  */
 final class HostDrag {
     private static View root;  // the window under the pointer; non-null while a drag is on
@@ -27,7 +26,9 @@ final class HostDrag {
     private static android.graphics.drawable.Drawable shadow;  // on the window's overlay, under the pointer
     private static final android.graphics.Point touch = new android.graphics.Point();
     private static boolean cancelled, global;
-    static java.util.function.Consumer<ClipData> toDesktop;  // null without a shell
+    private static android.graphics.Bitmap picture;  // the shadow's pixels: the desktop drag's icon
+    interface Desktop { void drag(ClipData clip, android.graphics.Bitmap icon, android.graphics.Point hold); }
+    static Desktop toDesktop;  // null without a shell
 
     /** Before the first window: every ViewRootImpl keeps the session it was made with. */
     static void install() {
@@ -64,6 +65,7 @@ final class HostDrag {
         cancelled = false;
         global = wide;
         for (View window : windows) send(window, DragEvent.ACTION_DRAG_STARTED, 0, 0, false);
+        picture = null;
         shadow = draw(builder);
     }
 
@@ -72,7 +74,7 @@ final class HostDrag {
         android.graphics.Point size = new android.graphics.Point();
         builder.onProvideShadowMetrics(size, touch);
         if (size.x <= 0 || size.y <= 0) return null;
-        android.graphics.Bitmap picture = android.graphics.Bitmap.createBitmap(size.x, size.y, android.graphics.Bitmap.Config.ARGB_8888);
+        picture = android.graphics.Bitmap.createBitmap(size.x, size.y, android.graphics.Bitmap.Config.ARGB_8888);
         builder.onDrawShadow(new android.graphics.Canvas(picture));
         android.graphics.drawable.Drawable d = new android.graphics.drawable.BitmapDrawable(root.getResources(), picture);
         d.setAlpha(192);
@@ -112,7 +114,7 @@ final class HostDrag {
         }
         if (action == MotionEvent.ACTION_CANCEL) end(false);
         else if (action == MotionEvent.ACTION_MOVE && global && clip != null && toDesktop != null && outside) {
-            toDesktop.accept(clip);  // the compositor's drag from here: the app gets ENDED, not knowing the outcome
+            toDesktop.drag(clip, picture, touch);  // the compositor's drag from here: the app gets ENDED, not knowing the outcome
             end(false);
         } else {
             move(x, y);

@@ -197,7 +197,7 @@ int clip_copy_in(const char *uris, size_t len, char *dir, size_t size)
 /* The file a message named, read whole and unlinked, or NULL: it must lie in the clip directory (after realpath, so no '..' and no symlink out),
  * be a regular file of ours, and at most `cap` bytes. shortcut: eager read of the whole file (the selection owner needs the bytes at once, and
  * every paste would otherwise ask the JVM again); the cap bounds memory; stream to the pipes if 16 MB is too small */
-static char *take_file(const char *path, size_t cap, size_t *len)
+char *clip_take_file(const char *path, size_t cap, size_t *len)
 {
     char real[PATH_MAX];
     if (!clip_child(path, real, 0)) return NULL;
@@ -231,12 +231,12 @@ void clipboard_set_rich(struct client *c, const uint8_t *p, size_t len)
     }
     char *text = NULL, *html = NULL, *img = NULL, *uris = NULL, dir[PATH_MAX];
     size_t hl = 0, il = 0, ul = 0, tn = tl;
-    if (*str[3]) text = take_file(str[3], CLIP_HTML_MAX, &tn);  /* a text over the message size comes as a file; refused: no text */
+    if (*str[3]) text = clip_take_file(str[3], CLIP_HTML_MAX, &tn);  /* a text over the message size comes as a file; refused: no text */
     else if ((text = malloc(tl + 1))) memcpy(text, p + 4, tl);
     if (!text) tn = 0;
     else text[tn] = 0;
-    if (*str[0]) html = take_file(str[0], CLIP_HTML_MAX, &hl);
-    if (*str[2] && !strncmp(str[1], "image/", 6) && strlen(str[1]) < 64) img = take_file(str[2], CLIP_IMAGE_MAX, &il);
+    if (*str[0]) html = clip_take_file(str[0], CLIP_HTML_MAX, &hl);
+    if (*str[2] && !strncmp(str[1], "image/", 6) && strlen(str[1]) < 64) img = clip_take_file(str[2], CLIP_IMAGE_MAX, &il);
     if (*str[4] && !(uris = clip_files_uris(str[4], &ul, dir, sizeof dir))) clip_rmdir(str[4]);
     if (debug_input) fprintf(stderr, "[shell] clipboard rich from app: text %zu '%s', html '%s' %s, image '%s' %s, files '%s' %s\n", tn, str[3], str[0], html ? "read" : "refused",
                              str[2], img ? "read" : "refused", str[4], uris ? "read" : "refused");

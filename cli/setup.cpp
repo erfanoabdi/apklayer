@@ -304,7 +304,7 @@ int setupCommand(const Layout& layout, const Instance& instance, const std::vect
         writeFile(marker, "1\n");
         // a phone: the instance always on (its stack and hub up from login, the spare ready), so no launch waits for them (~10 s of a cold start
         // on the Volla X23); once, at the first setup: the user's own choice stays (`apklayer instance autostart <id> off`)
-        if (isHalium() && !autostartOn(instance)) autostartCommand(fresh, {instance.id, "on"});
+        if (isHalium() && !autostartOn(instance) && !exists(join(instance.stateDir, "idle-stop"))) autostartCommand(fresh, {instance.id, "on"});
     }
 
     // 5. the optional ones

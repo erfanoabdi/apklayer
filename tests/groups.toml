@@ -399,7 +399,7 @@ run = ["python3 -u tests/vm/units.py"]
 apps = ["hello-push", "hello-pushgms"]
 run = ["python3 -u tests/vm/push.py push", "python3 -u tests/vm/push.py alarm", "python3 -u tests/vm/push.py job", "python3 -u tests/vm/push.py jobs",
        "python3 -u tests/vm/push.py retry", "python3 -u tests/vm/push.py boot",
-       "python3 -u tests/vm/push.py autostart"]
+       "python3 -u tests/vm/push.py autostart", "python3 -u tests/vm/push.py idle-stop"]
 
 [jobs]
 # the platform JobScheduler (hello-jobs): immediate, minimum latency, deadline, periodic listed and cancelled, network ANY, reschedule with backoff, a persisted job of a closed app
@@ -894,6 +894,11 @@ run = ["python3 -u tests/vm/progressbar.py"]
 # F1-F12 arrive as KEYCODE_F1..F12 (keysym_to_android)
 apps = ["hello-input"]
 run = ["python3 -u tests/vm/fkeys.py"]
+
+[earlystorage]
+# the shared storage's directory and state in Application.attachBaseContext, "unknown" for a path on no volume
+apps = ["hello-earlystorage"]
+run = ["tests/vm/earlystorage.sh"]
 
 [nsc]
 # the app's network_security_config in the default trust manager a content provider and Application.onCreate take, component hosts too; another private CA stays refused

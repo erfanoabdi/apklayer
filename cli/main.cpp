@@ -74,6 +74,7 @@ int usage() {
           "  instance create|remove <id>  make an instance (with the kernel binder: prints the setup it still needs) or remove it with its data\n"
           "  instance wipe <id>     stop it and delete everything it saved (app data, files, settings); the instance and the installed apps stay\n"
           "  encrypt enable [--remove-plaintext]|unlock|lock|status|disable|remove-plaintext  app data, storage and /data in a gocryptfs (passphrase on stdin; docs/ENCRYPTED-DATA.md)\n"
+          "  instance idle-stop <id> [on|off]  stop the whole instance once no app is open (no notifications or background work until one is opened again)\n"
           "  instance autostart <id> [on [--no-start]|off]  always-on mode: a systemd user unit starts the instance (stack and hub) at login and keeps it up, its hub never\n"
           "                         exits when idle (background push, alarms, jobs); without on|off: prints the state\n"
           "  prop [list] | set KEY VALUE | unset KEY  the instance's Android property overrides (from its next start)\n"
@@ -169,7 +170,7 @@ int main(int argc, char** argv) {
     Layout layout = Layout::detect(args[0] != "setup" && args[0] != "config" && args[0] != "keymap");  // setup sets the runtime up itself, after replacing a broken one; config needs none
     if (id == "ut" && hasUtData(layout.dataHome)) id = "default";  // old launchers, units and habits
     // a command runs in apklayerd when it runs (its processes are then the daemon's); the internal ones and the daemon itself stay here
-    bool autostart = (args.size() >= 3 && args[0] == "instance" && args[1] == "autostart")  // systemctl --user is the user's, not apklayerd's
+    bool autostart = (args.size() >= 3 && args[0] == "instance" && (args[1] == "autostart" || args[1] == "idle-stop"))  // systemctl --user is the user's, not apklayerd's
                      || (args[0] == "hub" && currentUnit().rfind("apklayer-instance@", 0) == 0);  // the always-on unit's hub is its main process, not apklayerd's child
     static const std::set<std::string> kLocal = {"daemon", "stack-daemon", "stack", "exec", "sandbox-exec", "app-spare", "env", "setup", "config", "keymap", "vpn-guard", "adb", "encrypt"};
     static const std::set<std::string> kStarts = {"run", "open", "component-host", "hub", "stack-daemon", "stack", "exec", "app-spare", "install", "clear-data"};
@@ -250,6 +251,7 @@ int main(int argc, char** argv) {
     if (cmd == "remove-all") return removeAllCommand(layout, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "instances") { listInstances(layout); return 0; }
     if (cmd == "instance" && n >= 3 && args[1] == "autostart") return autostartCommand(layout, std::vector<std::string>(args.begin() + 2, args.end()));
+    if (cmd == "instance" && n >= 3 && args[1] == "idle-stop") return idleStopCommand(layout, std::vector<std::string>(args.begin() + 2, args.end()));
     if (cmd == "instance" && n == 3) return instanceCommand(layout, args[1], args[2]);
     if (cmd == "providers") return providersCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "car") return carCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));

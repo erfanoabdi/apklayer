@@ -90,6 +90,7 @@ int autostartCommand(const Layout& l, const std::vector<std::string>& args) {
     if (state.empty()) { puts(autostartOn(inst) ? "on" : "off"); return 0; }
     if (state != "on" && state != "off") die("instance autostart <id> [on|off]");
     if (state == "on") {
+        unlink(join(inst.stateDir, "idle-stop").c_str());  // the two contradict each other
         makeDirs(unitDir());
         if (!writeFile(join(unitDir(), "apklayer-instance@.service"), unitText(l))) die("cannot write " + join(unitDir(), "apklayer-instance@.service"));
         writeFile(marker, "1\n");
@@ -101,6 +102,20 @@ int autostartCommand(const Layout& l, const std::vector<std::string>& args) {
     unlink(marker.c_str());
     systemctl({"disable", unitName(id)});  // the running hub ends when idle (without --now: apps running in it keep running)
     printf("apklayer: instance %s is no longer always on (its hub ends when idle)\n", id.c_str());
+    return 0;
+}
+
+// `instance idle-stop <id> [on|off]`: the hub stops the whole instance once no app is open (HubDirectory reads the marker).
+int idleStopCommand(const Layout& l, const std::vector<std::string>& args) {
+    const std::string id = args[0], state = args.size() > 1 ? args[1] : "";
+    Instance inst = Instance::open(l, id);
+    std::string marker = join(inst.stateDir, "idle-stop");
+    if (state.empty()) { puts(exists(marker) ? "on" : "off"); return 0; }
+    if (state != "on" && state != "off") die("instance idle-stop <id> [on|off]");
+    if (state == "off") { unlink(marker.c_str()); return 0; }
+    if (autostartOn(inst)) autostartCommand(l, {id, "off"});
+    writeFile(marker, "1\n");
+    printf("apklayer: instance %s stops when no app is open: no notifications, alarms or background work until you open one again\n", id.c_str());
     return 0;
 }
 

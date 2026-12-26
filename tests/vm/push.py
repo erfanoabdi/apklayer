@@ -50,6 +50,7 @@ def close_app(package):
 
 
 def reset():
+    (LOGS / 'idle-stop').unlink(missing_ok=True)
     stop()
     HUB_OUT.unlink(missing_ok=True)
     for name in ('hub.log', 'component-%s.log' % APP, 'app-%s.log' % APP, 'app-%s.log' % GMS, 'autostart'):
@@ -94,6 +95,17 @@ try:
         popups = [l.split('popup=')[1].strip() for l in hub_log().splitlines() if 'notification popup=' in l]
         assert len(popups) > before and popups[-1] not in ('', '0'), 'the hub showed no desktop notification: %s' % popups
         print('PASS push: a closed app woke for com.google.android.c2dm.intent.RECEIVE and its notification reached the desktop (popup %s)' % popups[-1], flush=True)
+    elif PHASE == 'idle-stop':
+        cli('instance', 'idle-stop', LOGS.name, 'on')
+        run_app(APP, 'register')
+        instance.wait_file(LOGS / ('app-%s.log' % APP), '[push] REGISTERED', 90)
+        close_app(APP)
+        wait_hub('idle, exiting', 30)
+        deadline = time.monotonic() + 20
+        while (LOGS / 'stack.pid').exists() and time.monotonic() < deadline: time.sleep(0.5)
+        assert not (LOGS / 'stack.pid').exists(), 'the instance still runs'
+        cli('instance', 'idle-stop', LOGS.name, 'off')
+        print('PASS idle-stop: the closed app left nothing running, the stack stopped', flush=True)
     elif PHASE == 'alarm':
         MARKER.write_text('1\n')
         run_app(APP, 'alarm')

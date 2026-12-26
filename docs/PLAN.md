@@ -23,10 +23,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Ubuntu Touch WhatsApp (#26): media download, logged-out screen and first-sync hang not explained; OMX allocator and microphone grant fixes not checked on a phone.
 - Ubuntu Touch: apklayer's window can stay frozen after switching away during setup, until Lomiri restarts (#18).
 - Ubuntu Touch: Lomiri has no window raise; Back to the caller's window is untested there.
-- Wanted: stop an instance when no app is running (#25; would end background notifications).
 - Droidian: with the screen off, the power saver freezes apklayer, so setup or an app install stalls until it wakes.
 - Droidian: no real sensors when sensorfwd does not answer (seen beside Waydroid's sensor service); apklayer uses the fake ones.
-- Drag and drop: no icon on a drag to the desktop.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
@@ -34,7 +32,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - AIDA64 aborts at render scale 200 (NVIDIA PC).
 - Minecraft: crashes in PairIP check.
 - Bilibili: MediaFormat crash (needs a real key).
-- Godot 4 game crashes compiling shaders (x86_64).
+- Godot 4 game (Pomodorot, arm64 translated) crashes compiling shaders: translator bug suspected (lite and default fail, x86_64 build does not); needs a berberis build.
 - Scoped storage: a later run follows a link to `Android/data` itself made in the app's own data.
 - Frame generation: about 3 ms of latency at 60 Hz on top of the one frame it holds (12 ms on a shared GPU).
 - Frame generation: with an empty shader cache, a new window has none for its first 3 s or more (the render filter alone works; that part is NVIDIA only).
@@ -48,9 +46,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - GLES apps without ANGLE (AMD, Intel): a game that fills the GPU kept its window empty; fixed in source, libapklayer_egl's prebuilts to update; Intel and arm64 not run.
 - cage: our title bar is off the screen, with a black strip below (not in fullscreen).
 - Video with ANGLE on NVIDIA: fixed in source, vulkan.apklayer's prebuilts to update; arm64 not run.
-- Codecs: a reclaim can stall 10 s because `processinfo` is not served (#26 logs; likely no camera service; not reproduced).
+- Codecs, sandbox on and no camera: `processinfo` is not served, so a codec reclaim stalls 10 s.
 - arm32 on x86_64: gamepads, large video.
-- ARM bridge: an app's data folder is now searched for libraries by name, not only allowed (PR #27).
 - Clipboard: no paste in manager on Lomiri; UT copies HTML/images as text.
 - Android Auto: wired rerun, usb-moded handover, fastboot resets, wireless.
 - Build server: stale `.find-ignore`; codec2 crop patch only on the server.

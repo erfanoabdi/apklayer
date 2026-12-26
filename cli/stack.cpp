@@ -657,6 +657,12 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     if (!sensors && staged(l, "libapklayer_sensorservice.so")) start("sensorservice", "libapklayer_sensorservice.so", {});
     // camera = device: the device's HIDL provider through the host hwbinder context, cameraserver over it (libhidl 0003 lists it)
     if (deviceDomain(l, inst, "camera") && staged(l, "libapklayer_cameraserver.so")) lazy("cameraserver", "libapklayer_cameraserver.so", {});
+    // no camera at all: cameraserver still serves "processinfo" on demand, else every codec reclaim waits 10 s for it (#26)
+    if (lazyFd >= 0 && staged(l, "libapklayer_cameraserver.so") && std::none_of(running.begin(), running.end(), [](const auto& r) { return r.name == "cameraserver"; })) {
+        Spawn s = spec("cameraserver", "libapklayer_cameraserver.so", {});
+        s.env["APKLAYER_LAZY_SERVICE"] = "1";
+        running.push_back({"cameraserver", 0, -1, s, 0, {"processinfo"}});
+    }
     if (!tool.empty()) {
         // smoke tools draw on stack 0: give them the same virtual-display sink an app uses
         if (staged(l, "libapklayer_vdisplay.so"))
