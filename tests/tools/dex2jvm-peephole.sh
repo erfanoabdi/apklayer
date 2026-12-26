@@ -10,10 +10,12 @@ echo 'package com.facebook.redex.dynamicanalysis; public class DynamicAnalysis {
 python3 - "$t/T.java" <<'P'
 import sys
 chain = ''.join('a += g(f(g(f(a + %d)))); b = lf(lf(b + a)); ' % i for i in range(40))
+branchy = ''.join('if ((a & %d) != 0) { a = g(f(g(a))); } else { b = lf(lf(lf(b))); a += (int) (b %% 7); } ' % (1 << i % 12) for i in range(40))
 open(sys.argv[1], 'w').write('''import com.facebook.redex.dynamicanalysis.DynamicAnalysis;
 public class T {
   static int f(int x) { return x * 31 + 7; } static int g(int x) { return x ^ (x >>> 3); } static long lf(long x) { return x * 1000003L + 1; }
   static String straight(int a) { long b = 3; %s return a + " " + b; }
+  static String branchy(int a) { long b = 3; %s return a + " " + b; }
   static int handler(int[] arr, int i) {
     DynamicAnalysis.hit(1);
     int x = i * 3 + 1;
@@ -22,9 +24,9 @@ public class T {
   }
   static int only(int a) { try { DynamicAnalysis.hit(a); } catch (RuntimeException e) { System.out.println(e); a = 7; } return a + 1; }
   public static void main(String[] s) {
-    for (int i = 0; i < 12; i++) System.out.println(straight(i * 97) + " " + handler(new int[]{3, 9, 1, 100, 2, 0, 5, 4}, i) + " " + only(i));
+    for (int i = 0; i < 12; i++) System.out.println(straight(i * 97) + " " + branchy(i * 1013) + " " + handler(new int[]{3, 9, 1, 100, 2, 0, 5, 4}, i) + " " + only(i));
   }
-}''' % chain)
+}''' % (chain, branchy))
 P
 javac -nowarn --release 17 -d "$t/k" "$t/T.java" "$t/da/DynamicAnalysis.java"
 mkdir "$t/kd"; "$D8" --release --output "$t/kd" $(find "$t/k" -name '*.class')
