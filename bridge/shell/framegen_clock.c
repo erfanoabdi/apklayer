@@ -298,10 +298,16 @@ double fgc_next_display(struct fgwin *fg, long long now, long long *idx)
     return fg->vs_us + k * per;
 }
 
+/* the newest frame alone (fgc_newest), of a game slower than the display: one picture a turn of the GPU, none of them to be paced. A faster game's (80 fps on 60 Hz)
+ * keep to the refreshes: shown as they were done, 5 ms uneven instead of 0.5 to 2.5 */
+int fgc_one_turn(struct fgwin *fg) { return fg->newest && fg->app_us > 1.5 * fgc_period_us(fg); }
+
 /* the refreshes without a new picture may go by without a commit: once the refresh is measured and is the output's own. After 1000 of them 48 refreshes are
- * committed again, whose callbacks measure it anew (measure_refresh needs one a refresh) */
+ * committed again, whose callbacks measure it anew (measure_refresh needs one a refresh). Always behind a game that fills the GPU (fgc_newest): the compositor
+ * paints once a turn there, and one busy with a repeat takes the next picture a turn later */
 int fgc_may_sleep(struct fgwin *fg)
 {
+    if (fgc_one_turn(fg) && fg->vs_us > 0) return 1;
     if (fg->vs_us <= 0 || fg->cb_n < 16 || fg->per_cnt || fg->per_said) return 0;
     if (++fg->slept > 1048) fg->slept = 0;
     return fg->slept <= 1000;
