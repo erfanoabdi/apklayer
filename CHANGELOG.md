@@ -33,6 +33,9 @@ With an empty shader cache (first start on a PC, or after a driver update) NVIDI
 ## 2026-12-26: Halium `media = device`: the HIDL allocator from the device (#26, not checked on a phone)
 The reporter's logs (Ubuntu Touch, Fairphone 5): playing a voice message failed to start the opus decoder, `ACodec: hidl allocator on port 0 is null` (NO_MEMORY): the device's OMX codecs take their byte buffers from `android.hidl.allocator@1.0`, which nothing in the instance serves. The media domain now forwards it to the host's hwservicemanager (`cli/providers.cpp`); where the device has none, nothing changes. Not built or run: no Halium device here.
 
+## 2026-12-26: processinfo without a camera
+- With no camera provider nothing served `processinfo`, and ResourceManagerService waited through its retries (10 s in #26's log). The stack now starts cameraserver when that name is looked up. UTM: `servicetool check processinfo` not found before, found after its start; `camera`, `codec2`, `camera-ndk` pass. The stall itself was not timed.
+
 ## 2026-12-26: drag and drop across an app's windows
 - A drag started in one window drops on another of the app's windows (a popup, a dialog). UTM: `dnd-wayland` drops on a PopupWindow; `view` passes.
 

@@ -47,7 +47,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - AMD integrated, full GPU: `APKLAYER_FRAME_PACE=1` helps but is off; run it in an Android app, ship the libraries, then decide the default; a full load can reset the compute ring.
 - cage: our title bar is off the screen, with a black strip below (not in fullscreen).
 - Video with ANGLE on NVIDIA: fixed in source, vulkan.apklayer's prebuilts to update; arm64 not run.
-- Codecs: a reclaim can stall 10 s because `processinfo` is not served (#26 logs; likely no camera service; not reproduced).
+- Codecs, sandbox on and no camera: `processinfo` is not served, so a codec reclaim stalls 10 s.
 - arm32 on x86_64: gamepads, large video.
 - ARM bridge: an app's data folder is now searched for libraries by name, not only allowed (PR #27).
 - Clipboard: no paste in manager on Lomiri; UT copies HTML/images as text.
