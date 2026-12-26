@@ -18,6 +18,9 @@ ANGLE
 - A build no longer changes another build's ANGLE: the libraries are chosen per process (`APKLAYER_ANGLE_LIBS`), no links are written into the runtime. New test `angle-packages`. Not run in an app under `APKLAYER_SANDBOX=1`, nor on a phone.
 - The server's vulkan.apklayer with ANGLE on the RTX: `native-surface` passes three times each with x86_64 and x86_64_v3 (two more runs stalled at startup, before any video), the shipped one fails; a new 1280x720 clip matches BT.709 within 1 and BT.601 exactly. hwbitmap, vulkan-present and gles1 pass. arm64 not run. The prebuilts are not updated yet.
 
+## 2026-12-26: the Android keyboard shows its window
+- The keyboard's process draws onto the focused app's screen layer (SurfaceFlinger composes it into that window), sized like it; the app gets its height as the IME inset and hands it the touches, over two Messengers in the EditorInfo (HostImeWindow). No shell or Android-side change. UTM: `input` passes, with `ime-bind` checking the pixels, a touch that types, the inset and its end when the keyboard dies.
+
 ## 2026-12-25: video frames as textures with ANGLE (NVIDIA)
 - Build log (server `aer_erfan_ubuntu`): vulkan.apklayer for gsi_x86_64 (x86_64 and x86_64 v3) and gsi_arm64, incremental.
 - Cause: vulkan.apklayer had no VkFormat for any YUV buffer, so ANGLE refused a decoded NV12 frame (eglCreateImage 0x300c) and SurfaceTexture.updateTexImage failed. The driver was never asked: the RTX 5060 Ti (620.70.10) samples and imports NV12 LINEAR and at five block-linear modifiers.

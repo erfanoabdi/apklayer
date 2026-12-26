@@ -117,7 +117,7 @@ public final class AppHost implements Runnable {
                 hostResize(w, h, scalePct, dpi, navPx);
                 // the host's on-screen keyboard (the phones' Maliit): the IME's insets, apart from the bar; softInputMode does the rest
                 if (imePx != imeShown) System.out.println("[apklayer] host keyboard " + (imeShown = imePx) + " px");
-                org.robolectric.shadows.NavigationBarInset.setIme(imePx);
+                org.robolectric.shadows.NavigationBarInset.setIme(Math.max(imePx, HostImeWindow.height()));
             }
 
             @Override

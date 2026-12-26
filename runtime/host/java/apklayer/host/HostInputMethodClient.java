@@ -30,12 +30,14 @@ final class HostInputMethodClient {
     static void follow(View editor) {
         if (editor == served || !HubClient.connected()) return;
         served = editor;
+        if (editor == null) HostImeWindow.inset(0);
         if (editor == null) { calls.execute(() -> HubClient.current().finishInput()); return; }
         EditorInfo info = new EditorInfo();
         info.packageName = editor.getContext().getPackageName();
         info.fieldId = editor.getId();
         InputConnection connection = editor.onCreateInputConnection(info);
         if (connection == null) { calls.execute(() -> HubClient.current().finishInput()); return; }
+        HostImeWindow.offer(info);
         try {
             Object remote = ReflectionHelpers.callConstructor(Class.forName("android.view.inputmethod.RemoteInputConnectionImpl"),
                     ClassParameter.from(Looper.class, Looper.getMainLooper()), ClassParameter.from(InputConnection.class, connection),
