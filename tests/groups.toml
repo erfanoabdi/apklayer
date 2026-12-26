@@ -458,6 +458,10 @@ optional = true
 alone = true  # it measures timing
 run = ["python3 -u tests/vm/framegen-window.py"]
 
+[gl-split]  # ANGLE on NVIDIA: a render pass submitted in pieces (patches/angle 0009) draws the same pictures; a Linux ANGLE built with the patch: tests/vm/gl-split.py <dir>
+optional = true
+run = ["python3 -u tests/vm/gl-split.py"]
+
 [render-scale]  # the per-app render scale of a fullscreen game (APKLAYER_RENDER_SCALE, settings render-scale[.<package>])
 needs = ["com.android.test.uibench"]
 run = ["python3 -u tests/vm/render-scale.py"]

@@ -3,10 +3,11 @@
 no pass or fail (that is framegen-window.py, whose hidden KWin and test game this uses; the desktop is not touched, no Android). The load is real GPU work:
 of a process of its own (tests/hals/gpu-load.c: a share of the time, in long or short passes) and / or of the test game itself (framegen-client.c). Both ask for
 the low priority an app's GL context has (aosp/hals/graphics/GpuPriority.h). At most 45 s of load for one command.
-  BUILD=<meson build dir> framegen-load.py [--runs N] [--seconds S] [--fg N] [--fps N] [--filter F] [--size WxH] [--normal] [--no-trace] [--raw DIR] [--flush N] [--shell DIR] [--k K] [case ...]
+  BUILD=<meson build dir> framegen-load.py [--runs N] [--seconds S] [--fg N] [--fps N] [--filter F] [--size WxH] [--normal] [--no-trace] [--raw DIR] [--flush N] [--shell DIR] [--angle DIR] [--k K] [case ...]
     a case game<ms> (game16): the test game draws a real game's render passes (tests/hals/gpu-scene.h), so many ms of GPU work a frame, 15 % more or less over 4 s;
       --fps is then the game's own limit, and "held" counts against the frames it really gets done. vk<ms>: by Vulkan (gpu-scene-vk.h: one vkQueueSubmit a frame). +load behind it: with the load process of "half" beside it
     --shell DIR: the shell of another build dir (old against new under the very same game)   --k K: the scene's amount of work, not measured anew
+    --angle DIR: the test game draws through the Linux ANGLE there (Vulkan), as an Android game does on NVIDIA; ANGLE_* of the environment reach it
     --flush N: both loads submit every N passes; else a frame of theirs is one submission, and on NVIDIA nobody else gets the GPU before its end (a real game's
       frame is a submission a render target or finer)
     --no-trace: only the shell's own statistics (12 s or more), to see what the trace itself costs
@@ -55,6 +56,7 @@ CASES = {'spare':          (None, None),
          'full-long':      ((100, 8), None),
          'bound-short':    (None, (80, 0.5)),
          'bound-long':     (None, (5, 8)),
+         'one-draw':       (None, (1, 40)),
          'both':           ((100, 2), (10, 2))}
 
 
@@ -149,10 +151,17 @@ def run(name, a, rate, keep, scene):
     busy = ''
     try:
         env = dict(session.env, **{k: v for k, v in os.environ.items() if k.startswith('FG_')}, APKLAYER_WINDOW_OPEN='fullscreen', APKLAYER_NAVBAR='off', APKLAYER_RENDER_FILTER=a.filter, **({'FG_SCENE': scene[name.split('+')[0]]} if game else {}), **({'FG_SCENE_VK': '1'} if name.startswith('vk') else {}))
+        if a.angle:  # by the names the client was linked to
+            libs = session.run / 'angle'
+            libs.mkdir()
+            for want, have in ('libEGL.so.1', 'libEGL_angle.so'), ('libGLESv2.so.2', 'libGLESv2_angle.so'), ('libGLESv2_angle.so', 'libGLESv2_angle.so'): (libs / want).symlink_to(Path(a.angle).resolve() / have)
+            env.update({k: v for k, v in os.environ.items() if k.startswith('ANGLE_')}, LD_LIBRARY_PATH=str(libs), ANGLE_DEFAULT_PLATFORM='vulkan', VK_DRIVER_FILES=str(libs / 'icd.json'))
+            (libs / 'icd.json').write_text('{"file_format_version": "1.0.0", "ICD": {"library_path": "libEGL_nvidia.so.0", "api_version": "1.4.300"}}')  # NVIDIA's other entry (libGLX_nvidia) needs an X display
         total = a.seconds + WARM + 1
         cmd = [str(CLIENT), 'fg.test', str(a.fps), str(total + 26), *map(str, size), '6', '8'] + ([str(int(burn[1] * rate)), str(burn[0])] if burn else ['0', '0'] if game else [])
         with open(session.run / 'client.log', 'w') as out: client = subprocess.Popen(cmd, env=env, stdout=out, stderr=subprocess.STDOUT)
-        session.until('picture', lambda: 'framegen: ' in session.log() if a.no_trace else trace.exists() and '\nP ' in trace.read_text(), 25)
+        try: session.until('picture', lambda: 'framegen: ' in session.log() if a.no_trace else trace.exists() and '\nP ' in trace.read_text(), 25)
+        except BaseException: print('the test game: %s %s' % (client.poll(), (session.run / 'client.log').read_text()[-1500:])); raise
         if load:
             with open(session.run / 'load.log', 'w') as out:
                 burner = subprocess.Popen([str(LOAD), str(rate), str(load[0]), str(load[1]), str(total)] + ([] if a.normal else ['low']), stdout=out, stderr=subprocess.STDOUT)
@@ -189,7 +198,7 @@ def run(name, a, rate, keep, scene):
 ap = argparse.ArgumentParser()
 ap.add_argument('--runs', type=int, default=1); ap.add_argument('--seconds', type=float, default=8); ap.add_argument('--fg', type=int, default=2)
 ap.add_argument('--fps', type=float, default=30); ap.add_argument('--filter', default='sgsr1'); ap.add_argument('--size', default='1280x720')
-ap.add_argument('--hz', type=int, default=60); ap.add_argument('--normal', action='store_true'); ap.add_argument('--no-trace', action='store_true'); ap.add_argument('--raw'); ap.add_argument('--flush', type=int, default=0); ap.add_argument('--shell'); ap.add_argument('--k'); ap.add_argument('case', nargs='*')
+ap.add_argument('--hz', type=int, default=60); ap.add_argument('--normal', action='store_true'); ap.add_argument('--no-trace', action='store_true'); ap.add_argument('--raw'); ap.add_argument('--flush', type=int, default=0); ap.add_argument('--shell'); ap.add_argument('--angle'); ap.add_argument('--k'); ap.add_argument('case', nargs='*')
 a = ap.parse_args()
 HZ = a.hz
 if a.shell and (BUILD / 'bridge/hals/graphics/libkwin-nvidia.so').exists() and not (Path(a.shell) / 'bridge/hals/graphics/libkwin-nvidia.so').exists():
