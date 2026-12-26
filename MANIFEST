@@ -59,3 +59,5 @@ x86_64 webview: com.android.webview 156.0.8078.47, sha256 a98312a1427ca5c029e300
 2026-12-26: libapklayer_egl and vulkan.apklayer (arm64 0545deee/e062e0ed, x86_64 82120e2e/51a345a4, x86_64_v3 9607f89b/28ec7053): a lock for each EGL window, YUV buffers as external formats, APKLAYER_FRAME_PACE (off); vendor/apklayer-wgpu builds (main CHANGELOG "Build log"). x86_64_v3 run in test apps on Vega 8 and an RTX 5060 Ti; arm64 and plain x86_64 not run
 
 2026-12-26: arm64 libsfplugin_ccodec, libcodec2_client (frameworks/av 0001-0009; 0007, 0008 were missing), libapklayer_cameraserver (av 0009, the 2026-12-21 build checked on haydn)
+
+2026-12-26: libberberis_arm64 x86_64 and x86_64_v3 with binary_translation_lite 0429 (lite mem-elim: a load pair over its own base)
