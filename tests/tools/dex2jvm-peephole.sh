@@ -1,6 +1,6 @@
 #!/bin/sh
 # dex2jvm: the oversize retry's transforms, forced on for small methods, keep behaviour (-Xverify:all, output as the plain JVM's):
-# a catch handler reads a register the throwing instruction writes (profiling calls stripped), and f(g(x)) chains cut by the splitter.
+# a catch handler reads a register the throwing instruction writes (profiling calls stripped), a try block holding only a profiling call, and f(g(x)) chains cut by the splitter.
 # Needs a JDK and d8 (D8=, else the newest Android SDK build-tools). Runs on the build host.
 set -e
 repo=$(cd "$(dirname "$0")/../.." && pwd); t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
@@ -20,8 +20,9 @@ public class T {
     try { x = arr[i]; DynamicAnalysis.hit(2); x = arr[x]; } catch (ArrayIndexOutOfBoundsException e) { return x; }
     return x + 1000;
   }
+  static int only(int a) { try { DynamicAnalysis.hit(a); } catch (RuntimeException e) { System.out.println(e); a = 7; } return a + 1; }
   public static void main(String[] s) {
-    for (int i = 0; i < 12; i++) System.out.println(straight(i * 97) + " " + handler(new int[]{3, 9, 1, 100, 2, 0, 5, 4}, i));
+    for (int i = 0; i < 12; i++) System.out.println(straight(i * 97) + " " + handler(new int[]{3, 9, 1, 100, 2, 0, 5, 4}, i) + " " + only(i));
   }
 }''' % chain)
 P

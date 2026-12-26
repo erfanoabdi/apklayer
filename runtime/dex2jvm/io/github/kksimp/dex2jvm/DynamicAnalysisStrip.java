@@ -61,6 +61,16 @@ final class DynamicAnalysisStrip {
             any = true;
         }
         if (!any) return decoded;
+        // a try range must keep something that can throw: without it the handler is unreachable and the emitted frames break
+        for (DexCode.Try t : code.tries()) {
+            int lo = lowerBound(codeInsns, t.startAddress()), hi = lowerBound(codeInsns, t.endAddress());
+            boolean throwing = false;
+            for (int k = lo; k < hi; k++) {
+                int op = codeInsns.get(k).opcode();
+                throwing |= !removed[k] && Opcodes.canThrow(op) && TypeInference.familyOf(op) != TypeInference.F_CONST_STRING;
+            }
+            if (!throwing) for (int k = lo; k < hi; k++) removed[k] = false;
+        }
 
         int regs = code.registersSize();
         int words = Math.max(1, (regs + 63) / 64);
