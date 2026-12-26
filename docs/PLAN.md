@@ -12,7 +12,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## Next release
 - The prebuilts commits with av 0007-0009 (arm64) and berberis 0429 (x86_64) are local (`av-prebuilts`): to push and pin.
-- x86_64 and x86_64_v3 prebuilts lack av 0007 and the codec2 output crop rect.
 
 ## Droidian
 - Vendor codec service can deadlock and needs a reboot.

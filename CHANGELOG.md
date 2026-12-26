@@ -4,6 +4,11 @@ mobile-power-saver (on logind's idle hint, some 30 s after the screen goes off) 
 ## 2026-12-26: Droidian: a still page stayed blank
 A WAYLAND_DEBUG shell during blank starts of hello.wvprobe: the last buffer was committed about 0.1 s after "page finished" with full damage, the frame callback answered, and the screen still showed the previous picture 10 s later; a later grim showed the page with no new commit. So phoc (hwcomposer, android_wlegl) had the frame and did not show it. The shell now commits a gralloc window's last frame once more after 100 ms without a new one. Volla Quintus: blank in 4 of 7 starts before, 0 of 6 with the new shell (grim).
 
+## 2026-12-26: x86_64 and x86_64_v3 codec libraries
+- Build log (server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, `APKLAYER_NATIVE_BRIDGE=arm64`, `flock -n ~/los24-build.lock m libsfplugin_ccodec libcodec2_client libapklayer_codec2`, incremental, nothing removed, logs `~/los24-build-x86codec*.log`; v3 with `bash ~/los24-build-x86v3.sh ~/x86v3-codec1226.txt`): `aosp/hals/media` (without `services/`) added to the partial copy `vendor/apklayer-wgpu`. Result: both built (`BUILDEXIT=0`).
+- Local prebuilts commit (branch `x86-codec-prebuilts`, not pushed): x86_64 and x86_64_v3 libapklayer_codec2 (output crop rect, from the `-wgpu` copy, hence the lock rows' new origin), libsfplugin_ccodec (av 0007), libcodec2_client (av 0008). av 0009 is in the camera service and only concerns Halium HIDL cameras: the x86 cameraserver is not rebuilt. Against the old libraries the dynamic symbols differ only by what the changes add.
+- Checked on the MacBook (x86_64, no sound), baseline (`APKLAYER_X86_64_V3=0`) and v3: `tests/vm/codec2.sh` and `tests/vm/native-media.py` pass. One earlier codec2.sh run with the old v3 libraries ended with servicemanager aborting (status 134); two more runs with them passed, as did three with the new ones.
+
 ## 2026-12-26: processinfo in the sandbox too
 - Without lazy services (the sandbox) and with no camera, cameraserver now runs from the start for `processinfo`; the stack does not wait for it (it registers only once the hub answers). UTM sandbox: `check processinfo` found (not found before); `sandbox`, `camera`, `codec2` pass.
 
