@@ -11,7 +11,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Next release
-- The prebuilts commits with av 0007-0009 (arm64) and berberis 0429 (x86_64) are local (`av-prebuilts`): to push and pin.
+- The next release needs a new runtime version and prebuilts pin (`tools/release/versions`, `nix/prebuilts.nix`).
 
 ## Droidian
 - Vendor codec service can deadlock and needs a reboot.
