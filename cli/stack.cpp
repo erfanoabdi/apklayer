@@ -658,10 +658,17 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     // camera = device: the device's HIDL provider through the host hwbinder context, cameraserver over it (libhidl 0003 lists it)
     if (deviceDomain(l, inst, "camera") && staged(l, "libapklayer_cameraserver.so")) lazy("cameraserver", "libapklayer_cameraserver.so", {});
     // no camera at all: cameraserver still serves "processinfo" on demand, else every codec reclaim waits 10 s for it (#26)
-    if (lazyFd >= 0 && staged(l, "libapklayer_cameraserver.so") && std::none_of(running.begin(), running.end(), [](const auto& r) { return r.name == "cameraserver"; })) {
-        Spawn s = spec("cameraserver", "libapklayer_cameraserver.so", {});
-        s.env["APKLAYER_LAZY_SERVICE"] = "1";
-        running.push_back({"cameraserver", 0, -1, s, 0, {"processinfo"}});
+    // (no lazy services, as in the sandbox: it runs from the start)
+    if (staged(l, "libapklayer_cameraserver.so") && std::none_of(running.begin(), running.end(), [](const auto& r) { return r.name == "cameraserver"; })) {
+        if (lazyFd < 0) {  // not waited for at readiness: with no camera it registers only once the hub answers its permission checks
+            start("cameraserver", "libapklayer_cameraserver.so", {});
+            running.back().names = {"processinfo"};
+        }
+        else {
+            Spawn s = spec("cameraserver", "libapklayer_cameraserver.so", {});
+            s.env["APKLAYER_LAZY_SERVICE"] = "1";
+            running.push_back({"cameraserver", 0, -1, s, 0, {"processinfo"}});
+        }
     }
     if (!tool.empty()) {
         // smoke tools draw on stack 0: give them the same virtual-display sink an app uses
@@ -677,7 +684,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     if (staged(l, "libapklayer_audioserver.so")) waitFor.push_back("media.audio_policy");
     if (sensors && staged(l, "libapklayer_sensorservice.so")) waitFor.push_back("sensorservice");  // the HAL listed its sensors (sensor_features) by then
     for (const Service& s : running)  // an app's first camera list (the provider joins cameraserver whenever it registers); started on first use: no wait
-        if (s.name == "cameraserver" && s.pid > 0) waitFor.push_back("media.camera");
+        if (s.name == "cameraserver" && s.pid > 0 && s.names.empty()) waitFor.push_back("media.camera");  // names: the one for "processinfo" only
     std::vector<int> waiters;
     for (const std::string& svc : waitFor) {
         Spawn w;
