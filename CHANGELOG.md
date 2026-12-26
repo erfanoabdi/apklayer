@@ -1,3 +1,8 @@
+## 2026-12-26: The shared storage before the app's first code (Pojav Glow·Worm)
+- Pojav Glow·Worm crashed at its start (`String.equals` on null in checkStorageRoot): it reads Environment.getExternalStorageDirectory in attachBaseContext and keeps it, and got Robolectric's temp directory, of no volume. The directory and its state are set before the Application is created now.
+- Environment.getExternalStorageState(path) says "unknown" for a path on no volume, as Android, not null.
+- New test group `earlystorage`; `nsc` and `density` pass. Pojav reaches its launcher and unpacks its Java runtimes; no Minecraft version was started.
+
 ## 2026-12-26: frame generation, third round, merged (RTX 5060 Ti PC, hidden KWin; no real game, real monitor, AMD, Intel or phone)
 The four entries below and the menus together: 93 unit tests pass, 3 skipped; `framegen-window.py` passes all 9 cases; old against new under load (60 Hz x2, 144 Hz x4; spare, half, full-long, bound-long, game25, game40; one run each) no difference over 2.2 ms or 1 % of the pictures. All 162 GL shaders compile on Mesa (llvmpipe).
 - ZeroFG without our second pass (the default on integrated GPUs, `APKLAYER_FRAMEGEN_HYBRID=0`) never started on NVIDIA in the shell: a new instance's fence was 0, not -1, so GL waited on the GPU for file 0 and after 10 s that passed for a GPU reset, over and over. In the code since 2026-12-12. Mesa not checked: AMD worked in the short runs of this week. New case `integrated-x2-30`.

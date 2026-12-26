@@ -219,6 +219,7 @@ final class AppEnvironment {
             }
         };
         org.robolectric.util.ReflectionHelpers.setStaticField(android.os.Environment.class, "sCurrentUser", userEnv);
+        if (System.getProperty("apklayer.package") != null) HostStorage.directories();
     }
 
     /**
