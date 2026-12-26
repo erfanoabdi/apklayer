@@ -1,3 +1,6 @@
+## 2026-12-26: Droidian: a still page stayed blank
+A WAYLAND_DEBUG shell during blank starts of hello.wvprobe: the last buffer was committed about 0.1 s after "page finished" with full damage, the frame callback answered, and the screen still showed the previous picture 10 s later; a later grim showed the page with no new commit. So phoc (hwcomposer, android_wlegl) had the frame and did not show it. The shell now commits a gralloc window's last frame once more after 100 ms without a new one. Volla Quintus: blank in 4 of 7 starts before, 0 of 6 with the new shell (grim).
+
 ## 2026-12-26: Droidian: blank WebView reproduced, AOT=off not
 Volla Quintus, apklayer 0.5.27.8. hello.wvprobe (static page with a field): the screen (grim) stayed blank 10 s after "page finished" in 2 of 3 starts while SurfaceFlinger's screenshot had the text, and showed it after that screenshot; not fixed. APKLAYER_AOT=off with its own cache directory: 30 starts with the archive and at least 8 that wrote it (hello.input), no SIGSEGV, no hs_err.
 

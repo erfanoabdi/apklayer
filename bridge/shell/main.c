@@ -112,6 +112,7 @@ int main(int argc, char **argv)
         { int st = sharpen_win_timeout(); if (st >= 0 && (timeout < 0 || st < timeout)) timeout = st; }  /* the render filter's helper */
         { int vt = vsync_timeout(); if (vt >= 0 && (timeout < 0 || vt < timeout)) timeout = vt; }  /* requests the compositor does not answer */
         { int pt = pointer_motion_timeout(); if (pt >= 0 && (timeout < 0 || pt < timeout)) timeout = pt; }  /* a coalesced pointer motion waits for the frame's end */
+        { int nt = wlegl_nudge_timeout(); if (nt >= 0 && (timeout < 0 || nt < timeout)) timeout = nt; }
         { int kt = keymap_timeout(); if (kt >= 0 && (timeout < 0 || kt < timeout)) timeout = kt; }  /* timed fingers of the key mapping */
         if (repeat_key >= 0) {
             long long wait = repeat_next_ms - now_ms();
@@ -131,6 +132,7 @@ int main(int argc, char **argv)
         pointer_motion_due();
         keymap_tick();
         vsync_due();
+        wlegl_nudge_due();
         clipboard_dispatch(pfd + 2);
         maliit_dispatch(pfd + 2 + CLIPBOARD_FDS);
         gamepad_dispatch(pfd + 2 + CLIPBOARD_FDS + MALIIT_FDS);
