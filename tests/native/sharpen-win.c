@@ -8,6 +8,7 @@
 #include <gbm.h>
 #include <sys/stat.h>
 #include "../../bridge/shell/sharpen_win.c"
+#include "../../bridge/shell/sharpen_int.h"
 
 static ino_t inode(int fd) { struct stat st; return fstat(fd, &st) == 0 ? st.st_ino : 0; }
 
@@ -143,10 +144,11 @@ static int run(int neural)
     return bad;
 }
 
-static int run_reset(int neural)
+/* silent: resets the context is not told of. Only a plain one (NVIDIA) finds them, by the number that does not come back (sharpen_reset.c), up to 0.5 s later */
+static int run_reset(int neural, int silent)
 {
     struct window *w = &windows[0];
-    strcpy(w->title, neural ? "reset, render thread" : "reset, main thread");
+    strcpy(w->title, silent ? "silent reset" : neural ? "reset, render thread" : "reset, main thread");
     w->client = (struct client *)&mgr_obj; w->surface = (struct wl_surface *)&surface_obj;
     w->configured = w->filter = 1; w->neural = neural; w->plain_buf = -1;
     w->cfg_w = out_w = 1600; w->cfg_h = out_h = 900;
@@ -154,6 +156,7 @@ static int run_reset(int neural)
     struct swin *sw = w->sharp;
     int bad = 0, seen = 0, filtered = 0, n = 0;  /* filtered: frames through the pass since the last reset */
     for (; n < 2000 && sw->state != S_OFF; n++) {
+        if (silent) usleep(5000);
         int c = commits, p = plain;
         held |= 1 << n % 4;
         if (!sharpen_win_show(w, n % 4)) window_dmabuf_attach(w, n % 4, NULL);
@@ -161,6 +164,7 @@ static int run_reset(int neural)
         settle(sw);
         sharpen_win_poll();  /* a loss seen by the last call */
         filtered += commits > c;
+        if (silent && n == 5 && sw->state == S_READY && !sw->s->mark.on) return -1;
         if (commits + plain == c + p || held) { bad++; printf("frame %d: %s\n", n, held ? "an app buffer was not given back" : "not shown"); held = 0; }
         if (sw->lost_n == seen) continue;
         if (sw->state != S_OFF && (sw->state != S_NONE || sw->again_ms < now_ms() + 500)) { bad++; puts("no wait before the new instance"); }
@@ -180,9 +184,9 @@ int main(int argc, char **argv)
     if (e) { char *end; for (dmabuf_xrgb_n = 0; *e && dmabuf_xrgb_n < 64; e = *end ? end + 1 : end) dmabuf_xrgb_mods[dmabuf_xrgb_n++] = strtoull(e, &end, 16); }
     setenv("APKLAYER_NN_WEIGHTS", "/nonexistent", 1);  /* the render thread runs SGSR 1 then: the same hand-over, no weights needed */
     int reset = argc > 1 && !strncmp(argv[1], "reset", 5);
-    if (reset) setenv("APKLAYER_GPU_RESET_TEST", "40,4", 1);
-    int a = reset ? run_reset(!strcmp(argv[1], "reset-neural")) : run(0);
-    if (a < 0) { puts("SKIP: no GPU here takes the buffers"); return 77; }
+    if (reset) setenv("APKLAYER_GPU_RESET_TEST", !strcmp(argv[1], "reset-silent") ? "600,4,silent" : "40,4", 1);
+    int a = reset ? run_reset(!strcmp(argv[1], "reset-neural"), !strcmp(argv[1], "reset-silent")) : run(0);
+    if (a < 0) { puts("SKIP: no GPU here takes the buffers, or (reset-silent) its context is told of resets"); return 77; }
     if (!reset) a |= run(1) != 0;
     for (int i = 0; sharpen_jobs() && i < 3000; i++) usleep(10000);  /* the teardown on the worker thread: exit() must not run beside it */
     return a;

@@ -67,7 +67,7 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
     sharpen_win_test = executable('sharpen-win-test', ['../../tests/native/sharpen-win.c', generated], objects: sharpen_test.extract_objects(sharpen_src), include_directories: include_directories('.'),
         dependencies: sharpen_deps + [cairo_dep, wl_client_dep, xkb_dep, dependency('threads'), meson.get_compiler('c').find_library('m')], c_args: sharpen_args, link_language: 'cpp')
     test('sharpen-win', sharpen_win_test, suite: 'shell', timeout: 30)  # the filter's window side over a fake Wayland: a resize never shows a slot's old wl_buffer
-    foreach n : ['reset', 'reset-neural']
+    foreach n : ['reset', 'reset-neural', 'reset-silent']
       test('sharpen-win-' + n, sharpen_win_test, args: [n], suite: 'shell', timeout: 30)  # injected GPU resets: every frame shown, the filter made anew
     endforeach
     framegen_life = executable('framegen-life-test', ['../../tests/native/framegen-life.c', 'dmabuf.c', 'sharpen_win.c', 'framegen.c', 'framegen_clock.c', generated], objects: sharpen_test.extract_objects(sharpen_src),

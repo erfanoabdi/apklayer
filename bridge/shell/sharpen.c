@@ -513,6 +513,7 @@ static void gpu_wait(struct sharpen *s)
 static void gpu_end(struct sharpen *s)
 {
     s->fence = -1;
+    sh_reset_mark(s);
     if (!s->async) { gpu_wait(s); return; }
     ge_mark(&s->ends);
     if (s->create_sync && s->destroy_sync && s->dup_fence) {

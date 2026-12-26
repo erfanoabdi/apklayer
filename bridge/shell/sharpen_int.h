@@ -42,6 +42,7 @@ struct sharpen {
     int ready;
     int lost;                                     /* the GPU was reset: the context and all in it are gone (sharpen_reset.c); every call then draws nothing */
     GLenum (*reset_status)(void);                 /* glGetGraphicsResetStatus, or NULL */
+    struct { int on; GLuint buf[2]; unsigned n; void *sync; double t; } mark;  /* a plain context: the number the GPU copies now and then (sharpen_reset.c) */
     PFNEGLCREATEIMAGEKHRPROC create_image;
     PFNEGLDESTROYIMAGEKHRPROC destroy_image;
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target;
@@ -145,6 +146,7 @@ void sh_draw(void);                                                /* the fullsc
 EGLContext sh_context(EGLDisplay dpy, int major, int minor);       /* a context that reports GPU resets where the driver can */
 void sh_reset_open(struct sharpen *s, const char *gl);
 void sh_reset_look(struct sharpen *s);                             /* the context current: sets s->lost after a reset */
+void sh_reset_mark(struct sharpen *s);                             /* before a pass's end goes to the GPU: the plain context's number */
 int sh_drawn(struct sharpen *s, int rc, const int *slot);          /* a render call's result: -1 and the slot back where the context is lost */
 void sh_errors_clear(void);
 
