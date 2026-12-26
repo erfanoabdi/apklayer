@@ -162,6 +162,14 @@ int fgc_rate_changed(struct fgwin *fg)
     return 1;
 }
 
+/* A compositor that had nothing to show at the last refresh draws at our commit and calls back right then (sway and labwc after 0.2 ms, KWin 0.5 to 2), a quarter
+ * of a refresh after the last one (fgc_wake_us). Taken for a refresh, each such callback moved the grid later by a 32nd, and the next wake with it: at 30 fps x2 on
+ * 144 Hz the pictures drifted over the real refreshes (fgsim SIM_PROMPT=0.2 SIM_MODE=steady: between new pictures sd 2.0 ms instead of 0) */
+int fgc_prompt(const struct fgwin *fg, long long now)
+{
+    return fg->cm_idle && fg->vs_us > 0 && (double)(now - fg->cm_us) < fgc_period_us((struct fgwin *)fg) / 2;
+}
+
 /* a frame callback: the refresh grid follows it by an eighth of the error. One more than a third of a refresh off is a callback that came late or early (a busy
  * compositor), not another grid: that one goes on by itself, and starts anew only after FG_STRAY of them in a row (or after a second without one). Each new
  * start moved every coming refresh, so the queue was drawn again */
@@ -175,6 +183,7 @@ void fgc_lock_grid(struct fgwin *fg, long long now, int next)
         double d = ((double)now - fg->vs_us) / per, k = floor(d + fmin(0.5, slack_long(per) / 2 / per));
         if (next && d > 0.25 && d < 1.75) k = 1;
         double err = (double)now - (fg->vs_us + k * per);
+        if (fgc_prompt(fg, now)) { k = fmax(0, floor(d)); fg->vs_us += k * per; fg->vs_n += (long long)k; return; }  /* the grid goes on by itself */
         int stray = fabs(err) >= per / 3;
         fg->cb_err += (fabs(err) - fg->cb_err) / 32;
         fg->stray = stray ? fg->stray + 1 : 0;

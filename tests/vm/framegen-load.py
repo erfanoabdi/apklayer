@@ -9,13 +9,15 @@ the low priority an app's GL context has (aosp/hals/graphics/GpuPriority.h). At 
     --no-trace: only the shell's own statistics (12 s or more), to see what the trace itself costs
     --normal: the load process at the normal priority     --raw DIR: keep the traces and logs there     APKLAYER_* of the environment reach the shell
   --hz 144: the virtual display's rate (tests/native/kwin-nvidia.c)
+APKLAYER_TEST_COMPOSITOR=sway|labwc|cage|mutter: under that one (tests/lib/compositors.py).
 Needs kwin_wayland, qdbus6, dbus-daemon and a GPU of the host; nothing else on that GPU. One line a run, then each case's mean and spread:
   interval   between new pictures on screen (the frame callback after each commit): avg, sd, p95, worst; "held": the share over 1.5 x the refreshes a picture is meant for
   age        from the place on the game's clock a picture shows to that callback (a frame and the margin by design)
   buffer     the game's longest wait for a free buffer, and its waits over 1 ms a second
 and for the pictures that were committed (medians / p95, ms): gpu: submitted until the GPU really ended it (behind the game; GPU timestamps, set to our clock by the soonest
 fence), also of a pair's first picture (it has the motion estimate) and of the others; own: its GPU time (the time
-other processes had the GPU between its parts included); fence: that end until its fence signalled; wake: the signal until the main loop knew. late: committed for a later
+other processes had the GPU between its parts included); fence: that end until its fence signalled; wake: the signal until the main loop knew. refreshes a picture was on screen: sway, labwc and cage only, by their output's own page flips (a repeated picture counts as one).
+late: committed for a later
 refresh than it was drawn for; missed: committed in time (1 ms before its refresh), but called back a refresh later: the compositor's doing; dropped: drawn for nothing"""
 import argparse
 import bisect
@@ -31,8 +33,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests/lib'))
+import compositors  # noqa: E402
 import headless  # noqa: E402
-if not shutil.which('kwin_wayland'): sys.exit('SKIP kwin_wayland is not installed')
+if compositors.NAME == 'kwin' and not shutil.which('kwin_wayland'): sys.exit('SKIP kwin_wayland is not installed')
 BUILD = Path(os.environ.get('BUILD', ROOT / 'b')).resolve()
 CLIENT, LOAD = BUILD / 'bridge/hals/graphics/framegen-client', BUILD / 'bridge/hals/graphics/gpu-load'
 for f in (CLIENT, LOAD):
@@ -141,6 +144,11 @@ def run(name, a, rate, keep):
         r = None if a.no_trace else analyse(trace.read_text(), text, t0 * 1e6, t1 * 1e6, 1e6 / HZ, a.fps, a.fg)
         if r: show(name, r)
         elif not a.no_trace: print('%s: no pictures\n%s' % (name, session.log()[-1500:]))
+        beats = session.run / 'vblanks'
+        if r and beats.exists():
+            v = [int(x) for x in beats.read_text().split()]
+            v = [(b - a) * HZ / 1e6 for a, b in zip(v, v[1:]) if t0 * 1e6 <= a < t1 * 1e6]
+            print('%-12s refreshes a picture was on screen: %s' % ('', ', '.join('%d (%d times)' % (n, sum(round(x) == n for x in v)) for n in sorted({round(x) for x in v}))))
         m = STATS.findall(session.log())
         for was, now in RATE.findall(session.log()): print('%-12s the shell took the display for one of %s Hz (it has %s)' % ('', was, now))
         if m: print('%-12s the shell\'s own statistics: %s pictures/s, late %s, interval avg %s sd %s max %s ms, margin %s ms' % (('',) + m[-1]))

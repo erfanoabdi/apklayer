@@ -31,6 +31,11 @@ if gbm_dep.found() and drm_dep.found()
     executable('gpu-load', '../../../tests/hals/gpu-load.c', dependencies: [egl_dep, glesv2_dep])  # the load of tests/vm/framegen-load.py
     shared_module('kwin-nvidia', '../../../tests/native/kwin-nvidia.c',  # preloaded into the tests' own KWin (tests/lib/headless.py)
       dependencies: [drm_dep, gbm_dep, egl_dep, dependency('dl')])
+    wls_dep = dependency('wayland-server', required: false)
+    if wls_dep.found()
+      shared_module('wlr-vblank', '../../../tests/native/wlr-vblank.c',  # preloaded into the tests' own sway or labwc (tests/lib/compositors.py)
+        dependencies: [wls_dep, dependency('dl'), meson.get_compiler('c').find_library('m')])
+    endif
   endif
 endif
 

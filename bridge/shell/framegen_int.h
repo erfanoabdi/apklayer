@@ -128,6 +128,8 @@ struct fgwin {
     int calm; long long calm_t; int calm_s;  /* the short slack is in use (fgc_calm); since when (us), or since when nothing was late; the wait before it (s) */
     double cb_err;            /* mean |callback - grid| (us): how unevenly the compositor composes */
     long long due_c;          /* the refresh the last new picture was committed for shortly before it (-1: none): its callback says whether it made it */
+    long long cm_idx, cm_us;  /* the last commit, a repeated picture's too: the refresh it was for, its time */
+    int cm_idle;              /* the refresh before that one had no commit (fgc_prompt) */
     int idled;                /* no new picture was due: cur was on screen and nothing newer here, or a still pair held (fgc_backoff) */
     int asleep, slept;        /* no commit until the next picture's refresh: the main loop's timeout wakes us (fgc_wake_us); how often (fgc_may_sleep) */
     long long wait_us;        /* the refresh needs a frame that is due before it: no commit until it is here, or until then (0: not waiting) */
@@ -156,6 +158,7 @@ int fgc_debug(void);                                         /* the pacing line:
 long long fgc_mono_us(void);
 double fgc_period_us(struct fgwin *fg);                      /* the refresh period in use (the output's, or the measured one) */
 void fgc_measure_refresh(struct fgwin *fg, long long now);   /* a frame callback came at now */
+int fgc_prompt(const struct fgwin *fg, long long now);       /* the callback at now is no refresh: the compositor had nothing to do and took the commit at once */
 void fgc_lock_grid(struct fgwin *fg, long long now, int next);  /* after it: the refresh grid (next: the callback before was the refresh before) */
 void fgc_track(struct fgwin *fg, long long now);             /* an app frame came at now */
 double fgc_ease(const struct fgwin *fg, double disp);        /* added to the timeline at display time disp */
