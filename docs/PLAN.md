@@ -16,7 +16,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 ## Droidian
 - Vendor codec service can deadlock and needs a reboot.
 - `APKLAYER_AOT=off` crashed in libjvm once; not reproduced since.
-- Stack start at login before the compositor: the unit waits now; a phone login is not checked yet.
 - First response to a touch is about 85 ms (UBports 31 ms).
 
 ## Bugs

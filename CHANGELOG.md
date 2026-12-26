@@ -13,7 +13,7 @@ Volla Quintus, apklayer 0.5.27.8. hello.wvprobe (static page with a field): the 
 - New test group `earlystorage`; `nsc` and `density` pass. Pojav reaches its launcher and unpacks its Java runtimes; no Minecraft version was started.
 
 ## 2026-12-26: the always-on unit waits for the compositor
-- The unit's hub waits up to 15 s for the Wayland socket before it starts the stack (not on an X11 session). UTM, a unit with a made-up socket name: nothing started for 6 s, the stack started once the file appeared. Not seen at a real phone login.
+- The unit's hub waits up to 15 s for the Wayland socket before it starts the stack (not on an X11 session). UTM, a unit with a made-up socket name: nothing started for 6 s, the stack started once the file appeared. Droidian, two reboots: one start of the unit each, no restart, no display error.
 
 ## 2026-12-26: X11 at a real 150 %, and dialog parenting (MacBook, KDE X11, KWin 5.27)
 - At 150 % apps were drawn at 100 %: Plasma writes only `Gdk/UnscaledDPI` and the window scale, not `Xft/DPI` (cli/nested.cpp reads both). The hub's dialogs stayed at 100 % too: they now grow by the density over the window scale (HubInstallDialog; a new window, a rebuffer keeps the old size).
