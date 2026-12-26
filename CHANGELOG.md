@@ -7,6 +7,13 @@ The four entries below and the menus together: 93 unit tests pass, 3 skipped; `f
 ## 2026-12-26: turn an instance off when no app is open (#25)
 - `apklayer instance idle-stop <id> on|off`, a switch on the manager's instance page with a warning. The hub then ignores background component hosts and started services, and runs `apklayer stop` when the last app closes; it turns always-on off, and setup and a microG install leave it off. UTM: `push` (new phase idle-stop) passes; the page was looked at at 700 px, not on a phone.
 
+## 2026-12-26: Godot 4 shader crash on x86_64: the arm64 build only, translator bug suspected (MacBook; no fix)
+- Pomodorot 0.13.3 (F-Droid, arm64 through berberis): Godot's built-in glslang rejects its own shaders ('max' ambiguous, 'return' type does not match, double to float) with null shaders, then SIGSEGV. The same with `translation-mode lite` and the default two gears; the x86_64 build of the same release: none. `interpret` showed none in 30 s, but whether it got as far as compiling shaders was not checked. The Godot 4.3 editor's Mobile and Compatibility scenes pass translated (group `godot` needs Vulkan's "Using Device" line, which did not reach the log there; checked by the magenta screenshot).
+- Also: the native `fault-chain` test passes on this host; its Debian 13 failure was already gone on 2026-12-26.
+
+## 2026-12-26: ARM bridge: an app's data folder is allowed by full path, not searched by name (PR #27 follow-up)
+- The bridge namespace got the data folder as search path and permitted path; now only as permitted path, as Android's (`native_bridge.c`, NativeLoader). hello-arm64 asserts it: a copy of its library in the data folder is not found by name and loads by path. MacBook x86_64 (berberis arm64), PASS.
+
 ## 2026-12-26: the desktop drag has an icon
 - The app's drag shadow is the icon of the desktop drag it turns into (MSG_DRAG_ICON 62, bridge/shell/dragicon.c). UTM: `dnd-wayland` checks the shell made a 48x48 icon; how it looks was not captured.
 

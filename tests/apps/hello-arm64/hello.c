@@ -517,3 +517,13 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *jvm, void *reserved)
     if ((*env)->RegisterNatives(env, c, methods, 2) != 0) return -1;
     return JNI_VERSION_1_6;
 }
+
+/* A library in the app's data folder, by bare name first (once loaded, its name would answer): 1 not found by name, 2 loads by full path. */
+JNIEXPORT jint JNICALL Java_hello_arm64_Main_dataLibrary(JNIEnv *env, jclass c, jstring jpath)
+{
+    const char *path = (*env)->GetStringUTFChars(env, jpath, NULL);
+    int bits = !dlopen("libdataprobe.so", RTLD_NOW) ? 1 : 0;
+    bits |= dlopen(path, RTLD_NOW) ? 2 : 0;
+    (*env)->ReleaseStringUTFChars(env, jpath, path);
+    return bits;
+}

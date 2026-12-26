@@ -255,12 +255,13 @@ static void bind_nativeloader(void)
 
 /* Loads the bridge and sets up the app's guest namespace (libnativeloader's classloader namespace: isolated, its own library dir,
  * linked to the guest system namespace for the public libraries). Returns NULL or an error message. */
-JNIEXPORT jstring JNICALL Java_apklayer_host_NativeLoader_bridgeInit(JNIEnv *env, jclass c, jstring jbridge, jstring jisa, jstring jlibdir, jstring jcache)
+JNIEXPORT jstring JNICALL Java_apklayer_host_NativeLoader_bridgeInit(JNIEnv *env, jclass c, jstring jbridge, jstring jisa, jstring jlibdir, jstring jdata, jstring jcache)
 {
     (void)c;
     char err[512] = "";
     const char *bridge = (*env)->GetStringUTFChars(env, jbridge, NULL), *isa = (*env)->GetStringUTFChars(env, jisa, NULL);
     const char *libdir = (*env)->GetStringUTFChars(env, jlibdir, NULL), *cache = (*env)->GetStringUTFChars(env, jcache, NULL);
+    const char *data = (*env)->GetStringUTFChars(env, jdata, NULL);
     JavaVM *vm;
     if ((*env)->GetJavaVM(env, &vm) == JNI_OK) (*vm)->GetEnv(vm, (void **)&ti, JVMTI_VERSION_1_2);
     /* Berberis seeds a guest thread's bionic TLS from the host's thread slots; on glibc those are glibc's (bionic_translation): this flag
@@ -276,7 +277,11 @@ JNIEXPORT jstring JNICALL Java_apklayer_host_NativeLoader_bridgeInit(JNIEnv *env
         apklayer_jni_trace_install(env, ti);  /* APKLAYER_JNI_TRACE=1 only (jni_trace.c) */
         char *pub = public_libraries();
         struct native_bridge_namespace_t *system = nb->getExportedNamespace("system");
-        app_ns = nb->createNamespace("classloader-namespace", NULL, libdir, kAppNamespaceType, libdir, system);
+        /* searched by name: the app's library directories only; its data folder is allowed by full path (Android's permitted path) */
+        char *permitted = NULL;
+        if (asprintf(&permitted, "%s%s%s", libdir, *libdir ? ":" : "", data) >= 0)
+            app_ns = nb->createNamespace("classloader-namespace", NULL, libdir, kAppNamespaceType, permitted, system);
+        free(permitted);
         if (!app_ns || !nb->linkNamespaces(app_ns, system, pub))
             snprintf(err, sizeof err, "%s: app namespace: %s", bridge, nb->getError() ? nb->getError() : "?");
         else if (arm32) bind_nativeloader();  /* Os.setenv stays the host's: the guest has its own environment */
@@ -303,6 +308,7 @@ JNIEXPORT jstring JNICALL Java_apklayer_host_NativeLoader_bridgeInit(JNIEnv *env
     (*env)->ReleaseStringUTFChars(env, jisa, isa);
     (*env)->ReleaseStringUTFChars(env, jlibdir, libdir);
     (*env)->ReleaseStringUTFChars(env, jcache, cache);
+    (*env)->ReleaseStringUTFChars(env, jdata, data);
     return *err ? (*env)->NewStringUTF(env, err) : NULL;
 }
 
