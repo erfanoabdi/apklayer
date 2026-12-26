@@ -406,25 +406,30 @@ int fgc_pick_stride(struct fgwin *fg, double r)
     return fg->stride_k;
 }
 
+double fgc_room_us(struct fgwin *fg) { return fmax(FG_LIGHT_FREE_US, fgc_period_us(fg) / 3); }
+
 /* Cheaper pictures before fewer: with the hybrid a picture is ZeroFG's on a Vulkan queue, our motion pass's by GL and a GL pass that waits for both; on a full GPU each wait lets
  * the game in for another turn (RTX 5060 Ti, passes of 8 ms: 34 to 65 ms a picture for 0.7 ms of work). Our half alone is one GL submission (16 ms, 0.6 of the work; a little less right, a little sharper).
  * On once more than FG_LIGHT_LATE % of a second's pictures were late and a pair's first one waits (not for an uneven game or a compositor that skips: fgsim, 17 switches
  * a run at 40 uneven fps on 60 Hz with GPU to spare), but not for two game frames: then the game fills the GPU itself, there is one picture a frame of it either way, and the
  * switch left a gap of 82 ms (RTX 5060 Ti); off after 10 s without or longer (light_on), and only while the
  * light pictures wait for next to nothing: on a GPU still full the hybrid's would be late again. 1: it was switched on just now. APKLAYER_FRAMEGEN_LIGHT=0: never, 1: always */
-static int fgc_light(struct fgwin *fg, long long t, int n, int late)
+static int fgc_light(struct fgwin *fg, long long t, int n, int late, int miss)
 {
     static int env = -2;
     if (env == -2) { const char *e = getenv("APKLAYER_FRAMEGEN_LIGHT"); env = e && *e ? atoi(e) != 0 : -1; }
-    double room = fmax(FG_LIGHT_FREE_US, fgc_period_us(fg) / 3);
-    fg->busy = fg->first_us >= (fg->busy ? room * 0.7 : room);  /* the search for small objects is left out meanwhile */
-    int was = fg->light, bad = (late * 100 > n * FG_LIGHT_LATE || fg->first_us > 0.9 * fg->app_us) && fg->first_us >= room && (was || fg->first_us < FG_LIGHT_BOUND * fg->app_us);
+    double room = fgc_room_us(fg);
+    int over = late * 100 > n * FG_LIGHT_LATE;
+    /* behind other work, or refreshes are lost, or there are fewer pictures already. Else its own work alone passes room: a slow GPU's pictures end in the slack, and make their refresh */
+    int waits = fg->first_us >= FG_LIGHT_OWN * fg->own_us || (over && miss) || fg->back;
+    fg->busy = waits && fg->first_us >= (fg->busy ? room * 0.7 : room);  /* the search for small objects is left out meanwhile */
+    int was = fg->light, bad = (over || fg->first_us > 0.9 * fg->app_us) && waits && fg->first_us >= room && (was || fg->first_us < FG_LIGHT_BOUND * fg->app_us);
     if (env >= 0 || !fg->can_light) fg->light = env == 1;
     else if (bad) {
         light_on(fg, t);
     } else if (was && t >= fg->light_until && fg->first_us < room + fmax(0, fg->own_us > 0 ? fg->own_us : fg->gpu_us)) { fg->light = 0; fg->light_try = t; }  /* its own GPU time is no wait: a slow GPU never came back. That of a pair's first, which finds the motion: the mean of all pictures is less */
     if (fg->light != was && fgc_debug())
-        fprintf(stderr, "[shell] %s: framegen: %d of %d pictures late or missed, a pair's first done in %.1f ms (a cheap one's own %.1f): %s pictures\n", fg->w->title, late, n, fg->first_us / 1000, fg->own_us / 1000, fg->light ? "cheaper" : "full");
+        fprintf(stderr, "[shell] %s: framegen: %d of %d pictures late or missed, a pair's first done in %.1f ms (its own work %.1f): %s pictures\n", fg->w->title, late, n, fg->first_us / 1000, fg->own_us / 1000, fg->light ? "cheaper" : "full");
     return fg->light > was;
 }
 
@@ -435,11 +440,11 @@ static int fgc_light(struct fgwin *fg, long long t, int n, int late)
 void fgc_backoff(struct fgwin *fg, double r)
 {
     long long t = now_ms();
-    if (!fg->due_ms || t - fg->due_ms > 3 * FG_LATE_WIN_MS) { fg->due_ms = t; fg->due = fg->due_late = 0; return; }  /* the first, or after a gap */
+    if (!fg->due_ms || t - fg->due_ms > 3 * FG_LATE_WIN_MS) { fg->due_ms = t; fg->due = fg->due_late = fg->due_miss = 0; return; }  /* the first, or after a gap */
     if (t - fg->due_ms < FG_LATE_WIN_MS) return;
-    int n = fg->due, late = fg->due_late;
-    fg->due_ms = t; fg->due = fg->due_late = 0;
-    if (n < 15 || fgc_light(fg, t, n, late)) return;
+    int n = fg->due, late = fg->due_late, miss = fg->due_miss;
+    fg->due_ms = t; fg->due = fg->due_late = fg->due_miss = 0;
+    if (n < 15 || fgc_light(fg, t, n, late, miss)) return;
     int was = fg->back;
     if (late * 10 > n * 3) {
         if (fg->stride_k + 1 > r / 2 + 0.1) { if (fg->back) fg->back_until = t + fg->back_s * 1000LL; return; }  /* two pictures a frame already */
