@@ -184,6 +184,8 @@ ap.add_argument('--fps', type=float, default=30); ap.add_argument('--filter', de
 ap.add_argument('--hz', type=int, default=60); ap.add_argument('--normal', action='store_true'); ap.add_argument('--no-trace', action='store_true'); ap.add_argument('--raw'); ap.add_argument('--flush', type=int, default=0); ap.add_argument('--shell'); ap.add_argument('--k'); ap.add_argument('case', nargs='*')
 a = ap.parse_args()
 HZ = a.hz
+if a.shell and (BUILD / 'bridge/hals/graphics/libkwin-nvidia.so').exists() and not (Path(a.shell) / 'bridge/hals/graphics/libkwin-nvidia.so').exists():
+    sys.exit('no libkwin-nvidia.so in %s: its KWin would show nothing, at 60 Hz' % a.shell)
 if a.flush: os.environ['FG_FLUSH'] = str(a.flush)
 wanted = a.case or list(CASES)
 wrong = [c for c in wanted if c not in CASES and not SCENE.match(c)]

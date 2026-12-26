@@ -435,7 +435,7 @@ static int commit_due(struct fgwin *fg, long long T)
     fg->nq--;
     fg->late = 0;
     long long gap = fg->shown && !fg->idled && fg->pic_idx >= 0 ? (T - fg->pic_idx) / (fg->stride_k > 0 ? fg->stride_k : 1) : 1;  /* pictures due since the last new one (its own included) */
-    if (gap >= 1 && gap <= 16) { fg->due += (int)gap; fg->due_late += (int)gap - 1; double g = fmin(gap, 4); fg->due_2 += g * g; fg->due_3 += g * g * g; }  /* refreshes that went by without one: late too (fgc_backoff) */
+    if (gap >= 1 && gap <= 16) { fg->due += (int)gap; fg->due_late += (int)gap - 1; }  /* refreshes that went by without one: late too (fgc_backoff) */
     fg->idled = 0;
     flush_rel(fg, 0);
     fg->shown = 1; fg->shown_a = p.a; fg->shown_b = p.b; fg->shown_t = p.t;
