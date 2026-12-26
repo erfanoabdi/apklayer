@@ -1,3 +1,13 @@
+## 2026-12-26: frame generation behind a game of one render pass a frame, NVIDIA (RTX 5060 Ti, hidden KWin; test loads, no Android app)
+- KWin and the shell got the GPU once a game frame behind such a game. GLES apps run on ANGLE (Vulkan) on NVIDIA by default, which also puts glFlush off to the end of the pass. Now ANGLE ends and submits a long pass about every 2 ms while frame generation is on in the settings (patches/angle 0009, `ANGLE_SPLIT_RENDER_PASS_MS`, cli/env.cpp).
+- A 40 ms frame of 80 draws, the test game on the Linux ANGLE (`framegen-load.py --angle`), pictures/s: 60 Hz x2 25.0 -> 59.7, 144 Hz x4 25.1 -> 143.9. The game 25.0 -> 23.6 and 22.5 fps (it gives the GPU time the pictures take); age 40 -> 57 ms (an in-between picture shows an earlier moment than the newest frame alone).
+- Five draws of 8 ms, 144 Hz x4: 25 -> 117. One draw of 40 ms: 24.6 as before, it cannot be split.
+- Piece size, native GL with a flush every n draws of 0.5 ms (60 Hz x2): 0.5 to 8 ms all give 60 pictures/s; age 55, 57, 58, 68, 82 ms at 0.5, 1, 2, 4, 8 ms.
+- A game of many passes: game12 unchanged, game25 36.1 -> 35.9 fps (2 runs a side), game40 at 144 Hz x4 113.5 -> 112.7 pictures/s (1 run).
+- `tests/vm/gl-split.py`: the same pictures bit for bit with a piece a draw (depth, stencil, blending, a clear halfway, a query, transform feedback, two targets, 4x MSAA). Passes with resolve attachments and transform feedback are left whole.
+- Against pacing the game's frames (branch r22-amd, FramePace.h), one run each, pictures/s and age: 60 Hz x2 pacing 49.7, 66 ms (45 % of them late); pieces 59.7, 57 ms; both 59.8, 51 ms. 144 Hz x4: 48.5, 54; 143.9, 55; 143.8, 51.
+- Not covered: `gles-angle=off`, Vulkan games (a pass cannot be split outside the game; NVIDIA serves others between passes there). The rebuilt Android libraries (x86_64, x86) have not run in an app yet; the arm64 and Linux ones are not rebuilt.
+
 ## 2026-12-26: frame generation, second round, and ANGLE per process (RTX 5060 Ti PC, hidden KWin; short runs on AMD; no real game, real monitor, Intel or phone)
 Frame generation, everything below merged. `framegen-load.py` old against new, 2 runs a side at 60, 144 and 180 Hz, spare / half / full-long / bound-long: pictures a second as before; 86 unit tests pass, 3 skipped; `framegen-window.py` 8 of 8.
 - Behind a game slower than the display that fills the GPU, a picture is 41 ms old, not 81 (24 fps at 60, 144 and 180 Hz): it is committed when it is drawn, and nothing in between (`fgc_one_turn`).
