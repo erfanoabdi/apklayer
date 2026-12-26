@@ -483,7 +483,9 @@ void fgc_backoff(struct fgwin *fg, double r)
     fg->due_ms = t; fg->due = fg->due_late = fg->due_miss = 0;
     if (n < 15 || fgc_light(fg, t, n, late, miss)) return;
     int was = fg->back;
-    if (late * 10 > n * 3) {
+    /* the first second has the start in it: a game of 40 ms a frame that fills the GPU (144 Hz x4) had 27 to 32 % late then, 15 to 25 % later: one start in three gave 72 pictures/s, not 117 */
+    const int most = fg->due_wins++ ? 30 : FG_LATE_START;
+    if (late * 100 > n * most) {
         if (fg->stride_k + 1 > r / 2 + 0.1) { if (fg->back) fg->back_until = t + fg->back_s * 1000LL; return; }  /* two pictures a frame already */
         fg->back_s = fg->back_try && t - fg->back_try < 3000 ? (fg->back_s * 2 > 60 ? 60 : fg->back_s * 2) : fg->back_s && fg->back > 1 ? fg->back_s : 10;
         fg->back = fg->stride_k + 1;
