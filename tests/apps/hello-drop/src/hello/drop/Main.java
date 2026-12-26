@@ -25,10 +25,19 @@ public class Main extends Activity {
             if (e.getAction() == DragEvent.ACTION_DRAG_ENDED) System.out.println("[hello-drop] ended taken=" + e.getResult());
             return true;
         });
-        zone.setOnLongClickListener(v -> v.startDragAndDrop(android.content.ClipData.newPlainText("l", "local drag"), new android.view.View.DragShadowBuilder(v) {  // a magenta square, for the screenshot check
+        TextView other = new TextView(this);  // a second window of the app, shown while dragging
+        other.setText("popup");
+        other.setBackgroundColor(android.graphics.Color.YELLOW);
+        android.widget.PopupWindow popup = new android.widget.PopupWindow(other, 200, 100);
+        other.setOnDragListener((v, e) -> {
+            if (e.getAction() == DragEvent.ACTION_DROP) System.out.println("[hello-drop] popup got " + e.getClipData().getItemAt(0).getText());
+            if (e.getAction() == DragEvent.ACTION_DRAG_ENDED) v.post(popup::dismiss);
+            return true;
+        });
+        zone.setOnLongClickListener(v -> { popup.showAtLocation(v, android.view.Gravity.TOP | android.view.Gravity.LEFT, 100, 200); return v.startDragAndDrop(android.content.ClipData.newPlainText("l", "local drag"), new android.view.View.DragShadowBuilder(v) {  // a magenta square, for the screenshot check
             @Override public void onProvideShadowMetrics(android.graphics.Point size, android.graphics.Point touch) { size.set(48, 48); touch.set(24, 24); }
             @Override public void onDrawShadow(android.graphics.Canvas canvas) { canvas.drawColor(android.graphics.Color.MAGENTA); }
-        }, "local", android.view.View.DRAG_FLAG_GLOBAL));
+        }, "local", android.view.View.DRAG_FLAG_GLOBAL); });
         EditText edit = new EditText(this);
         edit.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
