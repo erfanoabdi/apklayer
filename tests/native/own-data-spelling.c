@@ -53,6 +53,17 @@ int main(int argc, char **argv) {
     assert(realpath("/data/user/0/" PKG "/note", got) && !strcmp(got, "/data/user/0/" PKG "/note"));  /* realpath of the Android spelling: the same spelling back */
     assert(access("/data/data/" PKG "/note", F_OK) == 0);  /* the forward mapping is unchanged */
 
+    for (int len = 1; len <= 200; len++) {  /* the name moves over itself in the buffer: every length whole (a memcpy there turned FCL's app_runtime into aparruntime) */
+        char name[201], want[PATH_MAX];
+        for (int i = 0; i < len; i++) name[i] = 'a' + i % 26;
+        name[len] = 0;
+        snprintf(file, sizeof file, "%s/app/%s", root_in_env, name);
+        snprintf(want, sizeof want, "/data/user/0/" PKG "/%s", name);
+        fd = open(file, O_CREAT | O_WRONLY, 0600);
+        assert(fd >= 0 && realpath(want, got) && !strcmp(got, want));
+        close(fd);
+    }
+
     snprintf(file, sizeof file, "%s/other", root_in_env);  /* a path outside the data directories keeps its host spelling */
     fd = open(file, O_CREAT | O_WRONLY, 0600);
     assert(fd >= 0);

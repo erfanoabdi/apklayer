@@ -1,3 +1,12 @@
+## 2026-12-26: MJLauncher's clean install and Minecraft in it; Fold Craft Launcher's crash
+- MJLauncher (owner: its Java does not unpack on a clean install): `<application android:process=":launcher">`, but its service got a second process, whose Application unpacked the JRE into the same directory at the same time. Services follow HostProcessName.of now, as activities did: the application's process is the main one.
+- Then Minecraft 1.12.2 missed java.awt.Font.initIDs: RTLD_NOLOAD loaded the app's stub libawt_headless.so (bionic_translation 0103).
+- Fold Craft Launcher 1.3.5.4 crashed at a game's start: androidnsbypass opens ld-android.so through `__loader_dlopen` with a system caller, which was dropped, and the app's namespace refused the name. The caller is passed on (bridge/native/android_platform.c).
+- Then its Java could not open a jar in app_runtime: realpath's answer was moved over itself with memcpy (paths.c own_data_spelling; "aparruntime"), depending on the path's length. memmove; own-data-spelling checks 200 lengths and failed before.
+- startService on the main thread returns before the service's onCreate, as Android's (Services.java). Delivered inline, Pojav's Play crashed once ProgressService ran in the launcher's own process (ConcurrentModificationException). A stop made after a queued start runs after it.
+- New group `appprocess`; `services` (12 phases) and `appprocess` passed on the owner's PC (Android SDK of the ANGLE checkout), native suite 96 passed, 3 skipped.
+- RTX 5060 Ti, ANGLE off: MJLauncher unpacked whole on each clean start tried (115 files) and showed Minecraft 1.12.2's world list; Fold Craft (MobileGlues) 1.12.2's main menu; Pojav (Krypton) shows the main menu of 1.20.4 and 1.12.2. Not run: playing in a world, arm64, AMD, Intel, the sandbox.
+
 ## 2026-12-26: Minecraft in Pojav Glow·Worm; ANGLE off by default on NVIDIA
 - 1.20.4 crashed in GL_GetString of the ANGLE that Pojav bundles: it keeps its context at fs:0x18 (Android's OpenGL TLS slot), glibc's own bytes. The accesses are moved when a GL library is linked (bionic_translation 0099).
 - 1.12.2 ended at once: its Java 8 did not find JVM_FindClassFromBootLoader in its own libjvm, a name hidden from apps (0100). Then "Unable to fit": Krypton Wrapper's glXGetProcAddress, dlsym(RTLD_DEFAULT), got the system's libGLESv2 (0101). Then SIGSEGV in SPIRV-Cross: nl_langinfo has other numbers in bionic (0102).

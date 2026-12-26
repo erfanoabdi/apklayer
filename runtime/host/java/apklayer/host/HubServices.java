@@ -60,11 +60,11 @@ final class HubServices {
             String hosting = System.getProperty("apklayer.isolated", "");
             // so does the service of a named instance's process (the '+' above): forwarded, every renderer would end up in one shared process
             // shortcut: every own isolated service then runs here, not only the bound one; compare the name when an app uses two
-            String here = System.getProperty("apklayer.processname", context.getPackageName());
-            String process = info.processName != null ? info.processName : context.getPackageName();
+            String here = System.getProperty("apklayer.processname");  // null: the main process, as HostProcessName.of
+            String process = HostProcessName.of(info);
             if ((info.flags & android.content.pm.ServiceInfo.FLAG_ISOLATED_PROCESS) != 0) return hosting.indexOf('+') >= 0 ? null : info.name;  // one process per instance
-            if (process.equals(here)) return null;
-            return process.equals(context.getPackageName()) ? MAIN : process;
+            if (java.util.Objects.equals(process, here)) return null;
+            return process == null ? MAIN : process;
         } catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException unknown) { return null; }
     }
     /** One handler, as ContextImpl passes the main thread's: LoadedApk refuses a connection bound again with another one. */

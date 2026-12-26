@@ -36,8 +36,11 @@ final class HostProcessName {
         return Boolean.getBoolean("apklayer.componenthost") || System.getProperty("apklayer.isolated") != null ? null : System.getProperty("apklayer.processname");
     }
 
-    /** The activity's own process ("<package>:jvm"), null when it runs in the package's process (the hub keys window processes so: HubDirectory.key). */
-    static String of(android.content.pm.ActivityInfo info) {
+    /**
+     * The activity's or service's own process ("<package>:jvm"), null when it runs in the package's main process (HubDirectory.key), which is the one
+     * <application android:process> names: MJLauncher names ":launcher" there, and a second process for its service unpacked its Java over the first.
+     */
+    static String of(android.content.pm.ComponentInfo info) {
         String process = info.processName;
         return process == null || process.equals(info.packageName) || (info.applicationInfo != null && process.equals(info.applicationInfo.processName)) ? null : process;
     }

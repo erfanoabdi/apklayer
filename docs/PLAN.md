@@ -9,6 +9,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Hardware only through Android's own interfaces.
 - Replace a mapped library with a temp file and `mv`, never `cp`.
 - No cached app processes. Always-on only for push.
+- A background start (boot receiver, job) at the moment an app's window starts gives the app a second main process.
 
 ## Next release
 - The haydn camera and codec fixes (av 0001-0009) are not in the prebuilts.

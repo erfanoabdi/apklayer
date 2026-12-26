@@ -25,6 +25,9 @@ if is_variable('c_bio')
     test('gl-tls-slot', executable('gl-tls-slot-test', 'gl-tls-slot.c', dependencies: [native_dl, native_threads]),
       args: [dl_bio], depends: gl_tls_slot_lib, suite: 'bionic', timeout: 30,
       env: ['LD_LIBRARY_PATH=' + bt_dir, 'BIONIC_LD_LIBRARY_PATH=' + meson.current_build_dir()])
+    # RTLD_NOLOAD does not load an app's library (0103)
+    test('dlopen-noload', executable('dlopen-noload-test', 'dlopen-noload.c', dependencies: [native_dl]),
+      args: [dl_bio, gl_tls_slot_lib], depends: gl_tls_slot_lib, suite: 'bionic', timeout: 30, env: ['LD_LIBRARY_PATH=' + bt_dir])
   endif
   # a CommonPool-style queue: no lost wakeup, with one-waiter signals and with 0015's broadcast
   cond_signal_test = executable('cond-signal-test', 'cond-signal.c', dependencies: [native_dl, native_threads])
@@ -33,8 +36,8 @@ if is_variable('c_bio')
   # the same with HWUI's future churn: per-task heap states with their own mutex and condition, made on first use, destroyed by the last user
   cond_churn_test = executable('cond-churn-test', 'cond-churn.c', dependencies: [native_dl, native_threads])
   test('cond-churn', cond_churn_test, args: [c_bio], env: ['LD_LIBRARY_PATH=' + bt_dir, 'APKLAYER_COND_SIGNAL=1'], suite: 'bionic', timeout: 60)
-  # dlsym's result cache, misses included, follows host dlopen/dlclose (0090)
   dlsym_cache_probe = shared_module('dlsym-cache-probe', 'dlsym-cache-probe.c')
+  # dlsym's result cache, misses included, follows host dlopen/dlclose (0090)
   test('dlsym-cache', executable('dlsym-cache-test', 'dlsym-cache.c', dependencies: [native_dl], export_dynamic: true),
     args: [dl_bio, dlsym_cache_probe], depends: dlsym_cache_probe, env: ['LD_LIBRARY_PATH=' + bt_dir], suite: 'bionic', timeout: 30)
   # bionic code's path functions through the path layer (paths.c, as the shim installs it)

@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apklayer <apklayer@localhost>
+Date: Sat, 26 Dec 2026 00:00:00 +0000
+Subject: [PATCH] apklayer: RTLD_NOLOAD for an app's libraries
+
+dlopen ignored the flag and loaded the library: MJLauncher asks whether libawt_headless.so is loaded, got the app's own stub loaded instead,
+and Minecraft 1.12.2 then missed java.awt.Font.initIDs.
+
+apklayer patch: see docs/PATCHES.md.
+---
+diff --git a/linker/linker.c b/linker/linker.c
+index 330e349..50c5c25 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -1559,6 +1559,9 @@ get_wr_offset(int fd, const char *name, ElfW(Ehdr) *ehdr)
+ }
+ #endif
+ 
++/* apklayer patch (0103): the last apkenv_load_library found an app's library that RTLD_NOLOAD forbids to load */
++static bool apkenv_noload_refused;
++
+ static soinfo *
+ apkenv_load_library(const char *name, const bool app, const bool vendor, const bool try_glibc, int glibc_flag, void **_glibc_handle)
+ {
+@@ -1620,6 +1623,15 @@ apkenv_load_library(const char *name, const bool app, const bool vendor, const b
+ 		}
+ 	}
+ 
++	/* apklayer patch (0103): RTLD_NOLOAD (bionic's value is glibc's) only asks whether the library is loaded: MJLauncher then loads the
++	 * JRE's libawt_headless.so, not the app's stub of that name. The system's own libraries are still loaded: Android's zygote has them. */
++	if (library_app && (glibc_flag & RTLD_NOLOAD)) {
++		close(fd);
++		apkenv_noload_refused = true;
++		DL_ERR("library \"%s\" wasn't loaded and RTLD_NOLOAD prevented it", name);
++		return NULL;
++	}
++
+ 	/* apklayer patch: the file is mapped for the headers, not copied into a calloc that was never freed (a copy of every library
+ 	 * stayed in every process: 38 MB for a Mali driver, in SurfaceFlinger, the composer and each app) */
+ 	uint8_t *bytes = MAP_FAILED;
+@@ -1832,7 +1844,8 @@ again:
+ 	}
+ 
+ 	TRACE("[ %5d '%s' has not been loaded yet.  Locating...]\n", apkenv_pid, name);
+-	if (!(si = apkenv_load_library(name, app, vendor, try_glibc && !vendor, glibc_flag, glibc_handle)) && (app || vendor)) {
++	apkenv_noload_refused = false;
++	if (!(si = apkenv_load_library(name, app, vendor, try_glibc && !vendor, glibc_flag, glibc_handle)) && (app || vendor) && !apkenv_noload_refused) {
+ 		app = vendor = false;
+ 		goto again;
+ 	}

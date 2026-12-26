@@ -1201,7 +1201,7 @@ static long own_data_spelling(char *buf, long n, long size)
         int m = snprintf(spelled, sizeof spelled, "%s%s", androids[i], o->pkg);
         long rest = n - k;
         if (m < 0 || m + rest > (long)sizeof spelled || m + rest > size) return n;  /* never past the caller's buffer */
-        memcpy(buf + m, buf + k, (size_t)rest);
+        memmove(buf + m, buf + k, (size_t)rest);
         memcpy(buf, spelled, (size_t)m);
         return m + rest;
     }
