@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "ExternalFormat.h"
 #include "HostSymbols.h"
 #include "gralloc_handle.h"
 
@@ -39,9 +40,13 @@ struct Device {
     PFN_vkCreateImage createImage;
     PFN_vkAllocateMemory allocateMemory;
     PFN_vkGetMemoryFdPropertiesKHR memoryFdProperties;
+    PFN_vkCreateImageView createImageView;  // the texture emulation's, or the host's
+    PFN_vkCreateSamplerYcbcrConversion createConversion;
+    PFN_vkDestroySamplerYcbcrConversion destroyConversion;
 };
 std::mutex gLock;
 std::map<VkDevice, Device> gDevices;
+std::map<std::pair<VkDevice, VkSamplerYcbcrConversion>, VkFormat> gExternalConversions;  // made for an external format: its views need the host's format
 PFN_vkGetPhysicalDeviceImageFormatProperties2 gNextImageFormat = nullptr;
 
 bool find(VkDevice device, Device* out) {
@@ -86,7 +91,8 @@ struct Unlink {
     std::vector<std::pair<VkBaseInStructure*, const VkBaseInStructure*>> original;
 };
 
-// AHardwareBuffer formats (the ones the Vulkan spec's AHardwareBuffer table names, and BGRA as Mesa adds it); YUV and BLOB have none
+// AHardwareBuffer formats (the ones the Vulkan spec's AHardwareBuffer table names, and BGRA as Mesa adds it); YUV is an external format
+// (ExternalFormat.h), BLOB has none
 VkFormat vkFormat(uint32_t format) {
     switch (format) {
         case AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM:
@@ -156,32 +162,40 @@ VKAPI_ATTR VkResult VKAPI_CALL getAndroidHardwareBufferProperties(VkDevice devic
     properties->allocationSize = static_cast<VkDeviceSize>(size);
     properties->memoryTypeBits = typeBits;
 
-    VkFormat format = vkFormat(data.androidFormat);
+    // a YUV buffer (a video frame) is reported as Android's drivers do: no VkFormat, an external format with a sampler conversion
+    const uint64_t yuv = external_format::fromFourcc(data.fourcc);
+    VkFormat format = yuv ? external_format::hostFormat(yuv) : vkFormat(data.androidFormat);
     VkFormatFeatureFlags features = modifierFeatures(d.physical, format, data.modifier);
     if (!features) {
-        ALOGW("AHardwareBuffer %ux%u android format %u fourcc 0x%x modifier 0x%llx: the host has no %s features at that modifier", data.width,
-              data.height, data.androidFormat, data.fourcc, static_cast<unsigned long long>(data.modifier), format ? "such" : "VkFormat");
+        ALOGW("AHardwareBuffer %ux%u android format %u fourcc 0x%x modifier 0x%llx: %s", data.width, data.height, data.androidFormat, data.fourcc,
+              static_cast<unsigned long long>(data.modifier), format ? "the host has no features for its VkFormat at that modifier" : "no VkFormat for it");
         format = VK_FORMAT_UNDEFINED;
     }
+    // must not be 0; a buffer with a VkFormat is offered only together with it (no external-format images of RGB)
+    const uint64_t externalFormat = yuv ? yuv : data.androidFormat;
+    external_format::Conversion conversion = {VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY, VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+                                              VK_CHROMA_LOCATION_COSITED_EVEN, VK_CHROMA_LOCATION_COSITED_EVEN};
+    if (yuv) {
+        gralloc::SharedMetadata* metadata = gralloc::mapMetadata(handle);
+        conversion = external_format::conversion(metadata ? metadata->dataspace : 0, data.width, data.height, features);
+        if (metadata) gralloc::unmapMetadata(metadata);
+        format = VK_FORMAT_UNDEFINED;
+    }
+    auto fill = [&](auto* out) {  // both versions of the struct
+        out->format = format;
+        out->externalFormat = externalFormat;
+        out->formatFeatures = features;
+        out->samplerYcbcrConversionComponents = external_format::components(yuv);
+        out->suggestedYcbcrModel = conversion.model;
+        out->suggestedYcbcrRange = conversion.range;
+        out->suggestedXChromaOffset = conversion.x;
+        out->suggestedYChromaOffset = conversion.y;
+    };
     for (auto* link = reinterpret_cast<VkBaseOutStructure*>(properties->pNext); link; link = link->pNext) {
         if (link->sType == VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID) {
-            auto* out = reinterpret_cast<VkAndroidHardwareBufferFormatPropertiesANDROID*>(link);
-            out->format = format;
-            out->externalFormat = data.androidFormat;  // must not be 0; offered only together with format (no external-format images)
-            out->formatFeatures = features;
-            out->samplerYcbcrConversionComponents = {};  // identity
-            out->suggestedYcbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY;
-            out->suggestedYcbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
-            out->suggestedXChromaOffset = out->suggestedYChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
+            fill(reinterpret_cast<VkAndroidHardwareBufferFormatPropertiesANDROID*>(link));
         } else if (link->sType == VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_2_ANDROID) {
-            auto* out = reinterpret_cast<VkAndroidHardwareBufferFormatProperties2ANDROID*>(link);
-            out->format = format;
-            out->externalFormat = data.androidFormat;
-            out->formatFeatures = features;
-            out->samplerYcbcrConversionComponents = {};
-            out->suggestedYcbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY;
-            out->suggestedYcbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
-            out->suggestedXChromaOffset = out->suggestedYChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
+            fill(reinterpret_cast<VkAndroidHardwareBufferFormatProperties2ANDROID*>(link));
         }
     }
     tPending = {device, data};
@@ -217,6 +231,60 @@ VKAPI_ATTR VkResult VKAPI_CALL allocateMemory(VkDevice device, const VkMemoryAll
               static_cast<unsigned long long>(data.modifier), result);
     }
     return result;
+}
+
+uint64_t externalFormatOf(const void* chain) {
+    auto* external = reinterpret_cast<const VkExternalFormatANDROID*>(findStruct(chain, VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID));
+    return external ? external->externalFormat : 0;
+}
+
+// a sampler conversion for an external format: the host's for the VkFormat behind it (the app's components do not count then, the spec says)
+VKAPI_ATTR VkResult VKAPI_CALL createSamplerYcbcrConversion(VkDevice device, const VkSamplerYcbcrConversionCreateInfo* info,
+                                                            const VkAllocationCallbacks* allocator, VkSamplerYcbcrConversion* conversion) {
+    Device d;
+    if (!find(device, &d) || !d.createConversion) return VK_ERROR_INITIALIZATION_FAILED;
+    const uint64_t external = externalFormatOf(info->pNext);
+    Unlink chain(info->pNext, {VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID});  // the host does not know it, a zero one included
+    VkSamplerYcbcrConversionCreateInfo hostInfo = *info;
+    hostInfo.pNext = chain.head;
+    if (external) {
+        hostInfo.format = external_format::hostFormat(external);
+        hostInfo.components = external_format::components(external);
+    }
+    VkResult result = d.createConversion(device, &hostInfo, allocator, conversion);
+    if (result != VK_SUCCESS) {
+        ALOGE("vkCreateSamplerYcbcrConversion format %d (external 0x%llx): %d", hostInfo.format, static_cast<unsigned long long>(external), result);
+    } else if (external) {
+        std::lock_guard<std::mutex> lock(gLock);
+        gExternalConversions[{device, *conversion}] = hostInfo.format;
+    }
+    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL destroySamplerYcbcrConversion(VkDevice device, VkSamplerYcbcrConversion conversion, const VkAllocationCallbacks* allocator) {
+    Device d;
+    if (!find(device, &d) || !d.destroyConversion) return;
+    {
+        std::lock_guard<std::mutex> lock(gLock);
+        gExternalConversions.erase({device, conversion});
+    }
+    d.destroyConversion(device, conversion, allocator);
+}
+
+// a view of an external-format image names no format, only its conversion
+VKAPI_ATTR VkResult VKAPI_CALL createImageView(VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* allocator, VkImageView* view) {
+    Device d;
+    if (!find(device, &d) || !d.createImageView) return VK_ERROR_INITIALIZATION_FAILED;
+    auto* ycbcr = info->format != VK_FORMAT_UNDEFINED ? nullptr : reinterpret_cast<const VkSamplerYcbcrConversionInfo*>(
+        findStruct(info->pNext, VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO));
+    if (!ycbcr) return d.createImageView(device, info, allocator, view);
+    VkImageViewCreateInfo hostInfo = *info;
+    {
+        std::lock_guard<std::mutex> lock(gLock);
+        auto it = gExternalConversions.find({device, ycbcr->conversion});
+        if (it != gExternalConversions.end()) hostInfo.format = it->second;
+    }
+    return d.createImageView(device, &hostInfo, allocator, view);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL getImageFormatProperties2(VkPhysicalDevice physical, const VkPhysicalDeviceImageFormatInfo2* info,
@@ -258,12 +326,19 @@ VKAPI_ATTR VkResult VKAPI_CALL getImageFormatProperties2(VkPhysicalDevice physic
 
 }  // namespace
 
-void created(VkPhysicalDevice physical, VkDevice device) {
+void created(VkPhysicalDevice physical, VkDevice device, PFN_vkVoidFunction createView) {
     auto proc = host<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
     if (!proc) return;
     Device d = {physical, reinterpret_cast<PFN_vkCreateImage>(proc(device, "vkCreateImage")),
                 reinterpret_cast<PFN_vkAllocateMemory>(proc(device, "vkAllocateMemory")),
-                reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(proc(device, "vkGetMemoryFdPropertiesKHR"))};
+                reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(proc(device, "vkGetMemoryFdPropertiesKHR")),
+                reinterpret_cast<PFN_vkCreateImageView>(createView ? createView : proc(device, "vkCreateImageView")),
+                reinterpret_cast<PFN_vkCreateSamplerYcbcrConversion>(proc(device, "vkCreateSamplerYcbcrConversion")),
+                reinterpret_cast<PFN_vkDestroySamplerYcbcrConversion>(proc(device, "vkDestroySamplerYcbcrConversion"))};
+    if (!d.createConversion || !d.destroyConversion) {  // a Vulkan 1.0 device with the extension
+        d.createConversion = reinterpret_cast<PFN_vkCreateSamplerYcbcrConversion>(proc(device, "vkCreateSamplerYcbcrConversionKHR"));
+        d.destroyConversion = reinterpret_cast<PFN_vkDestroySamplerYcbcrConversion>(proc(device, "vkDestroySamplerYcbcrConversionKHR"));
+    }
     ALOGI("%s on device %p (AHardwareBuffer imports as dma-bufs)", kName, device);
     std::lock_guard<std::mutex> lock(gLock);
     gDevices[device] = d;
@@ -272,16 +347,26 @@ void created(VkPhysicalDevice physical, VkDevice device) {
 void destroyed(VkDevice device) {
     std::lock_guard<std::mutex> lock(gLock);
     gDevices.erase(device);
+    std::erase_if(gExternalConversions, [&](const auto& entry) { return entry.first.first == device; });
 }
 
 PFN_vkVoidFunction deviceProc(VkDevice device, const char* name) {
+    bool conversions;
     {
         std::lock_guard<std::mutex> lock(gLock);
-        if (!gDevices.count(device)) return nullptr;
+        auto it = gDevices.find(device);
+        if (it == gDevices.end()) return nullptr;
+        conversions = it->second.createConversion && it->second.destroyConversion;
     }
     if (!strcmp(name, "vkGetAndroidHardwareBufferPropertiesANDROID")) return reinterpret_cast<PFN_vkVoidFunction>(getAndroidHardwareBufferProperties);
     if (!strcmp(name, "vkGetMemoryAndroidHardwareBufferANDROID")) return reinterpret_cast<PFN_vkVoidFunction>(getMemoryAndroidHardwareBuffer);
     if (!strcmp(name, "vkAllocateMemory")) return reinterpret_cast<PFN_vkVoidFunction>(allocateMemory);
+    if (!conversions) return nullptr;
+    if (!strcmp(name, "vkCreateImageView")) return reinterpret_cast<PFN_vkVoidFunction>(createImageView);
+    if (!strcmp(name, "vkCreateSamplerYcbcrConversion") || !strcmp(name, "vkCreateSamplerYcbcrConversionKHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(createSamplerYcbcrConversion);
+    if (!strcmp(name, "vkDestroySamplerYcbcrConversion") || !strcmp(name, "vkDestroySamplerYcbcrConversionKHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroySamplerYcbcrConversion);
     return nullptr;
 }
 
@@ -316,10 +401,11 @@ bool createImage(VkDevice device, const VkImageCreateInfo* info, const VkAllocat
     VkImageCreateInfo hostInfo = *info;
     hostInfo.pNext = &dmaBuf;
     hostInfo.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+    if (uint64_t external = externalFormatOf(info->pNext); external && info->format == VK_FORMAT_UNDEFINED) hostInfo.format = external_format::hostFormat(external);
     *result = d.createImage(device, &hostInfo, allocator, image);
     if (*result != VK_SUCCESS)
         ALOGE("vkCreateImage %ux%u format %d for an AHardwareBuffer (fourcc 0x%x modifier 0x%llx usage 0x%x): %d", info->extent.width,
-              info->extent.height, info->format, data.fourcc, static_cast<unsigned long long>(data.modifier), info->usage, *result);
+              info->extent.height, hostInfo.format, data.fourcc, static_cast<unsigned long long>(data.modifier), info->usage, *result);
     return true;
 }
 

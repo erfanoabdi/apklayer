@@ -53,8 +53,13 @@ public class Main extends Activity implements SurfaceHolder.Callback {
     }
     private void decode(SurfaceHolder holder) {
         try {
-            TextureCheck.run(this, (surface, frameCheck) -> decodeStream(surface, "red-vp9.ivf",
+            TextureCheck.run(this, "VP9", TextureCheck.red(), (surface, frameCheck) -> decodeStream(surface, "red-vp9.ivf",
                     -1, "c2.apklayer.vp9.decoder", frameCheck));
+            // 1280x720, eight colours, once as BT.709 and once as BT.601
+            TextureCheck.run(this, "720p BT.709", TextureCheck.grid(true), (surface, frameCheck) -> decodeStream(surface, "grid-vp9.ivf",
+                    -1, "c2.apklayer.vp9.decoder", frameCheck, MediaFormat.COLOR_STANDARD_BT709));
+            TextureCheck.run(this, "720p BT.601", TextureCheck.grid(false), (surface, frameCheck) -> decodeStream(surface, "grid-vp9.ivf",
+                    -1, "c2.apklayer.vp9.decoder", frameCheck, MediaFormat.COLOR_STANDARD_BT601_PAL));
             decodeStream(holder.getSurface(), "red-vp8.ivf", -1, null, null);
             decodeStream(holder.getSurface(), "red-vp9.ivf", -1, null, null);
             decodeStream(holder.getSurface(), "red-vp9-multi.ivf", 2, null, null);
@@ -68,6 +73,11 @@ public class Main extends Activity implements SurfaceHolder.Callback {
     /** Decodes an IVF stream into the surface and renders each picture before checking EOS. */
     private void decodeStream(Surface surface, String asset, int duplicatedIndex, String decoder,
             TextureCheck.FrameCheck frameCheck) throws Exception {
+        decodeStream(surface, asset, duplicatedIndex, decoder, frameCheck, 0);
+    }
+    /** standard: a MediaFormat.COLOR_STANDARD_* the stream is declared as (limited range), 0: not declared. */
+    private void decodeStream(Surface surface, String asset, int duplicatedIndex, String decoder,
+            TextureCheck.FrameCheck frameCheck, int standard) throws Exception {
         MediaCodec codec = null;
         try (InputStream input = getAssets().open(asset)) {
             byte[] header = input.readNBytes(32);
@@ -80,8 +90,13 @@ public class Main extends Activity implements SurfaceHolder.Callback {
                 System.out.println("[hello-native-surface] rendered pts=" + pts + " codec=" + kind);
                 status.setText("PASS: native " + kind + " → SurfaceView");
             }, new Handler(Looper.getMainLooper()));
-            codec.configure(MediaFormat.createVideoFormat(mime,
-                    (int)le(header, 12, 2), (int)le(header, 14, 2)), surface, null, 0);
+            MediaFormat format = MediaFormat.createVideoFormat(mime, (int)le(header, 12, 2), (int)le(header, 14, 2));
+            if (standard != 0) {
+                format.setInteger(MediaFormat.KEY_COLOR_STANDARD, standard);
+                format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+                format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
+            }
+            codec.configure(format, surface, null, 0);
             codec.start();
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             boolean eos = false;

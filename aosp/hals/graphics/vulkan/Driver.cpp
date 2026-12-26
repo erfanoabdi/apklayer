@@ -676,7 +676,7 @@ VkResult createDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
         apklayer::vulkan::shared_queue::created(*device, std::move(hostCounts), nextDeviceProc);
         ALOGI("a graphics queue family has 1 host queue: the app's extra queues share it (HWUI asks 2)");
     }
-    if (result == VK_SUCCESS && hardwareBuffer) apklayer::vulkan::hardware_buffer::created(physical, *device);
+    if (result == VK_SUCCESS && hardwareBuffer) apklayer::vulkan::hardware_buffer::created(physical, *device, apklayer::vulkan::textures::deviceProc(*device, "vkCreateImageView"));
     if (result == VK_SUCCESS && native) {
         // Resolve once while the device is being created. Extension functions may be driver-specific.
         NativeBufferDispatch dispatch = {
