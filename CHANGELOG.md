@@ -1,3 +1,6 @@
+## 2026-12-26: Halium `media = device`: the HIDL allocator from the device (#26, not checked on a phone)
+The reporter's logs (Ubuntu Touch, Fairphone 5): playing a voice message failed to start the opus decoder, `ACodec: hidl allocator on port 0 is null` (NO_MEMORY): the device's OMX codecs take their byte buffers from `android.hidl.allocator@1.0`, which nothing in the instance serves. The media domain now forwards it to the host's hwservicemanager (`cli/providers.cpp`); where the device has none, nothing changes. Not built or run: no Halium device here.
+
 ## 2026-12-26: frame generation, second round, and ANGLE per process (RTX 5060 Ti PC, hidden KWin; short runs on AMD; no real game, real monitor, Intel or phone)
 Frame generation, everything below merged. `framegen-load.py` old against new, 2 runs a side at 60, 144 and 180 Hz, spare / half / full-long / bound-long: pictures a second as before; 86 unit tests pass, 3 skipped; `framegen-window.py` 8 of 8.
 - Behind a game slower than the display that fills the GPU, a picture is 41 ms old, not 81 (24 fps at 60, 144 and 180 Hz): it is committed when it is drawn, and nothing in between (`fgc_one_turn`).
