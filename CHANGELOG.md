@@ -7,6 +7,15 @@
 - At 150 % apps were drawn at 100 %: Plasma writes only `Gdk/UnscaledDPI` and the window scale, not `Xft/DPI` (cli/nested.cpp reads both). The hub's dialogs stayed at 100 % too: they now grow by the density over the window scale (HubInstallDialog; a new window, a rebuffer keeps the old size).
 - Checked at 150 %: apps at 240 dpi, a permission question 660x300, group x11 all PASS at 150 % and 200 % (it now sets window-open normal and places clicks by the DPI); `permissions` PASS on the Wayland session after. Dialog parenting with two apps, 200 % and 150 %: `WM_TRANSIENT_FOR` is the asking app's window while the other has focus.
 
+## 2026-12-26: checks on the Droidian phone
+media = device: the container serves android.hidl.allocator but no OMX, so #26's OMX decoders cannot be checked there; c2 device codecs decode (hello.nativecodec -Dhello.device=true). hello.ndkcodec fails there because c2.mtk.avc.decoder starts at 64x64 and the fixture is 64x48. A RECORD_AUDIO answer is stored and the AudioRecord starts, but the phone's PipeWire has no capture source, so no data was seen. APKLAYER_AOT=off: three starts, no crash. "cannot open the display": the always-on unit starts at login before the compositor answers; it restarts and recovers. Sensors: sensorfwd there does not answer D-Bus.
+
+## 2026-12-26: an Android keyboard on a phone
+On the Droidian phone an enabled Android IME (hello.system's) was covered twice: the phone's own keyboard opened over it, and it sat under the navigation bar; Back took the inset away but left it drawn. In mobile style the field is no longer handed to the host's text input, the keyboard's window goes above the bar, and a hidden input-method window is hidden (InputMethodService leaves that to system_server; a GONE relayout brings no surface). Checked with real touches: show, type, Back, again, Back twice.
+
+## 2026-12-26: Back closes the phone's keyboard first
+With the on-screen keyboard up, the navigation bar's Back went to the app (hello.input's only activity ended). The shell now takes the keyboard down and stops there, as Android does: Maliit's reported area, else `sm.puri.OSK0` `Visible` (phosh-osk-stub, Squeekboard). Checked on the Droidian phone with real touches (uinput) and grim; Lomiri and Lipstick not run.
+
 ## 2026-12-26: frame generation, third round, merged (RTX 5060 Ti PC, hidden KWin; no real game, real monitor, AMD, Intel or phone)
 The four entries below and the menus together: 93 unit tests pass, 3 skipped; `framegen-window.py` passes all 9 cases; old against new under load (60 Hz x2, 144 Hz x4; spare, half, full-long, bound-long, game25, game40; one run each) no difference over 2.2 ms or 1 % of the pictures. All 162 GL shaders compile on Mesa (llvmpipe).
 - ZeroFG without our second pass (the default on integrated GPUs, `APKLAYER_FRAMEGEN_HYBRID=0`) never started on NVIDIA in the shell: a new instance's fence was 0, not -1, so GL waited on the GPU for file 0 and after 10 s that passed for a GPU reset, over and over. In the code since 2026-12-12. Mesa not checked: AMD worked in the short runs of this week. New case `integrated-x2-30`.

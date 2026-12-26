@@ -13,6 +13,7 @@ final class HostTextBridge {
     ShellClient shell;
     final HostClipboard clipboard = new HostClipboard();  // HTML and images; the text path below
     private View imeField;             // the focused field the shell's input method serves (null: none)
+    private boolean androidKeyboard;   // an Android keyboard serves it instead of the host's
     private String surrounding = "";   // its cursor, anchor and text as last sent (followSurrounding)
     private String lastClipboard = ""; // last text exchanged with the shell, to avoid echo loops
     private View composingIn;          // the field holding the IME's preedit (text-input-v3: a done replaces only an existing preedit)
@@ -23,8 +24,13 @@ final class HostTextBridge {
         HostInputMethodClient.follow(editor);
         HostAutofill.follow(editor);
         if (shell == null) return;
-        if (editor != imeField) {
+        // on a phone an enabled Android keyboard is the keyboard: the field is not the host's, whose on-screen one would cover it (asked each
+        // turn: a field focused at launch is seen before the window's style is known)
+        boolean own = editor != null && HostImeWindow.phone
+                && !editor.getContext().getSystemService(InputMethodManager.class).getEnabledInputMethodList().isEmpty();
+        if (editor != imeField || own != androidKeyboard) {
             imeField = editor;
+            androidKeyboard = own;
             surrounding = "";
             cursor = "";
             monitored = null;
@@ -32,8 +38,9 @@ final class HostTextBridge {
             EditorInfo info = icInfo;
             info.inputType = info.imeOptions = 0;
             if (editor != null) connection(editor);  // its type and options; ime() edits through the same connection
-            shell.sendTextInput(editor == null ? 0 : 1, info.inputType, info.imeOptions);
-            if (editor != null && android.os.SystemClock.uptimeMillis() - showWanted < 1000) shell.sendTextInput(2, 0, 0);
+            boolean host = editor != null && !own;
+            shell.sendTextInput(host ? 1 : 0, info.inputType, info.imeOptions);
+            if (host && android.os.SystemClock.uptimeMillis() - showWanted < 1000) shell.sendTextInput(2, 0, 0);
             if (editor != null) showWanted = 0;
             if (Boolean.getBoolean("apklayer.debugkeys"))
                 System.out.println("[apklayer] text input " + (editor != null ? "on, type 0x" + Integer.toHexString(info.inputType) + " options 0x" + Integer.toHexString(info.imeOptions) : "off"));

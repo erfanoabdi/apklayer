@@ -16,7 +16,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 ## Droidian
 - Vendor codec service can deadlock and needs a reboot.
 - `APKLAYER_AOT=off` crashes in libjvm.
-- Stack start once failed: "cannot open the display".
+- Stack start at login can fail once before the compositor is up ("cannot open the display"; the unit restarts).
+- A static WebView page can stay blank on screen until the next touch.
 - First response to a touch is about 85 ms (UBports 31 ms).
 
 ## Bugs
