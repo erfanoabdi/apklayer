@@ -114,19 +114,28 @@ final class HubDirectory extends Binder {
     private void exitWhenIdle(long delayMs) {
         Thread timer = new Thread(() -> {
             try { Thread.sleep(delayMs); } catch (InterruptedException interrupted) { return; }
-            boolean busy;
-            synchronized (hosts) { busy = hosts.values().stream().anyMatch(Process::isAlive); }
+            // `instance idle-stop`: only an app counts, not what runs in the background (component hosts, started services)
+            boolean off = Files.exists(logs.resolve("idle-stop")), busy;
+            java.util.Set<String> background;
+            synchronized (hosts) { busy = !off && hosts.values().stream().anyMatch(Process::isAlive); background = new java.util.HashSet<>(hosts.keySet()); }
+            background.add(System.getProperty("apklayer.package"));  // the hub's own process (HubHost) is a peer too
             synchronized (appProcesses) { busy |= appProcesses.values().stream().anyMatch(Process::isAlive); }
             busy |= installer.busy();
-            busy |= startedServices.any() || alwaysOn();  // a started service (microG's push connection) and an always-on instance keep the hub
+            busy |= !off && (startedServices.any() || alwaysOn());  // a started service (microG's push connection) and an always-on instance keep the hub
             synchronized (peers) {  // decided under the registration lock: a process that registers after this is refused and waits for the next hub
-                if (busy || !peers.isEmpty()) return;
+                if (busy || peers.values().stream().anyMatch(peer -> !off || !background.contains(peer.name))) return;
                 stopping = true;
             }
             System.out.println("[apklayer-hub] idle, exiting");
+            if (off) stopInstance();
             System.exit(0);
         }, "hub-idle");
         timer.setDaemon(true); timer.start();
+    }
+    /** The whole instance (Android services, shell), as `apklayer stop` does; the next launch starts it again. */
+    private void stopInstance() {
+        try { new ProcessBuilder(System.getProperty("apklayer.cli"), "--instance", logs.getFileName().toString(), "stop").redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start(); }
+        catch (IOException failed) { System.out.println("[apklayer-hub] not stopped: " + failed); }
     }
     java.util.List<Peer> peersExcept(Peer one) { synchronized (peers) { return peers.values().stream().filter(peer -> peer != one).toList(); } }
     HubAccounts accounts() { return accounts; }

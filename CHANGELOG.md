@@ -4,6 +4,9 @@ The four entries below and the menus together: 93 unit tests pass, 3 skipped; `f
 - Large menus: one is known by four straight sides that only one of the two frames has, and is shown whole. `fgmoving`, seeds not used for tuning, share torn: opening 13.5 -> 3.7 %, closing 13.8 -> 7.6 %, in fast motion 14.3 -> 3.7 and 14.9 -> 8.2 %. 648 fast turns: no picture changed (the dropped rule got 7 of 144 wrong). 0.02 ms a picture at 1080p. Without a border about a third of the menus is missed; menus at the picture's edge and small dialogues as before.
 - The rebuilt x86_64 ANGLE in Android apps: hello-gles1 passes; hello-glformats gives the same verdict on all 404 checks with the old library, the new one and a split at every draw (168 fail with each); hello-glbench fill 1805 fps with and without, draws 2559 -> 2510 fps. The 32-bit library has not run.
 
+## 2026-12-26: turn an instance off when no app is open (#25)
+- `apklayer instance idle-stop <id> on|off`, a switch on the manager's instance page with a warning. The hub then ignores background component hosts and started services, and runs `apklayer stop` when the last app closes; it turns always-on off, and setup and a microG install leave it off. UTM: `push` (new phase idle-stop) passes; the page was looked at at 700 px, not on a phone.
+
 ## 2026-12-26: the desktop drag has an icon
 - The app's drag shadow is the icon of the desktop drag it turns into (MSG_DRAG_ICON 62, bridge/shell/dragicon.c). UTM: `dnd-wayland` checks the shell made a 48x48 icon; how it looks was not captured.
 

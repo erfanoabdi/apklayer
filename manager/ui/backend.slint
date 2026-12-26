@@ -134,6 +134,8 @@ export global Backend {
     callback wipe-instance(string);
     callback setup-binder(string);         // pkexec the setup script
     callback stop-instance(string);
+    in property <bool> idle-stop;          // the selected instance stops when no app is open (`apklayer instance idle-stop`)
+    callback set-idle-stop(bool);
     callback set-autostart(string, bool);  // always-on mode (`apklayer instance autostart`): the instance starts at login and its hub never exits when idle
     callback set-binder(bool);             // kernel or not: `apklayer binder kernel|userspace`, then the instance's stack restarts
     callback set-gpu(int);                 // index into gpus: `apklayer gpu set`, then the instance's stack restarts

@@ -1,6 +1,6 @@
 // One instance's page, opened from the Instances list: the first run's optional apps (the Apps page's add-ons: microG or Google Play, F-Droid)
 // and the wipe of its data. It shows the selected instance.
-import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, IconButton, TonalButton } from "@material";
+import { MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, ScrollView, IconButton, TonalButton, Switch } from "@material";
 import { Backend, AppIcons } from "backend.slint";
 import { Heading } from "widgets.slint";
 import { AddonsSection } from "addons.slint";
@@ -43,6 +43,21 @@ export component InstancePage {
                 // add-ons are installed apps, which every instance has: said here, on a page about one instance
                 Note { text: "Choose Google's services and the app store. Installed apps are the same in every instance."; }
                 AddonsSection { confirm(k, t) => { root.confirm(k, t); } }
+                HorizontalLayout { padding-left: MaterialStyleMetrics.padding_8; Heading { text: "Background"; } }
+                HorizontalLayout {
+                    padding-left: MaterialStyleMetrics.padding_8;
+                    padding-right: MaterialStyleMetrics.padding_8;
+                    spacing: MaterialStyleMetrics.spacing_8;
+                    MaterialText { text: "Turn off when no app is open"; style: MaterialTypography.body_large; color: MaterialPalette.on_surface; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+                    Switch {
+                        accessible-label: "Turn off when no app is open";
+                        width: 52px;
+                        checked: Backend.idle-stop;
+                        enabled: !Backend.busy;
+                        checked-state-changed(on) => { Backend.set-idle-stop(on); }
+                    }
+                }
+                Note { text: "Saves memory and battery. While it is off you get no notifications or calls, and alarms, downloads and music in the background stop."; }
                 HorizontalLayout { padding-left: MaterialStyleMetrics.padding_8; Heading { text: "Data"; } }
                 Note { text: "If something goes wrong: delete everything this instance has saved. Installed apps stay."; }
                 HorizontalLayout {
