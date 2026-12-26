@@ -28,7 +28,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Droidian: no real sensors when sensorfwd does not answer (seen beside Waydroid's sensor service); apklayer uses the fake ones.
 - Drag and drop: inside an app only the source window; no icon on a drag to the desktop.
 - X11: PRIMARY not bridged; 150 % untried; dialog parenting.
-- Flaky tests: credentials, spare-race, native-surface.
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
 - Video encoding is software only (needs an Android-side build; the server is in the owner's use).
