@@ -4268,14 +4268,25 @@ public final class Translator {
         static Locals allocate(TypeInference.Result types, List<TypeInference.Insn> code,
                                int registerCount, int argSlots) {
             Locals l = new Locals(argSlots);
+            // Assign the most frequently accessed register/type slots below 256 (one-byte
+            // local indices, no wide prefix); first-seen order pushed the hot parameters and
+            // loop counters into wide slots and pushed oversized methods over code_length.
+            java.util.Map<Long, Integer> uses = new java.util.HashMap<>();
             for (TypeInference.Insn insn : code) {
                 TypeInference.InsnTypes it = types.typesFor(insn.offset);
                 if (it == null) continue;
-                for (TypeInference.Use u : it.uses) l.ensure(u.register, u.scalar);
-                for (TypeInference.Def d : it.defs) {
-                    for (int scalar : DexType.scalarBits(d.scalars)) l.ensure(d.register, scalar);
-                }
+                for (TypeInference.Use u : it.uses)
+                    if (u.scalar != DexType.NONE) uses.merge(key(u.register, u.scalar), 1, Integer::sum);
+                for (TypeInference.Def d : it.defs)
+                    for (int scalar : DexType.scalarBits(d.scalars))
+                        if (scalar != DexType.NONE) uses.merge(key(d.register, scalar), 1, Integer::sum);
             }
+            List<Long> keys = new ArrayList<>(uses.keySet());
+            keys.sort((a, b) -> {
+                int c = Integer.compare(uses.get(b), uses.get(a));
+                return c != 0 ? c : Long.compare(a, b);
+            });
+            for (long k : keys) l.ensure((int) (k >> 8), (int) (k & 0xff));
             return l;
         }
 
