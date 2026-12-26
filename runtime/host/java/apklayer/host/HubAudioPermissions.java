@@ -21,6 +21,7 @@ final class HubAudioPermissions {
     private HubAudioPermissions() {}
     private static final String POLICY = "media.audio_policy";
     private static final Map<String, Object> fed = new HashMap<>();  // package -> its parsed package in the last feed (HubPackages parses anew after every install)
+    private static AudioServerPermissionProvider provider;  // the last feed's, guarded by fed
 
     /** Runs for the hub's life: feeds each audioserver as it registers (permissions, then the stream volumes AudioService would set), again after one
      * died and its successor came. */
@@ -44,11 +45,16 @@ final class HubAudioPermissions {
         }
     }
 
-    /** An app registers with the hub: feeds first when the last feed did not know this install of its package. */
+    /** An app registers with the hub: feeds first when the last feed did not know this install of its package, else sends the grants that changed. */
     static void registered(HubPackages packages, String name) {
         Object parsed = packages.get(name);
-        synchronized (fed) { if (parsed != null && fed.get(name) == parsed) return; }
+        synchronized (fed) { if (parsed != null && fed.get(name) == parsed) { permissionsChanged(); return; } }  // `apklayer permissions grant` writes the file only
         feed(packages);
+    }
+
+    /** A runtime permission was answered or ended: audioserver checks its own copy of the holders, which only a feed or this updates. */
+    static void permissionsChanged() {
+        synchronized (fed) { if (provider != null) provider.onPermissionStateChanged(); }
     }
 
     static void feed(HubPackages packages) {
@@ -68,7 +74,7 @@ final class HubAudioPermissions {
             add(byAppId, UserHandle.getAppId(uid), name, parsed.applicationInfo.targetSdkVersion, parsed.applicationInfo.isAudioPlaybackCaptureAllowed());
             fed.put(name, parsed);
         }
-        var provider = new AudioServerPermissionProvider(byAppId, packages::uidHolds, () -> new int[] {0});
+        provider = new AudioServerPermissionProvider(byAppId, packages::uidHolds, () -> new int[] {0});
         try {
             provider.onServiceStart(android.media.IAudioPolicyService.Stub.asInterface(policy).getPermissionController());
             System.out.println("[apklayer-hub] audio permissions fed: " + byAppId.size() + " app ids");

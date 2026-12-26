@@ -97,12 +97,13 @@ final class HubPermissionPrompt {
                 HostRuntimePermissions.grantOnce(pkg, permission);
                 out[i] = HostRuntimePermissions.GRANTED;
                 String key = permission;
-                ProcessHandle.of(pid).ifPresent(handle -> handle.onExit().thenRun(() -> HostRuntimePermissions.endOnce(pkg, key)));
+                ProcessHandle.of(pid).ifPresent(handle -> handle.onExit().thenRun(() -> { HostRuntimePermissions.endOnce(pkg, key); HubAudioPermissions.permissionsChanged(); }));
             }
             else if (approximate) out[i] = HostRuntimePermissions.DENIED_ONCE;  // precise was not chosen: the app may ask again, no strike against it
             else out[i] = HostRuntimePermissions.answer(pkg, permission, yes);
             System.out.println("[apklayer-hub] permission " + permission + " of " + pkg + (yes ? ": allowed" : out[i] == HostRuntimePermissions.DENIED ? ": denied, not asked again" : ": denied"));
         }
+        HubAudioPermissions.permissionsChanged();  // before the reply: the app records as soon as it has the answer
         return out;
     }
 
