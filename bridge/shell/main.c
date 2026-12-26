@@ -41,6 +41,9 @@ static int listen_socket(const char *path)
 
 int main(int argc, char **argv)
 {
+#ifdef HAVE_SHARPEN
+    if (argc > 1 && !strcmp(argv[1], "--stand-in")) return sharpen_stand_main(argc, argv);  /* another process of the render filter (sharpen_stand.c) */
+#endif
     int query_gpu = argc == 2 && !strcmp(argv[1], "--compositor-gpu");  /* print the compositor's GPU and exit (cli/gpus.cpp) */
     /* print its 8888 modifiers instead and exit (cli/gpus.cpp): asked by an environment variable on --compositor-gpu, so that a shell without this
      * query answers with its GPU and exits too (an unknown argument would start it in full, and the CLI would wait for it for ever) */

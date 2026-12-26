@@ -88,6 +88,7 @@ struct sharpen {
     double nn_ms;                                 /* moving average of a neural frame, ms */
     double flt_ms;                                /* the same for an SGSR 1 frame (the pass and the GPU wait); flt_slow: frames in a row over the budget, at 12 the window is shown unfiltered */
     int flt_slow;
+    int plain;                                   /* SGSR 1 alone (sharpen_plain) */
     int flt_ow, flt_oh, flt_skip;                 /* the output size the guard measures (a new one starts it again) and the warm-up frames it does not count */
     struct gmarks passes;                         /* APKLAYER_SHARPEN_PASSTIME=N: each pass's GPU time, printed every N frames (a test knob) */
     struct gtimer flt_time;                       /* the pass's GPU execution time: the budget's measure where timer queries work (the fence's wall time

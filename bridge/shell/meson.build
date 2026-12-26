@@ -43,7 +43,7 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
   sharpen_deps = []
   sharpen_args = []
   if egl_dep.found() and gbm_dep.found() and gles_dep.found()
-    sharpen_src = ['sharpen.c', 'sharpen_fg.c', 'sharpen_smaa.c', 'sharpen_cmaa.c', 'sharpen_temporal.c', 'sharpen_nn.c', 'sharpen_flow.c', 'sharpen_obj.c', 'sharpen_gputime.c', 'sharpen_still.c', 'sharpen_ahead.c', 'sharpen_reset.c']
+    sharpen_src = ['sharpen.c', 'sharpen_fg.c', 'sharpen_smaa.c', 'sharpen_cmaa.c', 'sharpen_temporal.c', 'sharpen_nn.c', 'sharpen_flow.c', 'sharpen_obj.c', 'sharpen_gputime.c', 'sharpen_still.c', 'sharpen_ahead.c', 'sharpen_stand.c', 'sharpen_reset.c']
     sharpen_deps = [egl_dep, gbm_dep, gles_dep]
     sharpen_args = ['-DHAVE_SHARPEN']
   endif
@@ -75,6 +75,11 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
         link_args: vk_inc.length() > 0 ? ['-Wl,--wrap=dlsym', '-Wl,--wrap=eglGetProcAddress', '-Wl,--wrap=glFinish'] : [])
     foreach n, args : {'filter': ['LIFE_FILTER=1', 'LIFE_RESIZE=20'], 'native': ['LIFE_FILTER=0'], 'resize': ['LIFE_FILTER=0', 'LIFE_RESIZE=20'], 'close': ['LIFE_FILTER=0', 'LIFE_CLOSE=400'], 'reset': ['LIFE_FILTER=1', 'APKLAYER_GPU_RESET_TEST=300,2']}
       test('framegen-life-' + n, framegen_life, args: args, suite: 'shell', timeout: 60, is_parallel: false)  # frame generation over a fake compositor: every app buffer goes back once, nothing is left after the windows
+    endforeach
+    # the pass takes 1.2 s longer: another process filters until then (sharpen_stand.c), also when it dies, hangs, or its window is resized or closed
+    foreach n, args : {'': ['LIFE_STAND=60'], '-resize': ['LIFE_STAND=30', 'LIFE_RESIZE=20'], '-close': ['LIFE_CLOSE=900'], '-die': ['LIFE_STAND=10', 'APKLAYER_FILTER_STANDIN_FAIL=die@10'],
+                       '-hang': ['LIFE_STAND=10', 'LIFE_STARVED=4', 'APKLAYER_FILTER_STANDIN=1,0,2500', 'LIFE_SECS=8', 'APKLAYER_FILTER_STANDIN_FAIL=hang@10'], '-late': ['APKLAYER_FILTER_STANDIN_FAIL=hang@1']}
+      test('framegen-life-standin' + n, framegen_life, args: ['LIFE_FILTER=1', 'LIFE_SLOW=900', 'LIFE_SECS=5', 'APKLAYER_FILTER_STANDIN=1,0,1200'] + args, suite: 'shell', timeout: 60, is_parallel: false)
     endforeach
     if vk_inc.length() > 0  # injected Vulkan failures under ZeroFG (vk-fault.c): the app's frames go on, ZeroFG comes back, nothing is left
       foreach n, f : {'lost': 'lost@100', 'submit': 'submit@100', 'stall': 'hang@100,2000', 'import': 'import@8,3', 'alloc': 'alloc@5,3', 'device': 'device@1', 'fencefd': 'fencefd@100,20'}

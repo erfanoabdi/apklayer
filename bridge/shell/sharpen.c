@@ -201,6 +201,8 @@ static GLuint program_as(const char *fs, int hp, int is2d) { return program_by(p
 
 static GLuint program_2d(const char *fs) { return program_as(fs, 0, 1); }
 
+void sharpen_plain(struct sharpen *s) { s->plain = 1; }
+
 struct sharpen *sharpen_open(void)
 {
     struct sharpen *s = calloc(1, sizeof *s);
@@ -340,6 +342,12 @@ int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, con
             continue;
         }
         s->destroy_image(s->dpy, probe);
+        s->fast_prog = program(FS_FAST);  /* 0 if it does not build: an upscale fails, the window is shown unfiltered */
+        { const char *v = (const char *)glGetString(GL_VERSION), *g = getenv("APKLAYER_SHARPEN_GATHER"); int ma = 0, mi = 0;  /* APKLAYER_SHARPEN_GATHER=0: FS_FAST only (a test knob) */
+          if (v && sscanf(v, "OpenGL ES %d.%d", &ma, &mi) == 2 && ma * 10 + mi >= 31 && !(g && !strcmp(g, "0"))) s->fast31_prog = program_vs(VS_FAST31, FS_FAST31);
+          s->discard = ma >= 3 ? (void *)eglGetProcAddress("glInvalidateFramebuffer") : strstr((const char *)glGetString(GL_EXTENSIONS), "GL_EXT_discard_framebuffer") ? (void *)eglGetProcAddress("glDiscardFramebufferEXT") : NULL; }
+        s->down_prog = program(FS_DOWN);  /* 0 if it does not build: a larger source is shown unfiltered */
+        if (s->plain) goto made;
         s->cas_prog = program_as(FS_CAS, s->fp32, 0);  /* 0 if it does not build: the neural picture goes unsharpened */
         s->smaa = smaa_create(program);
         s->cmaa = s->smaa ? cmaa_create(program) : NULL;
@@ -348,16 +356,12 @@ int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, con
 #ifdef HAVE_SHARPEN_ZFG
         s->zcas_prog = program(FS_ZCAS);  /* 0 if it does not build: ZeroFG's picture goes into the slot unsharpened */
 #endif
-        s->fast_prog = program(FS_FAST);  /* 0 if it does not build: an upscale fails, the window is shown unfiltered */
-        { const char *v = (const char *)glGetString(GL_VERSION), *g = getenv("APKLAYER_SHARPEN_GATHER"); int ma = 0, mi = 0;  /* APKLAYER_SHARPEN_GATHER=0: FS_FAST only (a test knob) */
-          if (v && sscanf(v, "OpenGL ES %d.%d", &ma, &mi) == 2 && ma * 10 + mi >= 31 && !(g && !strcmp(g, "0"))) s->fast31_prog = program_vs(VS_FAST31, FS_FAST31);
-          s->discard = ma >= 3 ? (void *)eglGetProcAddress("glInvalidateFramebuffer") : strstr((const char *)glGetString(GL_EXTENSIONS), "GL_EXT_discard_framebuffer") ? (void *)eglGetProcAddress("glDiscardFramebufferEXT") : NULL; }
         s->fast2d_prog = program_2d(FS_FAST);  /* the same on frame generation's picture at the game's size (sharpen_fg.c) */
         s->mix_prog = program(FS_MIX);  /* framegen's blends; 0 if one does not build, framegen_impl just declines then */
         s->mix2d_prog = program(FS_MIX2D);
         s->tmpl_nn = s->tmp_off ? NULL : tmpl_create(program);
         { const char *e = getenv("APKLAYER_SHARPEN_NN"); s->nn_want = s->nn_want_env = e && !strcmp(e, "1"); }  /* a test knob; the setting arrives through sharpen_set_neural */
-        s->down_prog = program(FS_DOWN);  /* 0 if it does not build: a larger source is shown unfiltered */
+    made:;
         static const GLfloat tri[] = { -1, -1, 3, -1, -1, 3 };
         glGenBuffers(1, &s->vbo);
         glBindBuffer(GL_ARRAY_BUFFER, s->vbo);

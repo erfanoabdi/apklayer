@@ -4,7 +4,8 @@
  * descriptors and memory left after the windows closed. Exit 77: no GPU for it.
  *   framegen-life [VAR=value...]: LIFE_WINDOWS 2, LIFE_SECS 3 (one round), LIFE_ROUNDS 2 (open, run, close), LIFE_HZ 240, LIFE_FPS 60, LIFE_FILTER 0|1,
  *   LIFE_NEURAL, LIFE_RESIZE (every so many frames), LIFE_CLOSE (ms: every window closed after so long, at random up to 2 x), LIFE_KEEP=1 (window 0 stays open), LIFE_STOP (ms: no callbacks from then on),
- *   LIFE_VK (Vulkan failures under ZeroFG: vk-fault.c), LIFE_SLOW (ms: a longer pass of the main loop fails), LIFE_STARVED (half seconds without a buffer that are fine: a hang costs one) */
+ *   LIFE_VK (Vulkan failures under ZeroFG: vk-fault.c), LIFE_SLOW (ms: a longer pass of the main loop fails), LIFE_STARVED (half seconds without a buffer that are fine: a hang costs one),
+ *   LIFE_STAND (so many pictures at least by the stand-in process of sharpen_stand.c) */
 #include <fcntl.h>
 #include <gbm.h>
 #include <dirent.h>
@@ -13,6 +14,7 @@
 #include <time.h>
 #include "../../bridge/shell/shell.h"
 #include "../../bridge/shell/sharpen.h"
+#include "../../bridge/shell/sharpen_stand.h"
 #ifdef HAVE_SHARPEN_ZFG
 #include "vk-fault.h"
 int zfg_closing(void) __attribute__((weak));
@@ -182,6 +184,7 @@ static void app_frame(int i)
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "--stand-in")) return sharpen_stand_main(argc, argv);  /* as the shell's main */
     for (int i = 1; i < argc; i++) putenv(argv[i]);
     dmabuf_mgr = (void *)&mgr_obj;
     setenv("APKLAYER_FRAMEGEN_STILL", "off", 0);  /* the app's pictures are all alike */
@@ -240,6 +243,7 @@ int main(int argc, char **argv)
     if (!total_commits) { puts("SKIP: nothing shown"); return 77; }
     bad = errs_twice || errs_shown || errs_gone || starved > env("LIFE_STARVED", 0) || live_objs || fd1 > fd0;
     int most = env("LIFE_SLOW", 0), vk = vkf_report();  /* LIFE_SLOW: a longer pass of the main loop (ms) fails */
+    if (stand_pictures() < env("LIFE_STAND", 0)) { printf("the stand-in drew %d pictures\n", stand_pictures()); bad = 1; }
     if (most && worst > most * 1000LL) { printf("the main loop stood still for %.0f ms\n", worst / 1000.0); bad = 1; }
     return bad ? bad : vk;
 }

@@ -19,6 +19,7 @@ struct sharpen_out {
 
 struct sharpen *sharpen_open(void);
 void sharpen_close(struct sharpen *s);
+void sharpen_plain(struct sharpen *s);                     /* before sharpen_prepare: only SGSR 1's programs are made (sharpen_stand.c) */
 
 /* The modifiers the compositor takes for XRGB8888 (n may be 0: then only LINEAR output buffers are made, as the caller knows the compositor takes those
  * through its own table); the output ring is allocated with one of them. Before the first sharpen_render. */
