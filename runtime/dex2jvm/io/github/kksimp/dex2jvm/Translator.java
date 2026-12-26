@@ -241,6 +241,17 @@ public final class Translator {
     static void translate(DexMethod method, ClassFileWriter.MethodWriter mw,
                           DexType.ClassHierarchy hierarchy, InitRepointPlan repoints,
                           SuperInterfacePlan superIfaces, boolean allowOutlining) {
+        boolean stripWas = DynamicAnalysisStrip.arm(allowOutlining);
+        try {
+            translateWithRescue(method, mw, hierarchy, repoints, superIfaces, allowOutlining);
+        } finally {
+            DynamicAnalysisStrip.arm(stripWas);
+        }
+    }
+
+    private static void translateWithRescue(DexMethod method, ClassFileWriter.MethodWriter mw,
+                          DexType.ClassHierarchy hierarchy, InitRepointPlan repoints,
+                          SuperInterfacePlan superIfaces, boolean allowOutlining) {
         DexCode code = method.code();
         if (code == null) return;
         MethodTranslator done = translateOnce(method, code, mw, hierarchy, repoints,
@@ -936,6 +947,7 @@ public final class Translator {
 
         void run() {
             decoded = InstructionDecoder.decode(code.insns());
+            decoded = DynamicAnalysisStrip.strip(decoded, dex, code, method);
             catchAllWide = NARROW_TRY && MONITOR_SAFE_TRY && !wideHandlers && !narrowCatchAll
                     && hasMonitorEnter(decoded);
             List<TypeInference.TryBlock> tries = buildTryBlocks();
