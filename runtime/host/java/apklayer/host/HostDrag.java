@@ -14,11 +14,13 @@ import org.robolectric.util.ReflectionHelpers;
  * View.startDragAndDrop inside the app (what Android's DragDropController does): Robolectric's window session only records the data, so the pointer that
  * holds the drag is turned into DragEvents here. The app's touch is cancelled, views get STARTED, LOCATION, DROP and ENDED. Main thread only.
  * A DRAG_FLAG_GLOBAL drag with data that leaves the window becomes a desktop drag (the shell's wl_data_device).
- * shortcut: one window (the top one when the drag starts); other windows when an app needs them. The shadow stays behind at the window's edge when the
- * drag goes on to the desktop (the compositor's drag has no icon).
+ * All the app's windows get STARTED and ENDED, the one under the pointer the rest.
+ * shortcut: a window that opens during the drag gets nothing. The shadow is left behind when the drag goes on to the desktop (the compositor's drag
+ * has no icon).
  */
 final class HostDrag {
-    private static View root;  // non-null while a drag is on
+    private static View root;  // the window under the pointer; non-null while a drag is on
+    private static final List<View> windows = new java.util.ArrayList<>();  // those that got STARTED
     private static ClipData clip;
     private static ClipDescription description;
     private static Object localState;
@@ -55,12 +57,13 @@ final class HostDrag {
         end(false);
         root = HostWindows.topWindow(views, -1, -1);
         if (root == null) return;
+        for (View v : views) if (v.isAttachedToWindow() && org.robolectric.shadows.AppVisibility.shown(v)) windows.add(v);
         clip = data;
         description = data == null ? new ClipDescription("drag", new String[0]) : data.getDescription();
         localState = ReflectionHelpers.getField(root.getViewRootImpl(), "mLocalDragState");
         cancelled = false;
         global = wide;
-        send(DragEvent.ACTION_DRAG_STARTED, 0, 0, false);
+        for (View window : windows) send(window, DragEvent.ACTION_DRAG_STARTED, 0, 0, false);
         shadow = draw(builder);
     }
 
@@ -90,6 +93,14 @@ final class HostDrag {
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) { end(false); return e; }  // the drag's own release never came
         if (action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) return e;
+        List<View> views = ReflectionHelpers.getField(android.view.WindowManagerGlobal.getInstance(), "mViews");
+        View under = HostWindows.topWindow(views, Math.max(0, (int) e.getX()), Math.max(0, (int) e.getY()));
+        boolean outside = e.getX() < 0 || e.getY() < 0 || under == null;
+        if (!outside && under != root && windows.contains(under)) {  // into another of the app's windows
+            send(root, DragEvent.ACTION_DRAG_EXITED, 0, 0, false);
+            if (shadow != null) { root.getOverlay().remove(shadow); root.invalidate(); }
+            root = under;
+        }
         int[] at = new int[2];
         root.getLocationOnScreen(at);
         float x = e.getX() - at[0], y = e.getY() - at[1];
@@ -100,13 +111,13 @@ final class HostDrag {
             cancelled = true;
         }
         if (action == MotionEvent.ACTION_CANCEL) end(false);
-        else if (action == MotionEvent.ACTION_MOVE && global && clip != null && toDesktop != null && (x < 0 || y < 0 || x >= root.getWidth() || y >= root.getHeight())) {
+        else if (action == MotionEvent.ACTION_MOVE && global && clip != null && toDesktop != null && outside) {
             toDesktop.accept(clip);  // the compositor's drag from here: the app gets ENDED, not knowing the outcome
             end(false);
         } else {
             move(x, y);
-            send(DragEvent.ACTION_DRAG_LOCATION, x, y, false);
-            if (action == MotionEvent.ACTION_UP) end(send(DragEvent.ACTION_DROP, x, y, false));
+            send(root, DragEvent.ACTION_DRAG_LOCATION, x, y, false);
+            if (action == MotionEvent.ACTION_UP) end(!outside && send(root, DragEvent.ACTION_DROP, x, y, false));
         }
         return cancel;
     }
@@ -114,12 +125,13 @@ final class HostDrag {
     private static void end(boolean taken) {
         if (root == null) return;
         if (shadow != null) { root.getOverlay().remove(shadow); shadow = null; }
-        send(DragEvent.ACTION_DRAG_ENDED, 0, 0, taken);
+        for (View window : windows) if (window.isAttachedToWindow()) send(window, DragEvent.ACTION_DRAG_ENDED, 0, 0, taken);
+        windows.clear();
         root = null;
     }
 
-    private static boolean send(int action, float x, float y, boolean result) {
-        return root.dispatchDragEvent(DragEvent.obtain(action, x, y, 0, 0, 0, 0, localState, action == DragEvent.ACTION_DRAG_ENDED ? null : description,
+    private static boolean send(View window, int action, float x, float y, boolean result) {
+        return window.dispatchDragEvent(DragEvent.obtain(action, x, y, 0, 0, 0, 0, localState, action == DragEvent.ACTION_DRAG_ENDED ? null : description,
                 action == DragEvent.ACTION_DROP ? clip : null, null, null, result));
     }
 }
