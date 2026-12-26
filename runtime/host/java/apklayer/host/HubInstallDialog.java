@@ -92,7 +92,7 @@ final class HubInstallDialog {
     }
 
     private static Layout draw(Q q, StringBuilder secret, boolean mobile, int w, int h, int dpi, int nav) {
-        return mobile ? page(q, secret, w, h, dpi, nav) : desktop(q, secret);
+        return mobile ? page(q, secret, w, h, dpi, nav) : desktop(q, secret, (float) w / W);
     }
 
     private static int run(Q q, StringBuilder secret) {
@@ -110,7 +110,7 @@ final class HubInstallDialog {
             send(channel, HELLO, buf(4 + name.length).putInt((int) ProcessHandle.current().pid()).put(name));
             // no navigation bar: a desktop window under the compositor's title bar (KDE) would get one, drawn over the dialog's buttons
             send(channel, WINDOW_MODE, buf(12).putInt(1).putInt(0).putInt(2));  // {window, auto, navbar off}
-            Layout shown = show(channel, file, shm, heading, desktop(q, secret), null);
+            Layout shown = show(channel, file, shm, heading, desktop(q, secret, 1), null);
             if (secret != null) send(channel, TEXT_INPUT, buf(8).putInt(1).putInt(1));  // the input method (an on-screen keyboard on a phone) types into the field
             int answer = -1;
             boolean told = false, mobile = false;
@@ -131,7 +131,15 @@ final class HubInstallDialog {
                     int pw = cw * scale / 100, ph = ch * scale / 100;
                     mobile = (msg.capacity() >= 28 ? msg.getInt(24) != 0 : nav > 0) && pw > 0 && ph > 0;
                     if (mobile && (pw != shown.w || ph != shown.h)) shown = show(channel, file, shm, heading, page(q, secret, pw, ph, dpi, nav), shown);
-                    else if (!mobile && shown.w != W) shown = show(channel, file, shm, heading, desktop(q, secret), shown);
+                    else if (!mobile) {
+                        // the dialog grows where the apps' density is above the window scale (a 150 % desktop on X11: windows scale by whole numbers)
+                        float zoom = Math.max(1, dpi * 100f / (160 * scale));
+                        if (shown.w != Math.round(W * zoom)) {  // a new window: a rebuffer keeps the old one's size on screen
+                            send(channel, WINDOW_DESTROY, buf(4).putInt(1));
+                            shown = show(channel, file, shm, heading, desktop(q, secret, zoom), null);
+                        }
+                        cw = shown.w; ch = shown.h;  // shown 1:1
+                    }
                     if (!told) {  // the test reads where the buttons are (logical window content coordinates), once the window has its size
                         told = true;
                         StringBuilder where = new StringBuilder();
@@ -211,16 +219,18 @@ final class HubInstallDialog {
 
     /** The desktop dialog: heading, wrapped body text, the radio rows, the buttons: two side by side at the bottom right (the first filled), more
      *  (or with radio rows) stacked full width. Android's own Canvas: the hub JVM's Java2D natives are not usable next to the device libraries. */
-    private static Layout desktop(Q q, CharSequence field) {
+    private static Layout desktop(Q q, CharSequence field, float zoom) {
         int bh = 36, nr = q.radios.length, n = q.buttons.length;
         boolean stacked = n > 2 || nr > 0;
         int h = H - 52 + (field == null ? 0 : FIELD) + nr * 32 + (stacked ? n * 44 + 16 : 52);
         int[][] boxes = new int[nr + n][];
         for (int i = 0; i < n; i++)
             boxes[nr + i] = stacked ? new int[] {20, h - 16 - (n - i) * bh - (n - 1 - i) * 8, W - 40, bh} : i == 0 ? new int[] {W - 16 - 110, h - 16 - bh, 110, bh} : new int[] {W - 2 * (16 + 110), h - 16 - bh, 110, bh};
-        Bitmap bitmap = Bitmap.createBitmap(W, h, Bitmap.Config.ARGB_8888);
+        int zw = Math.round(W * zoom), zh = Math.round(h * zoom);
+        Bitmap bitmap = Bitmap.createBitmap(zw, zh, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(bitmap);
         canvas.drawColor(0xFFFAFAFA);
+        canvas.scale(zoom, zoom);
         Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
         float y = lines(canvas, text, q.heading, 18, Typeface.DEFAULT_BOLD, HEADING, 20, 36, W - 40, 24, false);  // a permission question takes two lines
         y = lines(canvas, text, q.body, 14, Typeface.DEFAULT, BODY, 20, y + 4, W - 40, 20, false);
@@ -228,7 +238,8 @@ final class HubInstallDialog {
         radios(canvas, text, q, boxes, 14, 8, 1.5f);
         if (field != null) field(canvas, text, field, 20, boxes[nr][1] - 16 - 40, W - 40, 40, 1.5f);
         buttons(canvas, text, q.buttons, boxes, nr, 14, 18, 1.5f);
-        return new Layout(W, h, pixels(bitmap), boxes);
+        for (int[] b : boxes) for (int i = 0; i < 4; i++) b[i] = Math.round(b[i] * zoom);
+        return new Layout(zw, zh, pixels(bitmap), boxes);
     }
 
     /** The radio rows: a ring (filled inside for the picked one) and the label. */
