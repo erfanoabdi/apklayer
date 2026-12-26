@@ -3,6 +3,9 @@
 - Environment.getExternalStorageState(path) says "unknown" for a path on no volume, as Android, not null.
 - New test group `earlystorage`; `nsc` and `density` pass. Pojav reaches its launcher and unpacks its Java runtimes; no Minecraft version was started.
 
+## 2026-12-26: the always-on unit waits for the compositor
+- The unit's hub waits up to 15 s for the Wayland socket before it starts the stack (not on an X11 session). UTM, a unit with a made-up socket name: nothing started for 6 s, the stack started once the file appeared. Not seen at a real phone login.
+
 ## 2026-12-26: X11 at a real 150 %, and dialog parenting (MacBook, KDE X11, KWin 5.27)
 - At 150 % apps were drawn at 100 %: Plasma writes only `Gdk/UnscaledDPI` and the window scale, not `Xft/DPI` (cli/nested.cpp reads both). The hub's dialogs stayed at 100 % too: they now grow by the density over the window scale (HubInstallDialog; a new window, a rebuffer keeps the old size).
 - Checked at 150 %: apps at 240 dpi, a permission question 660x300, group x11 all PASS at 150 % and 200 % (it now sets window-open normal and places clicks by the DPI); `permissions` PASS on the Wayland session after. Dialog parenting with two apps, 200 % and 150 %: `WM_TRANSIENT_FOR` is the asking app's window while the other has focus.

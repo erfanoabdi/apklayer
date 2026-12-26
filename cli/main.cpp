@@ -235,7 +235,13 @@ int main(int argc, char** argv) {
     if (cmd == "sandbox-exec") return sandboxExec(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "home-access" && n == 3) return homeAccessCommand(layout, inst, args[1], args[2]);
     if (cmd == "portal") return portalCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
-    if (cmd == "hub") return runHub(layout, inst);
+    if (cmd == "hub") {
+        // the always-on unit starts at login, before the compositor listens: wait for its socket instead of failing and being restarted
+        std::string name = getenvOr("WAYLAND_DISPLAY", "wayland-0"), socket = name[0] == '/' ? name : join(layout.runtimeHome, name);
+        if (currentUnit().rfind("apklayer-instance@", 0) == 0 && getenvOr("XDG_SESSION_TYPE", "") != "x11")
+            for (int i = 0; i < 150 && !exists(socket); i++) usleep(100000);
+        return runHub(layout, inst);
+    }
     if (cmd == "wait" && n == 2 && args[1] == "hub") return waitHub(layout, inst);
     if (cmd == "list") { writeMenu(layout); markSystemApps(layout); }  // installs staged before the menu or the system mark
     if (cmd == "list" && n == 2 && args[1] == "--tsv") { listAppsTsv(layout, inst); return 0; }
