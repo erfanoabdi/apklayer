@@ -8,6 +8,11 @@
 #include "df_common.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 
+float sharpened(float w) {
+  if (DF_LIGHT && DF_OPTS == 8) { w *= w; w *= w; return w * w; }  // apklayer patch: the 8th power without pow()
+  return DF_OPTS > 1 ? pow(w, float(DF_OPTS)) : w;
+}
+
 int patch_start(int i, int w, int P, int S) { return max(0, min(i * S, w - P)); }
 
 void main() {
@@ -28,7 +33,7 @@ void main() {
 #define DF_ONE_PATCH(I, J) { \
       vec2 u = pflow[pb + (J) * nx + (I)]; \
       float wt = 1.0 / max(1.0, abs(tex_bil(i1b, float(x) + u.x, float(y) + u.y) - a0)); \
-      if (DF_OPTS > 1) wt = pow(wt, float(DF_OPTS)); \
+      wt = sharpened(wt); \
       su += wt * u; \
       sw += wt; \
     }
@@ -58,7 +63,7 @@ void main() {
       vec2 u = pflow[pb + j * nx + i];
       float r = abs(tex_bil(i1b, float(x) + u.x, float(y) + u.y) - a0);
       float wt = 1.0 / max(1.0, r);
-      if (DF_OPTS > 1) wt = pow(wt, float(DF_OPTS));  // k > 1: the best-matching patch dominates where patches straddle a motion boundary
+      wt = sharpened(wt);  // k > 1: the best-matching patch dominates where patches straddle a motion boundary
       su += wt * u;
       sw += wt;
     }

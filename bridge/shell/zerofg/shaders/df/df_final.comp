@@ -22,6 +22,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define DF_HUD_THROUGH 10u   // the pairs it takes: more than an opaque one's, a wrong motion in a moving world looks like it now and then
 #define DF_HUD_GAP 3u        // the pairs it may be missed for in between
 #define DF_HUD_MOST 20u      // a pair whose colour is off takes one from the run, from here at most
+#define DF_SHARP_SIDE 1.0  // apklayer patch (the light form): px of motion error the other Real's sample must be better by to be the sharpened one
 const vec2 CAND[9] = vec2[9](vec2(8, 0), vec2(-8, 0), vec2(0, 8), vec2(0, -8), vec2(16, 0), vec2(-16, 0), vec2(0, 16), vec2(0, -16), vec2(0, 0));
 
 // The A/B luma disagreement of the midpoint motion t at (x, y) over a plus of five taps two pixels apart (0..255 per tap).
@@ -291,8 +292,15 @@ void main() {
         }
       }
       if (sharp && !place && (DF_PRODUCT_OPTS & 1024) != 0) {  // apklayer patch: the light form
-        ca = real_sharp4(0, pa, ca);
-        cb = real_sharp4(1, pb, cb);
+        // Four fetches for the two samples: what sharpens one sharpens the other, the same content. From A (or the nearer Real) unless the other's motion fits better.
+#ifdef ZFG_PHASE
+        const bool of_b = pc.p.w > 0.5 ? eb < ea + DF_SHARP_SIDE : eb < ea - DF_SHARP_SIDE;
+#else
+        const bool of_b = eb < ea - DF_SHARP_SIDE;
+#endif
+        const vec3 more = of_b ? real_sharp4(1, pb, cb) - cb : real_sharp4(0, pa, ca) - ca;
+        ca += more;
+        cb += more;
       } else if (sharp && !place) {
         ca = real_sharp5(0, pa.x, pa.y);
         cb = real_sharp5(1, pb.x, pb.y);

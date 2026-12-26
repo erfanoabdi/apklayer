@@ -17,6 +17,9 @@ const uint TL = ZFG_DF_TILE, TB = ZFG_DF_TILE + 8, THREADS = ZFG_DF_TILE * ZFG_D
 shared uint tile[TB][TB];
 shared uint bits[TB];  // apklayer patch: a row's doubts as a bit mask (was: rows[TB][TL], each pixel's sum over 9)
 
+// apklayer patch: five pixels of a column summed, 11 + 11 + 10 bits (the lost low bits are under a tenth of an 8-bit step): the 5 x 5 box in 5 + 5 reads, not 25
+shared uint cols[TL][TL + 4];
+
 vec3 dec(uint w) { return vec3(float(w & 1023u), float((w >> 10) & 1023u), float((w >> 20) & 1023u)) / 1023.0; }
 
 // 1.2.1 (DF_PRODUCT_OPTS 512): the occlusion halo disguised as the background's own motion; df_halo.comp decides per 4 x 4 block whether it
@@ -52,6 +55,15 @@ void main() {
     if (((m >> 30) & 1u) != 0u) atomicOr(bits[k / TB], 1u << (k % TB));
   }
   barrier();
+  if (DF_LIGHT) {
+    for (uint k = li; k < TL * (TL + 4); k += THREADS) {
+      const uint cy = k / (TL + 4), cx = k % (TL + 4);
+      uint rg = 0u, b = 0u;
+      for (uint j = 2u; j <= 6u; ++j) { uint m = tile[cy + j][cx + 2u]; rg += (m & 1023u) | ((m << 6) & 0x3ff0000u); b += (m >> 20) & 1023u; }
+      cols[cy][cx] = ((rg & 0xffffu) >> 2) | ((rg >> 18) << 11) | ((b >> 3) << 22);
+    }
+    barrier();
+  }
   int lx = int(gl_LocalInvocationID.x), ly = int(gl_LocalInvocationID.y);
   ivec2 p = base + ivec2(lx, ly);
   if (p.x >= W || p.y >= H) return;
@@ -82,6 +94,10 @@ void main() {
         for (int j = 2; j <= 6; ++j)
           for (int k = 2; k <= 6; ++k) { vec3 q = dec(tile[ly + j][lx + k]); lo = min(lo, q); hi = max(hi, q); }
         s = clamp(s, lo, hi);
+      } else if (DF_LIGHT && pc.a.z != 2) {
+        vec3 sum = vec3(0.0);
+        for (int k = 0; k <= 4; ++k) { const uint m = cols[ly][lx + k]; sum += vec3(uvec3(m & 2047u, (m >> 11) & 2047u, m >> 22)); }
+        s = (sum + vec3(1.875, 1.875, 2.1875)) * vec3(4.0, 4.0, 8.0) / (25.0 * 1023.0);  // with what the shifts cut off on average
       } else if (pc.a.z != 2) {
         uint rg = 0u, b = 0u;  // apklayer patch: the box summed as integers
         for (int j = 2; j <= 6; ++j)

@@ -144,7 +144,8 @@ struct CreateInfo {
   // apklayer patch: ReallyZero's occlusion halo disguise (df_halo and its fill in the cleanup; upstream 1.2.1: always on). Off: the box blur there.
   bool halo_fill = true;
   // apklayer patch: ReallyZero's light final pass: the flow read bilinearly instead of guided by colour, the sharp colour in four taps instead of nine
-  // and a range clamp. Softer and a little cheaper.
+  // and a range clamp, for one of the two samples; the search, the densification and the cleanup in cheaper forms too (DF_LIGHT in df_common.glsl).
+  // Softer and cheaper.
   bool final_light = false;
 };
 
