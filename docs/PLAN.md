@@ -33,7 +33,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - AIDA64 aborts at render scale 200 (NVIDIA PC).
 - Minecraft: crashes in PairIP check.
 - Bilibili: MediaFormat crash (needs a real key).
-- Godot 4 game crashes compiling shaders (x86_64).
+- Godot 4 game (Pomodorot, arm64 translated) crashes compiling shaders: a lite translator bug (interpret mode is fine; needs a berberis build).
 - Scoped storage: a later run follows a link to `Android/data` itself made in the app's own data.
 - Frame generation: about 3 ms of latency at 60 Hz on top of the one frame it holds (12 ms on a shared GPU).
 - Frame generation: with an empty shader cache, a new window has none for its first 3 s or more (the render filter alone works; that part is NVIDIA only).
