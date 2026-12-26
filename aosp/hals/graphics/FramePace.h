@@ -5,7 +5,9 @@
  * they are SurfaceFlinger's, which all apps share.
  * It begins when a frame is presented while the one before is still on the GPU, FP_BEHIND times in a row. It ends when nothing had to be waited for
  * FP_IDLE times in a row, or for a while when frames took FP_WORSE times as long as before it began and, without it, do so no longer.
- * APKLAYER_FRAME_PACE (the host's environment): 0 never, 1 with frame generation (APKLAYER_FRAMEGEN), 2 always, stats: as 1 and says when it begins and ends */
+ * Off unless APKLAYER_FRAME_PACE (the host's environment) is 1: with frame generation (APKLAYER_FRAMEGEN); stats: as 1 and says when it begins and ends; 2: also
+ * without it. Off because it is unproven where it should help most, AMD's ring (fgsim: SIM_GPACE); on an RTX 5060 Ti it doubles the pictures behind a game of
+ * one submission a frame, and behind one of many passes it only costs the game 3 % */
 #pragma once
 
 #include <errno.h>
@@ -149,9 +151,8 @@ inline int mode() {
     static const int m = [] {
         const char* e = apklayer::hostGetenv("APKLAYER_FRAME_PACE");
         const char* fg = apklayer::hostGetenv("APKLAYER_FRAMEGEN");
-        if (e && !strcmp(e, "0")) return 0;
-        const bool stats = e && !strcmp(e, "stats");
-        return (e && !strcmp(e, "2")) || (fg && atoi(fg) >= 2) ? (stats ? 2 : 1) : 0;
+        if (!e || !strcmp(e, "0")) return 0;
+        return !strcmp(e, "2") || (fg && atoi(fg) >= 2) ? (!strcmp(e, "stats") ? 2 : 1) : 0;
     }();
     return m;
 }
