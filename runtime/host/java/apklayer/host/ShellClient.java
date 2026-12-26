@@ -19,7 +19,7 @@ final class ShellClient {
     /** The title the display HAL gives its window (bridge/hals/graphics display, opened by the composer). */
     private static final byte[] DISPLAY_WINDOW = System.getProperty("apklayer.displaywindow", "apklayer").getBytes(StandardCharsets.UTF_8);
     private static final int INPUT = 101, CLOSE = 103, KEY = 105, SCROLL = 106, TABLET = 117,
-            CONFIGURE = 107, STATE = 108, CLIPBOARD = 109, CLIPBOARD_SET = 5, CLIPBOARD_RICH = 130, CLIPBOARD_SET_RICH = 60, DRAG_OUT = 61, DROP = 131, DRAG = 132, TEXT_INPUT = 6, IME = 110, TOUCH = 111,
+            CONFIGURE = 107, STATE = 108, CLIPBOARD = 109, CLIPBOARD_SET = 5, CLIPBOARD_RICH = 130, CLIPBOARD_SET_RICH = 60, DRAG_OUT = 61, DRAG_ICON = 62, DROP = 131, DRAG = 132, TEXT_INPUT = 6, IME = 110, TOUCH = 111,
             LAYOUT = 118, PAD_DEVICE = 119, PAD_EVENT = 120, PAD_RUMBLE = 19, DISPLAY = 112, VSYNC = 113, VSYNC_REQUEST = 7, DECOR_DARK = 13, WINDOW_MODE = 15, NAVBAR = 16, FULLSCREEN = 18;
     private static final int POINTER_CAPTURE = 20, MOUSE = 121;
     private static final int WINDOW_ID = 1;
@@ -126,6 +126,16 @@ final class ShellClient {
     }
 
     /** The app copied HTML and/or an image: files in the shell's clip directory (HostClipboard); the shell reads and unlinks them. */
+    /** The picture the desktop drag about to start shows; pixels: w * h premultiplied RGBA in the clip directory. */
+    void sendDragIcon(int w, int h, int x, int y, String pixels) {
+        try {
+            byte[] path = (pixels + "\0").getBytes(StandardCharsets.UTF_8);
+            send(DRAG_ICON, buf(16 + path.length).putInt(w).putInt(h).putInt(x).putInt(y).put(path));
+        } catch (IOException e) {
+            System.out.println("[apklayer] drag icon not sent: " + e);
+        }
+    }
+
     /** drag: not a copy, the app's drag going on to the desktop. */
     void sendClipboardRich(String text, String htmlPath, String imageMime, String imagePath, String textPath, String filesDir, boolean drag) {
         try {

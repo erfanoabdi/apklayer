@@ -204,7 +204,17 @@ final class HostClipboard {
     }
 
     /** A drag that left the app's window: the same files and bytes as a copy, text alone too. */
-    void dragOut(ClipData clip) {
+    void dragOut(ClipData clip, android.graphics.Bitmap icon, android.graphics.Point hold) {
+        if (shell != null && icon != null) try {
+            java.nio.ByteBuffer pixels = java.nio.ByteBuffer.allocate(icon.getByteCount());
+            icon.copyPixelsToBuffer(pixels);
+            Path file = Files.createTempFile(dir(), "out-", ".icon");
+            Files.write(file, pixels.array());
+            open(file);
+            shell.sendDragIcon(icon.getWidth(), icon.getHeight(), hold.x, hold.y, file.toString());
+        } catch (IOException | RuntimeException e) {
+            System.out.println("[apklayer] drag icon not made: " + e);
+        }
         if (out(clip, true) || shell == null) return;
         StringBuilder text = new StringBuilder();
         for (int i = 0; i < clip.getItemCount(); i++) {
