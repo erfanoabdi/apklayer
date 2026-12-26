@@ -50,8 +50,32 @@ try:
     instance.wait_file(LOGS / 'component-hello.system.log', '[ime] key true', 10)
     print('PASS a touch on the keyboard types', flush=True)
     app = instance.wait_file(LOGS / 'app-hello.input.log', 'Android keyboard 120 px', 10)  # the app's IME inset
+    def magenta(where):
+        instance.wait_file(LOGS / 'app-hello.input.log', 'Android keyboard', 5)
+        time.sleep(2)
+        subprocess.run(['bin/apklayer', 'screenshot', 'hello.input', str(shot)], env=ENV, check=True, capture_output=True)
+        image = Image.open(shot).convert('RGB')
+        pixels = [image.getpixel((x, image.height - 10)) for x in (10, image.width - 10)]
+        assert all(r > 200 and g < 60 and b > 200 for r, g, b in pixels), '%s: no keyboard across the bottom of %s: %s' % (where, image.size, pixels)
+        return image.size
+    instance.inject('hello.input', 'resize:640,520')
+    time.sleep(2)
+    size = magenta('resized')
+    assert size == (640, 520), size
+    print('PASS the keyboard takes the resized window', flush=True)
+    log = LOGS / 'app-hello.input.log'
+    instance.inject('hello.input', 'xclick:300,70')  # the mouse's back button
+    instance.wait_file(log, 'Android keyboard 0 px', 10)
+    assert proc.poll() is None, 'Back reached the app'
+    instance.inject('hello.input', 'tap:300,70')  # the field
+    time.sleep(2)
+    magenta('tapped again')
+    print('PASS Back takes the keyboard down, a tap on the field brings it back', flush=True)
     os.kill(int(seen.split('component-host READY hello.system pid=')[1].split()[0]), 9)  # the keyboard's process dies
-    instance.wait_file(LOGS / 'app-hello.input.log', 'Android keyboard 0 px', 10)
+    end = time.monotonic() + 10
+    while log.read_text(errors='replace').rsplit('Android keyboard ', 1)[1].split()[0] != '0':
+        assert time.monotonic() < end, 'the inset stayed after the keyboard died'
+        time.sleep(0.5)
     print('PASS the app has the keyboard as its IME inset, and none once the keyboard is gone', flush=True)
     hub = (LOGS / 'hub.log').read_text(errors='replace')
     print(*[l for l in hub.split('\n') if 'input method' in l], sep='\n', flush=True)

@@ -20,13 +20,13 @@ import org.robolectric.shadows.NavigationBarInset;
  * apklayer patch: the Android keyboard's window. It runs in the input method's own process and draws its window onto the screen layer of the app that
  * has the focused field (SurfaceFlinger composes it into that app's desktop window), sized like that screen. The app and the keyboard talk over two
  * Messengers that travel with the EditorInfo: the keyboard says how tall it is (the app's IME inset), the app hands it the touches on it.
- * shortcut: the size is that of the moment the field took focus (a window resized meanwhile gets it at the next focus), and Back goes to the app.
+ * A resized screen or a show request starts input again; Back and a hide request take the keyboard down.
  */
 public final class HostImeWindow {
     private HostImeWindow() {}
 
     private static final String STACK = "apklayer.stack", WIDTH = "apklayer.w", HEIGHT = "apklayer.h", DPI = "apklayer.dpi", APP = "apklayer.app";
-    private static final int SHOWN = 1, TOUCH = 2;
+    private static final int SHOWN = 1, TOUCH = 2, HIDE = 3;
 
     // ---- the app's half ----
 
@@ -67,6 +67,30 @@ public final class HostImeWindow {
         NavigationBarInset.setIme(height = px);
     }
 
+    static int screen() {
+        DisplayMetrics screen = Resources.getSystem().getDisplayMetrics();
+        return screen.widthPixels << 16 | screen.heightPixels;
+    }
+
+    /** Takes the keyboard down (the field keeps the focus): false when none is up. Main thread. */
+    static boolean hide() {
+        if (height == 0) return false;
+        try { keyboard.send(Message.obtain(null, HIDE)); }
+        catch (RemoteException gone) { inset(0); }
+        return true;
+    }
+
+    private static boolean backTaken;
+
+    /** Back while the keyboard is up is the keyboard's, as on Android: true when the event was it. Main thread. */
+    static boolean back(android.view.InputEvent event) {
+        if (!(event instanceof android.view.KeyEvent key) || key.getKeyCode() != android.view.KeyEvent.KEYCODE_BACK) return false;
+        if (key.getAction() == android.view.KeyEvent.ACTION_DOWN) return backTaken = hide();
+        boolean taken = backTaken;
+        backTaken = false;
+        return taken;
+    }
+
     /** A pointer event for the app: null when it was the keyboard's. Main thread. */
     static MotionEvent touch(MotionEvent e) {
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN)
@@ -92,6 +116,8 @@ public final class HostImeWindow {
         org.robolectric.shadows.VirtualDisplays.STACKS.put(android.view.Display.DEFAULT_DISPLAY, extras.getInt(STACK));
         int dpi = extras.getInt(DPI);
         HostConfiguration.resize("w" + extras.getInt(WIDTH) * 160 / dpi + "dp-h" + extras.getInt(HEIGHT) * 160 / dpi + "dp-" + dpi + "dpi", List.of());
+        List<View> views = org.robolectric.util.ReflectionHelpers.getField(android.view.WindowManagerGlobal.getInstance(), "mViews");
+        for (View v : views) v.requestLayout();  // a window already up takes the new size
     }
 
     /** The keyboard's window came up (after its first layout) or went away. */
@@ -117,7 +143,8 @@ public final class HostImeWindow {
     }
 
     private static final Messenger touches = new Messenger(new Handler(Looper.getMainLooper(), message -> {
-        if (message.what != TOUCH) return false;
+        if (message.what == HIDE) service.hideWindow();
+        if (message.what != TOUCH) return message.what == HIDE;
         View decor = service.getWindow().getWindow().getDecorView();
         MotionEvent e = (MotionEvent) message.obj;
         int[] at = new int[2];

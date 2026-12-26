@@ -260,6 +260,7 @@ final class HostInput {
      * UiAutomation's injector only calls decor.dispatchKeyEvent.
      */
     void injectKey(InputEvent event, boolean navigation) {
+        if (HostImeWindow.back(event)) return;
         motion.flush();
         main.post(() -> {
             Object wmg = android.view.WindowManagerGlobal.getInstance();
@@ -283,7 +284,7 @@ final class HostInput {
 
     /** Input goes through UiAutomation, which routes it to the right window (like the simulator). */
     void inject(InputEvent event) {
-        motion.send(event, false);
+        if (!HostImeWindow.back(event)) motion.send(event, false);
     }
 
     /**
