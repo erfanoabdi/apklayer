@@ -143,12 +143,12 @@ def run(name, a, rate, keep):
         text = (session.run / 'client.log').read_text()
         r = None if a.no_trace else analyse(trace.read_text(), text, t0 * 1e6, t1 * 1e6, 1e6 / HZ, a.fps, a.fg)
         if r: show(name, r)
+        elif not a.no_trace: print('%s: no pictures\n%s' % (name, session.log()[-1500:]))
         beats = session.run / 'vblanks'
         if r and beats.exists():
             v = [int(x) for x in beats.read_text().split()]
             v = [(b - a) * HZ / 1e6 for a, b in zip(v, v[1:]) if t0 * 1e6 <= a < t1 * 1e6]
             print('%-12s refreshes a picture was on screen: %s' % ('', ', '.join('%d (%d times)' % (n, sum(round(x) == n for x in v)) for n in sorted({round(x) for x in v}))))
-        elif not a.no_trace: print('%s: no pictures\n%s' % (name, session.log()[-1500:]))
         m = STATS.findall(session.log())
         for was, now in RATE.findall(session.log()): print('%-12s the shell took the display for one of %s Hz (it has %s)' % ('', was, now))
         if m: print('%-12s the shell\'s own statistics: %s pictures/s, late %s, interval avg %s sd %s max %s ms, margin %s ms' % (('',) + m[-1]))

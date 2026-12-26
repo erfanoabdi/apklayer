@@ -164,7 +164,7 @@ int fgc_rate_changed(struct fgwin *fg)
 
 /* A compositor that had nothing to show at the last refresh draws at our commit and calls back right then (sway and labwc after 0.2 ms, KWin 0.5 to 2), a quarter
  * of a refresh after the last one (fgc_wake_us). Taken for a refresh, each such callback moved the grid later by a 32nd, and the next wake with it: at 30 fps x2 on
- * 144 Hz the pictures drifted over the real refreshes (fgsim SIM_PROMPT=0.2: between new pictures sd 2.0 ms instead of 0) */
+ * 144 Hz the pictures drifted over the real refreshes (fgsim SIM_PROMPT=0.2 SIM_MODE=steady: between new pictures sd 2.0 ms instead of 0) */
 int fgc_prompt(const struct fgwin *fg, long long now)
 {
     return fg->cm_idle && fg->vs_us > 0 && (double)(now - fg->cm_us) < fgc_period_us((struct fgwin *)fg) / 2;
