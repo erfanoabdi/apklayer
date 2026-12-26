@@ -339,3 +339,9 @@ Known and open:
 | patch | change | measured |
 |---|---|---|
 | 0428 | lite loop head pads up to 31 bytes to the 32 byte block (was 24; pad runs once per entry) | ldar loop (lazy on) 0.53 -> 0.26/0.30 ns; stlr loops unchanged; test binary only |
+
+## 0429 (2026-12-26)
+
+| patch | change | checked |
+|---|---|---|
+| 0429 | mem-elim (0144): a load pair whose destination is its own base leaves no fact (`BERBERIS_LITE_MEM_ELIM=off` turns the whole pass off) | new unit test fails without the fix, passes with it; host tests `Arm64*` (without HltDeliversSigtrap): 43 fail with it, 46 without, none new; Pomodorot draws; native-bridge passes (baseline and v3) |
