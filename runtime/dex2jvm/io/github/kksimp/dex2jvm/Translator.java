@@ -213,6 +213,9 @@ public final class Translator {
         translate(method, mw, hierarchy, InitRepointPlan.NONE);
     }
 
+    /** Set for the retry of a class with an oversize method: the body-shrinking passes run only then. */
+    private static final ThreadLocal<Boolean> OVERSIZE_RETRY = ThreadLocal.withInitial(() -> false);
+
     /**
      * @param repoints which constructor call sites may be re-pointed at the
      *   forwarding constructor R8 deleted. See InitRepointPlan.
@@ -241,11 +244,12 @@ public final class Translator {
     static void translate(DexMethod method, ClassFileWriter.MethodWriter mw,
                           DexType.ClassHierarchy hierarchy, InitRepointPlan repoints,
                           SuperInterfacePlan superIfaces, boolean allowOutlining) {
-        boolean stripWas = DynamicAnalysisStrip.arm(allowOutlining);
+        boolean was = OVERSIZE_RETRY.get();
+        OVERSIZE_RETRY.set(allowOutlining);
         try {
             translateWithRescue(method, mw, hierarchy, repoints, superIfaces, allowOutlining);
         } finally {
-            DynamicAnalysisStrip.arm(stripWas);
+            OVERSIZE_RETRY.set(was);
         }
     }
 
@@ -952,7 +956,6 @@ public final class Translator {
 
         void run() {
             decoded = InstructionDecoder.decode(code.insns());
-            decoded = DynamicAnalysisStrip.strip(decoded, dex, code, method);
             catchAllWide = NARROW_TRY && MONITOR_SAFE_TRY && !wideHandlers && !narrowCatchAll
                     && hasMonitorEnter(decoded);
             List<TypeInference.TryBlock> tries = buildTryBlocks();
@@ -1010,7 +1013,7 @@ public final class Translator {
                         MethodSplitter.liveAfterConst(norm, types, tries, locals));
             }
             // apklayer patch: the peepholes run in the oversize retry only
-            liveBefore = DynamicAnalysisStrip.armed() ? MethodSplitter.liveBeforeEach(norm, types, tries, locals) : null;
+            liveBefore = OVERSIZE_RETRY.get() ? MethodSplitter.liveBeforeEach(norm, types, tries, locals) : null;
             planResultFusion(norm, tries);
 
             if (split != null) { runSplit(norm, tries); return; }
@@ -2289,7 +2292,7 @@ public final class Translator {
         private void planResultFusion(List<TypeInference.Insn> norm, List<TypeInference.TryBlock> tries) {
             fusedResultInvokes.clear();
             skipFusedResultStores.clear();
-            if (!DynamicAnalysisStrip.armed()) return;
+            if (!OVERSIZE_RETRY.get()) return;
             java.util.Set<Integer> targets = branchTargets(tries);
             java.util.Set<Integer> barriers = elisionBarriers();
             Map<Long, Integer> slotIndex = null;
@@ -2353,7 +2356,7 @@ public final class Translator {
         private void prepareAliases(List<TypeInference.Insn> norm, List<TypeInference.TryBlock> tries) {
             aliasEnabled = false;
             aliases.clear();
-            if (!DynamicAnalysisStrip.armed() || liveBefore == null || liveBefore.length != norm.size()
+            if (!OVERSIZE_RETRY.get() || liveBefore == null || liveBefore.length != norm.size()
                     || outline != null || split != null) return;
             aliasEnabled = true;
             aliasLeaders = branchTargets(tries);

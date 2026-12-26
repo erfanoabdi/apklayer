@@ -4,6 +4,12 @@ The four entries below and the menus together: 93 unit tests pass, 3 skipped; `f
 - Large menus: one is known by four straight sides that only one of the two frames has, and is shown whole. `fgmoving`, seeds not used for tuning, share torn: opening 13.5 -> 3.7 %, closing 13.8 -> 7.6 %, in fast motion 14.3 -> 3.7 and 14.9 -> 8.2 %. 648 fast turns: no picture changed (the dropped rule got 7 of 144 wrong). 0.02 ms a picture at 1080p. Without a border about a third of the menus is missed; menus at the picture's edge and small dialogues as before.
 - The rebuilt x86_64 ANGLE in Android apps: hello-gles1 passes; hello-glformats gives the same verdict on all 404 checks with the old library, the new one and a split at every draw (168 fail with each); hello-glbench fill 1805 fps with and without, draws 2559 -> 2510 fps. The 32-bit library has not run.
 
+## 2026-12-26: the desktop drag has an icon
+- The app's drag shadow is the icon of the desktop drag it turns into (MSG_DRAG_ICON 62, bridge/shell/dragicon.c). UTM: `dnd-wayland` checks the shell made a 48x48 icon; how it looks was not captured.
+
+## 2026-12-26: PR #27 without its Redex part
+- Removed DynamicAnalysisStrip (profiling calls of one build tool's instrumentation): no per-app code (owner). The other parts match code by shape. Converter ABI 17. Instagram's largest methods may be stubs again.
+
 ## 2026-12-26: frame generation behind a game of one render pass a frame, NVIDIA (RTX 5060 Ti, hidden KWin; test loads, no Android app)
 - KWin and the shell got the GPU once a game frame behind such a game. GLES apps run on ANGLE (Vulkan) on NVIDIA by default, which also puts glFlush off to the end of the pass. Now ANGLE ends and submits a long pass about every 2 ms while frame generation is on in the settings (patches/angle 0009, `ANGLE_SPLIT_RENDER_PASS_MS`, cli/env.cpp).
 - A 40 ms frame of 80 draws, the test game on the Linux ANGLE (`framegen-load.py --angle`), pictures/s: 60 Hz x2 25.0 -> 59.7, 144 Hz x4 25.1 -> 143.9. The game 25.0 -> 23.6 and 22.5 fps (it gives the GPU time the pictures take); age 40 -> 57 ms (an in-between picture shows an earlier moment than the newest frame alone).

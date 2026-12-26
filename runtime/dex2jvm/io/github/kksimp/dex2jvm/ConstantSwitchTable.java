@@ -25,8 +25,7 @@ final class ConstantSwitchTable {
         if (!code.tries().isEmpty()) return false;
         if (method.declaringClass().isInterface()) return false;
         DexFile dex = method.declaringClass().dex();
-        Instruction[] decoded = DynamicAnalysisStrip.strip(
-                InstructionDecoder.decode(code.insns()), dex, code, method);
+        Instruction[] decoded = InstructionDecoder.decode(code.insns());
         Shape shape = analyze(decoded, dex, code);
         if (shape == null) return false;
 
