@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apklayer <apklayer@localhost>
+Date: Sat, 26 Dec 2026 00:00:00 +0000
+Subject: [PATCH] apklayer: dlsym(RTLD_DEFAULT) prefers the RTLD_GLOBAL libraries
+
+The lookup took the first library in load order, so a GL translator whose glXGetProcAddress is dlsym(RTLD_DEFAULT, name) (Krypton Wrapper in Pojav Glow-Worm) handed out the functions of the system libGLESv2 instead of its own, and Minecraft 1.12.2 ran on raw GLES ("Unable to fit"). For an app, and for code of no library (Android: the anonymous namespace), the libraries opened with RTLD_GLOBAL are searched first, as on Android; the rest stay a fallback.
+
+apklayer patch: see docs/PATCHES.md.
+---
+diff --git a/linker/dlfcn.c b/linker/dlfcn.c
+index d987920..44a441f 100644
+--- a/linker/dlfcn.c
++++ b/linker/dlfcn.c
+@@ -71,6 +71,13 @@ static void set_dlerror(int err)
+ 	dl_err_str = (const char *)&dl_err_buf[0];
+ }
+ 
++/* bionic's value: LP64 has glibc's */
++#ifdef __LP64__
++#define BIONIC_RTLD_GLOBAL 0x100
++#else
++#define BIONIC_RTLD_GLOBAL 0x2
++#endif
++
+ /* apklayer patch: the caller's namespace (an app library's is the app's) is where filename is looked up */
+ static void *dlopen_from(const char *filename, int flag, const void *caller)
+ {
+@@ -89,6 +96,10 @@ static void *dlopen_from(const char *filename, int flag, const void *caller)
+ 	ret = apkenv_find_library(filename, from && from->app_ns, true, flag, &glibc_handle); // flag only used for glibc dlopen
+ 
+ 	if (ret) {
++		if (flag & BIONIC_RTLD_GLOBAL && !ret->rtld_global) { /* apklayer patch (0101) */
++			ret->rtld_global = true;
++			apkenv_lookup_generation++;
++		}
+ 		apkenv_call_constructors_recursive(ret);
+ 		ret->refcount++;
+ 	} else if (glibc_handle) {
+@@ -245,6 +256,15 @@ static void *app_library_symbol(void *handle, const char *symbol)
+ 	return NULL;
+ }
+ 
++/* apklayer patch (0101): does RTLD_DEFAULT search for this caller as for the app? Its own libraries, and code of no library (a JRE's compiled code, which a
++ * tail call to dlsym returns to): Android's anonymous namespace is the app's. */
++static bool app_or_anonymous(const void *caller)
++{
++	Dl_info host;
++	soinfo *si = apkenv_find_containing_library(caller);
++	return si ? si->app_ns : !dladdr(caller, &host);
++}
++
+ LOADER void *apkenv_loader_dlsym(void *handle, const char *symbol, const void *caller)
+ {
+ 	(void)caller;
+@@ -288,7 +308,7 @@ LOADER void *apkenv_loader_dlsym(void *handle, const char *symbol, const void *c
+ 		size_t len = strlen(symbol);
+ 		ce = dlsym_cache_slot(handle, symbol, len);
+ 		if (ce) {
+-			ce_app = apkenv_in_app_namespace(caller);
++			ce_app = handle == RTLD_DEFAULT ? app_or_anonymous(caller) : apkenv_in_app_namespace(caller);
+ 			if (ce->gen == apkenv_lookup_generation && ce->host_adds == hg.adds && ce->host_subs == hg.subs && ce->handle == handle &&
+ 			    ce->app == ce_app && !strcmp(ce->name, symbol)) {
+ 				void *ret = ce->ret;
+@@ -342,7 +362,11 @@ LOADER void *apkenv_loader_dlsym(void *handle, const char *symbol, const void *c
+ 	}
+ 
+ 	if (handle == RTLD_DEFAULT) {
+-		sym = apkenv_lookup(symbol, &found, NULL);
++		/* apklayer patch (0101): Android finds an app's symbol in the RTLD_GLOBAL libraries only, not in one that is a mere dependency (a GL
++		 * translator opened RTLD_GLOBAL over the system's libGLESv2). The others stay a fallback */
++		sym = app_or_anonymous(caller) ? apkenv_lookup_rtld_global(symbol, &found) : NULL;
++		if (!sym)
++			sym = apkenv_lookup(symbol, &found, NULL);
+ 		if (!sym) { /* apklayer patch: the host libraries too, as Android's RTLD_DEFAULT finds libc's symbols (glibc's here) */
+ 			void *host = apkenv_in_app_namespace(caller) && apkenv_app_symbol_hidden(symbol) ? NULL : dlsym(RTLD_DEFAULT, symbol);
+ 			if (host) {
+diff --git a/linker/linker.c b/linker/linker.c
+index fa0c81f..330e349 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -845,6 +845,20 @@ ElfW(Sym) * apkenv_lookup(const char *name, soinfo **found, soinfo *start)
+ 	return NULL;
+ }
+ 
++/* apklayer patch: `name` in the libraries that were opened with RTLD_GLOBAL, in load order */
++ElfW(Sym) *apkenv_lookup_rtld_global(const char *name, soinfo **found)
++{
++	struct symbol_name symbol_name = { .name = name };
++	for (soinfo *si = apkenv_solist; si; si = si->next) {
++		ElfW(Sym) *s = si->rtld_global && !(si->flags & FLAG_ERROR) ? apkenv__elf_lookup(si, &symbol_name) : NULL;
++		if (s) {
++			*found = si;
++			return s;
++		}
++	}
++	return NULL;
++}
++
+ soinfo *apkenv_find_containing_library(const void *addr)
+ {
+ 	/* apklayer patch (0087): the thread's last hit first (a thread calls dlsym/dlopen from the same few libraries); a slot that
+diff --git a/linker/linker.h b/linker/linker.h
+index da4d97c..12d2dc5 100644
+--- a/linker/linker.h
++++ b/linker/linker.h
+@@ -249,6 +249,7 @@ struct soinfo {
+ 
+ 	struct tls_index_list *tls_index_list;
+ 	bool app_ns; /* apklayer patch: in the app's namespace */
++	bool rtld_global; /* apklayer patch: opened with RTLD_GLOBAL */
+ 	bool vendor_ns; /* apklayer patch: in the vendor (sphal) namespace */
+ 	dev_t st_dev; /* apklayer patch: the file, to find it again under another path or namespace */
+ 	ino_t st_ino;
+@@ -286,6 +287,7 @@ extern bool apkenv_want_vendor;
+ unsigned apkenv_unload_library(soinfo *si);
+ ElfW(Sym) *apkenv_lookup_in_library(soinfo **found, const char *name);
+ ElfW(Sym) *apkenv_lookup(const char *name, soinfo **found, soinfo *start);
++ElfW(Sym) *apkenv_lookup_rtld_global(const char *name, soinfo **found); /* apklayer patch */
+ soinfo *apkenv_find_containing_library(const void *addr);
+ ElfW(Sym) *apkenv_find_containing_symbol(const void *addr, soinfo *si);
+ const char *apkenv_linker_get_error(void);

@@ -61,6 +61,10 @@ and list it here. (2026-11-14: JdkIdentityPatch also rewrites plain IndexOutOfBo
 | 0096-fortified-fwrite-stream | `__fwrite_chk` maps bionic's FILE* to glibc's, as 0022 does for the other fortified stdio functions |
 | 0097-funopen-unseekable | `ftell`/`fseek` on a `funopen` stream without a seek function fail with ESPIPE, as bionic's (glibc's `fopencookie`: EIO) |
 | 0098-cts-runner-as-subproject | tests only: bionic_tests_from_cts runs in our build, and is skipped (77) without the CtsBionicTestCases submodule |
+| 0099-linker-gl-tls-slot | x86_64: a library that defines `glGetString` gets its inline accesses to bionic's TLS_SLOT_OPENGL (fs:0x18, glibc's `multiple_threads` and `gscope_flag`) moved to fs:0x60, unused by glibc: an ANGLE bundled in an app keeps its current context there and lost the pointer's upper half. Test tests/native/gl-tls-slot |
+| 0100-linker-app-own-jvm-symbols | the names 0076 hides from an app (`JVM_*`, `JNI_CreateJavaVM`...) are found where a library of the app itself defines them (a game's own JRE) |
+| 0101-linker-rtld-default-global-first | `dlsym(RTLD_DEFAULT)` of an app, or of code of no library (a JRE's compiled code; Android's anonymous namespace), searches the libraries opened with RTLD_GLOBAL first; before, the first in load order won (the system's libGLESv2 over an app's GL translator) |
+| 0102-nl-langinfo | bionic's `nl_langinfo`/`nl_langinfo_l`: its own item numbers and fixed answers (glibc's numbers differ: RADIXCHAR gave a non-pointer). Test tests/native/langinfo |
 | ANGLE 0001-use-host-safe-tls-for-vulkan | Android Vulkan ANGLE uses thread_local context storage because Android's GL TLS slot overlaps glibc's `multiple_threads` field on apklayer's x86_64 host |
 | ANGLE 0002-disable-nvidia-android-deferred-swapchain | avoid passing Android loader-owned swapchain handles to the host NVIDIA Vulkan driver during deferred image creation |
 | ANGLE 0003-disable-nvidia-android-present-fences | avoid NVIDIA Android WSI `vkGetFenceStatus` returning `VK_ERROR_OUT_OF_HOST_MEMORY` while ANGLE cleans up present history; use queue serial tracking |

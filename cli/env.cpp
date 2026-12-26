@@ -390,36 +390,19 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
     }
     std::string angleMode = getenvOr("APKLAYER_GLES_ANGLE", "auto");
     if (angleMode != "auto" && angleMode != "on" && angleMode != "off") die("APKLAYER_GLES_ANGLE: auto, on, or off");
-    bool nvidiaGpu = gpu && gpu->vendorDevice.rfind("10de:", 0) == 0;
-    bool useAngle = angleMode == "on" || (angleMode == "auto" && nvidiaGpu);
+    const bool useAngle = angleMode == "on";  // auto: the driver's own GLES, on NVIDIA too (owner, 2026-12-26)
     // graphics = device: ANGLE needs the host Vulkan/EGL plumbing (HAL buffer transfers, the compositor's host EGL), which the device's own
-    // gralloc/Mali do not have. Only an explicit "on" runs ANGLE's Vulkan backend straight on the vendor's Vulkan driver (Android-target libraries only).
-    const bool angleDevice = useAngle && angleMode == "on" && deviceGraphics(layout, instance);
-    if (useAngle && !angleDevice && deviceGraphics(layout, instance)) {
-        fprintf(stderr, "apklayer: ANGLE GLES needs the host graphics provider; using the device GLES driver (gles-angle=on tries ANGLE on the device's Vulkan)\n");
-        useAngle = false;
-    }
+    // gralloc/Mali do not have: ANGLE's Vulkan backend runs straight on the vendor's Vulkan driver (Android-target libraries only).
+    const bool angleDevice = useAngle && deviceGraphics(layout, instance);
     // ANGLE uses its GLES backend when usable Vulkan presentation isn't detected.
     bool venus = false;
     std::string vulkan = hostVulkanStaged && !vulkanDisabled ? hostVulkan(layout, env, &venus) : "";
     const std::string hostAngleEgl = getenvOr("APKLAYER_ANGLE_HOST_EGL", join(layout.angle, "angle/host/libEGL_angle.so"));
-    if (useAngle && angleMode == "auto" && !vulkan.empty() && !venus && !exists(hostAngleEgl)) {  // a package without the Linux ANGLE
-        fprintf(stderr, "apklayer: no Linux ANGLE library at %s; using native GLES\n", hostAngleEgl.c_str());
-        useAngle = false;
-    }
-    if (useAngle && !angleDevice && vulkan.empty() && !exists(join(l, "libapklayer_egl.so"))) {
-        if (angleMode == "on") die("ANGLE's GLES backend needs libapklayer_egl.so");
-        fprintf(stderr, "apklayer: ANGLE's GLES backend needs libapklayer_egl.so; using native GLES\n");
-        useAngle = false;
-    }
+    if (useAngle && !angleDevice && vulkan.empty() && !exists(join(l, "libapklayer_egl.so"))) die("ANGLE's GLES backend needs libapklayer_egl.so");
     std::string anglePath, anglePackaged;
     if (useAngle) {
         std::string reason;
-        if (anglePath = angleLibraryPath(layout, &anglePackaged, &reason); anglePath.empty()) {
-            if (angleMode == "on") die("ANGLE GLES libraries are not installed (" + reason + ")");
-            fprintf(stderr, "apklayer: ANGLE GLES libraries are unavailable (%s); using native GLES\n", reason.c_str());
-            useAngle = false;
-        }
+        if (anglePath = angleLibraryPath(layout, &anglePackaged, &reason); anglePath.empty()) die("ANGLE GLES libraries are not installed (" + reason + ")");
     }
     if (!vulkan.empty()) {
         if (size_t sp = vulkan.find(' '); sp != std::string::npos) env["APKLAYER_VULKAN_LEVEL"] = vulkan.substr(sp + 1), vulkan.resize(sp);

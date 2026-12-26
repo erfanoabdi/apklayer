@@ -4,7 +4,7 @@ if is_variable('c_bio')
   bt_dir = fs.parent(c_bio.full_path())
   native_dl = dependency('dl')
   native_threads = dependency('threads')
-  foreach name : ['mutex-timedlock', 'pthread-entries', 'cond-destroy', 'cond-clock', 'fortify-read', 'fortify-write', 'attr-copy', 'attr-stack', 'attr-jvm-zones', 'strerror-r', 'app-uid', 'std-streams']
+  foreach name : ['mutex-timedlock', 'pthread-entries', 'cond-destroy', 'cond-clock', 'fortify-read', 'fortify-write', 'langinfo', 'attr-copy', 'attr-stack', 'attr-jvm-zones', 'strerror-r', 'app-uid', 'std-streams']
     test(name, executable(name + '-test', name + '.c', dependencies: [native_dl, native_threads], c_args: ['-Wno-unused-parameter', '-std=gnu17']),  # gnu17: pthread-entries casts dlsym results to int (*)() (a C23 compiler reads that as (void))
       args: [c_bio], env: ['LD_LIBRARY_PATH=' + bt_dir], suite: 'bionic', timeout: 30)
   endforeach
@@ -19,6 +19,13 @@ if is_variable('c_bio')
   test('plt-hook', executable('plt-hook-test', 'plt-hook.c', dependencies: [native_dl], export_dynamic: true),
     args: [dl_bio, 'libplt-hook-lib.so'], depends: plt_hook_lib, suite: 'bionic', timeout: 30,
     env: ['LD_LIBRARY_PATH=' + bt_dir, 'BIONIC_LD_LIBRARY_PATH=' + meson.current_build_dir()])
+  # a GL implementation's current context in bionic's TLS_SLOT_OPENGL, which glibc uses on x86_64 (0099; Pojav's bundled ANGLE)
+  if host_machine.cpu_family() == 'x86_64'
+    gl_tls_slot_lib = shared_module('gl-tls-slot-lib', 'gl-tls-slot-lib.c', link_args: ['-nostdlib'], c_args: ['-fno-stack-protector'])
+    test('gl-tls-slot', executable('gl-tls-slot-test', 'gl-tls-slot.c', dependencies: [native_dl, native_threads]),
+      args: [dl_bio], depends: gl_tls_slot_lib, suite: 'bionic', timeout: 30,
+      env: ['LD_LIBRARY_PATH=' + bt_dir, 'BIONIC_LD_LIBRARY_PATH=' + meson.current_build_dir()])
+  endif
   # a CommonPool-style queue: no lost wakeup, with one-waiter signals and with 0015's broadcast
   cond_signal_test = executable('cond-signal-test', 'cond-signal.c', dependencies: [native_dl, native_threads])
   test('cond-signal', cond_signal_test, args: [c_bio], env: ['LD_LIBRARY_PATH=' + bt_dir, 'APKLAYER_COND_SIGNAL=1'], suite: 'bionic', timeout: 60)

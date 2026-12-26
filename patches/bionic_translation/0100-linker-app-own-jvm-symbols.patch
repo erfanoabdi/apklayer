@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apklayer <apklayer@localhost>
+Date: Sat, 26 Dec 2026 00:00:00 +0000
+Subject: [PATCH] apklayer: dlsym finds the host-only names in the app's own libraries
+
+0076 refuses JVM_*, JNI_CreateJavaVM and the like to an app before any lookup, so a JRE that the app brings did not find its own (Pojav Glow-Worm, Minecraft 1.12.2 on its Java 8: loading JVM_FindClassFromBootLoader failed). A library of the app that defines the name answers now; the host's stay hidden.
+
+apklayer patch: see docs/PATCHES.md.
+---
+diff --git a/linker/dlfcn.c b/linker/dlfcn.c
+index 318cfd7..d987920 100644
+--- a/linker/dlfcn.c
++++ b/linker/dlfcn.c
+@@ -226,6 +226,25 @@ static void dlsym_cache_put(struct dlsym_cache_entry *e, void *handle, const cha
+ 	strcpy(e->name, symbol);
+ }
+ 
++/* apklayer patch (0100): `symbol` as a library of the app defines it: in the handle's library and its dependencies, or in any (RTLD_DEFAULT, RTLD_NEXT) */
++static void *app_library_symbol(void *handle, const char *symbol)
++{
++	bool global = handle == RTLD_DEFAULT || handle == RTLD_NEXT;
++	if (!global && !do_we_have_this_handle(handle))
++		return NULL;
++	soinfo *found = global ? NULL : (soinfo *)handle;
++	ElfW(Sym) *sym = global ? apkenv_lookup(symbol, &found, NULL) : apkenv_lookup_in_library(&found, symbol);
++	while (sym) {
++		void *address = (void *)(sym->st_value + found->base);
++		if (ELF32_ST_BIND(sym->st_info) == STB_GLOBAL && sym->st_shndx != 0 && apkenv_in_app_namespace(address))
++			return address;
++		if (!global || !found->next)
++			break;
++		sym = apkenv_lookup(symbol, &found, found->next);
++	}
++	return NULL;
++}
++
+ LOADER void *apkenv_loader_dlsym(void *handle, const char *symbol, const void *caller)
+ {
+ 	(void)caller;
+@@ -253,6 +272,12 @@ LOADER void *apkenv_loader_dlsym(void *handle, const char *symbol, const void *c
+ 	 * the global scope: libnativehelper's own handle has JNI_CreateJavaVM, JNI_GetDefaultJavaVMInitArgs and JNI_GetCreatedJavaVMs) */
+ 	if (apkenv_in_app_namespace(caller) && (handle == RTLD_DEFAULT || handle == RTLD_NEXT ? apkenv_app_symbol_hidden(symbol) || !strcmp(symbol, "JNI_GetCreatedJavaVMs")
+ 	    : apkenv_app_symbol_hidden(symbol) && strncmp(symbol, "JNI_", 4))) {
++		/* apklayer patch (0100): but the app's own library may define it (the libjvm.so of a game's JRE, looked up by its libjli.so) */
++		void *own = app_library_symbol(handle, symbol);
++		if (own) {
++			pthread_mutex_unlock(&apkenv_dl_lock);
++			return wrapper_create((char *)symbol, own);
++		}
+ 		set_dlerror(DL_ERR_SYMBOL_NOT_FOUND);
+ 		goto err;
+ 	}

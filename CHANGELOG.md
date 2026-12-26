@@ -1,3 +1,10 @@
+## 2026-12-26: Minecraft in Pojav Glow·Worm; ANGLE off by default on NVIDIA
+- 1.20.4 crashed in GL_GetString of the ANGLE that Pojav bundles: it keeps its context at fs:0x18 (Android's OpenGL TLS slot), glibc's own bytes. The accesses are moved when a GL library is linked (bionic_translation 0099).
+- 1.12.2 ended at once: its Java 8 did not find JVM_FindClassFromBootLoader in its own libjvm, a name hidden from apps (0100). Then "Unable to fit": Krypton Wrapper's glXGetProcAddress, dlsym(RTLD_DEFAULT), got the system's libGLESv2 (0101). Then SIGSEGV in SPIRV-Cross: nl_langinfo has other numbers in bionic (0102).
+- `gles-angle` auto is native GLES on NVIDIA too (owner). With it on, MobileGlues stays black (the system's and Pojav's ANGLE have the same names; not looked into further).
+- RTX 5060 Ti, ANGLE off, runtime 0.5.26's libraries, offline account: 1.20.4 with MobileGlues and with Krypton Wrapper, 1.12.2 with Krypton Wrapper reach their menus and draw; a world of 1.12.2 was played with ANGLE on. MobileGlues does not support 1.17 and below (white). Not run: arm64, AMD, Intel, the sandbox.
+- New native tests `gl-tls-slot`, `langinfo`.
+
 ## 2026-12-26: The shared storage before the app's first code (Pojav Glow·Worm)
 - Pojav Glow·Worm crashed at its start (`String.equals` on null in checkStorageRoot): it reads Environment.getExternalStorageDirectory in attachBaseContext and keeps it, and got Robolectric's temp directory, of no volume. The directory and its state are set before the Application is created now.
 - Environment.getExternalStorageState(path) says "unknown" for a path on no volume, as Android, not null.

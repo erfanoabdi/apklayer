@@ -236,11 +236,8 @@ public:
         }
         b.set_gpus(gpus);
         b.set_gpu_index(chosen);
-        bool nvidiaSelected = false;
-        for (const auto& r : s.gpus)
-            if (field(r, 0) != "id" && field(r, 5) == "yes" && field(r, 3).rfind("10de:", 0) == 0) nvidiaSelected = true;
         b.set_gles_angle_mode(slint::SharedString(angleMode));
-        b.set_gles_angle_enabled(angleMode == "on" || (angleMode == "auto" && nvidiaSelected));
+        b.set_gles_angle_enabled(angleMode == "on");
         bool kernel = false;
         std::string setup;
         for (const auto& r : s.binder) {  // binder <kind> <from>; kernel ready | kernel missing <command>
