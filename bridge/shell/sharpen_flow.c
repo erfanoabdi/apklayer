@@ -39,7 +39,7 @@
  * Light (sflow_draw's sharp < 0, the half averaged with ZeroFG's picture): no step 8 and no occlusion fill: the average hides what they gain. Its samples
  * are bilinear where a sharpening after it gives back the detail they lose (-1), else sharp (-2).
  * Light and shown alone (sharp -3, -4: the hybrid without ZeroFG's half while the GPU is full): the pair's field made finer once (FS_LK), and where the four field texels
- * differ their four pictures blended, not one chosen.
+ * differ their four pictures and the camera's blended, not one chosen.
  * A brightness change between a and b (a flash, a fade) is measured once per pair (FS_GAIN, ignored within 2 %): costs, smoothing weights, the
  * mask and the picture's misses compare a * k with b. */
 #include "sharpen_flow.h"

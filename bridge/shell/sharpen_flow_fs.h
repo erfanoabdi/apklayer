@@ -485,7 +485,8 @@ static const char *FS_INTERP =
     "  vec2 v00 = at(c), v10 = at(c + vec2(1.0, 0.0)), v01 = at(c + vec2(0.0, 1.0)), v11 = at(c + vec2(1.0));\n"
     "  vec2 d = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);\n"
     "  vec2 lo = min(min(v00, v10), min(v01, v11)), hi = max(max(v00, v10), max(v01, v11));\n"
-    "  if (max(hi.x - lo.x, hi.y - lo.y) > 2.0 / msz.x) {\n"  /* an edge between motions (a character over a moving world): not a blend of them, the one that fits */
+    "  bool blk = al > 0.5 && max((hi.x - lo.x) / opx.x, (hi.y - lo.y) / opx.y) > 1.0;\n"
+    "  if (!blk && max(hi.x - lo.x, hi.y - lo.y) > 2.0 / msz.x) {\n"  /* an edge between motions (a character over a moving world): not a blend of them, the one that fits */
     "    float m = miss2(v00), k; d = v00;\n"
     "    k = miss2(v10); if (k < m) { m = k; d = v10; }\n"
     "    k = miss2(v01); if (k < m) { m = k; d = v01; }\n"
@@ -495,12 +496,14 @@ static const char *FS_INTERP =
     "  if (ci != tc && dot(d, d) > 0.0) d = fat((ci + 0.5) / msz) + glob() - globat((ci + 0.5) / msz);\n"  /* corrupt): the vector inside plus the camera model's change (zoom, roll); a zero vector (a HUD) stays */
     "  if (dot(d, d) > 0.0) { vec2 g = glob(); d = mix(g, d, smoothstep(0.75 - 0.5 * al, 1.5 - 0.75 * al, length((d - g) / opx))); }\n"  /* within a pixel or so of the camera's model: the model (the field's noise off; FS_LK's field has less) */
     "  vec3 a, b;\n"
-    "  if (al > 0.5 && max((hi.x - lo.x) / opx.x, (hi.y - lo.y) / opx.y) > 3.0) {\n"  /* alone, the four vectors differ by over 3 pixels: a pixel's own miss often cannot tell which one is right, and
-                           * the choice changed from pixel to pixel. All four pictures, each by its distance and its miss (overlapped blocks): a clear miss leaves next to nothing of a wrong one */
-    "    float s = 1.0 - t; vec4 q = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);\n"
-    "    q = (q + 0.05) * exp(-20.0 * vec4(miss2(v00), miss2(v10), miss2(v01), miss2(v11))); q /= dot(q, vec4(1.0));\n"
-    "    a = q.x * texture2D(texA, uv - t * v00).rgb + q.y * texture2D(texA, uv - t * v10).rgb + q.z * texture2D(texA, uv - t * v01).rgb + q.w * texture2D(texA, uv - t * v11).rgb;\n"
-    "    b = q.x * texture2D(texB, uv + s * v00).rgb + q.y * texture2D(texB, uv + s * v10).rgb + q.z * texture2D(texB, uv + s * v01).rgb + q.w * texture2D(texB, uv + s * v11).rgb;\n"
+    "  if (blk) {\n"  /* alone, the four vectors differ by over a pixel: a pixel's own miss often cannot tell which one is right, and the choice changed from pixel to pixel. The
+                    * pictures of all four and a little of the camera's, each by its distance and its miss, which the same two samples give (overlapped blocks): a clear miss
+                    * leaves next to nothing of a wrong one. d, for the mask and the fallbacks: the one that counts most */
+    "    float s = 1.0 - t, sw = 0.0, bw = 0.0; a = vec3(0.0); b = a;\n"
+    "    for (int i = 0; i < 5; i++) { float q = i == 4 ? 0.1 : (i == 0 || i == 2 ? 1.0 - f.x : f.x) * (i < 2 ? 1.0 - f.y : f.y) + 0.1; vec2 v = i == 0 ? v00 : i == 1 ? v10 : i == 2 ? v01 : i == 3 ? v11 : glob();\n"
+    "      vec3 A = texture2D(texA, uv - t * v).rgb, B = texture2D(texB, uv + s * v).rgb, e = abs(B - kg * A);\n"
+    "      q *= exp(-40.0 * max(e.r, max(e.g, e.b))); a += q * A; b += q * B; sw += q; if (q > bw) { bw = q; d = v; } }\n"
+    "    a /= sw; b /= sw;\n"
     "  } else { a = ca(uv - t * d); b = cb(uv + (1.0 - t) * d); }\n"
     "  vec3 w = mix(a, b, t);\n"
     "  float dw = dot(abs(b - kg * a), vec3(0.299, 0.587, 0.114));\n"
