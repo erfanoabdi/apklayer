@@ -48,6 +48,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - AMD integrated: frame generation behind a full GPU is old and uneven (try `APKLAYER_FRAMEGEN_NEWEST=2`); a full load can reset the compute ring.
 - cage: our title bar is off the screen, with a black strip below (not in fullscreen).
 - Video with ANGLE on NVIDIA: fixed in source, vulkan.apklayer's prebuilts to update; arm64 not run.
+- Codecs: a reclaim can stall 10 s because `processinfo` is not served (#26 logs; likely no camera service; not reproduced).
 - arm32 on x86_64: gamepads, large video.
 - ARM bridge: an app's data folder is now searched for libraries by name, not only allowed (PR #27).
 - Clipboard: no paste in manager on Lomiri; UT copies HTML/images as text.
