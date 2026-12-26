@@ -1009,7 +1009,8 @@ public final class Translator {
                         branchTargets(tries), elisionBarriers(), decoded,
                         MethodSplitter.liveAfterConst(norm, types, tries, locals));
             }
-            liveBefore = MethodSplitter.liveBeforeEach(norm, types, tries, locals);
+            // apklayer patch: the peepholes run in the oversize retry only
+            liveBefore = DynamicAnalysisStrip.armed() ? MethodSplitter.liveBeforeEach(norm, types, tries, locals) : null;
             planResultFusion(norm, tries);
 
             if (split != null) { runSplit(norm, tries); return; }
@@ -2290,6 +2291,7 @@ public final class Translator {
             skipFusedResultStores.clear();
             if (!DynamicAnalysisStrip.armed()) return;
             java.util.Set<Integer> targets = branchTargets(tries);
+            java.util.Set<Integer> barriers = elisionBarriers();
             Map<Long, Integer> slotIndex = null;
             if (liveBefore != null) {
                 slotIndex = new HashMap<>();
@@ -2310,6 +2312,10 @@ public final class Translator {
                 TypeInference.Insn b = norm.get(j);
                 if (TypeInference.familyOf(b.opcode) != TypeInference.F_INVOKE_STATIC) continue;
                 if (targets.contains(b.offset) || repoints.containsKey(b.offset)) continue;
+                // a split part or outlined chunk boundary in (a, b] would leave the value on another method's stack
+                boolean cut = false;
+                for (int at : barriers) cut |= at > a.offset && at <= b.offset;
+                if (cut) continue;
                 TypeInference.InsnTypes at = types.typesFor(a.offset), bt = types.typesFor(b.offset);
                 if (at == null || bt == null || at.defs.length != 1 || bt.uses.length != 1) continue;
                 TypeInference.Def d = at.defs[0];

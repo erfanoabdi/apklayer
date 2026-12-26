@@ -180,11 +180,11 @@ final class ConstantSwitchTable {
             if (op == 0x00) {
                 work.add(in.nextAddress());
             } else if (op == 0x01 || op == 0x02 || op == 0x03) {
-                if (op == 0x00 || in.a() != swReg || in.b() != paramReg) return null;
+                if (in.a() != swReg || in.b() != paramReg) return null;
                 work.add(in.nextAddress());
             } else if (op == 0x1a || op == 0x1b) {     // const-string[/jumbo]
                 work.add(in.nextAddress());
-            } else if (op == 0x0a || op == 0x29 || op == 0x2a) { // goto
+            } else if (op == Opcodes.GOTO || op == 0x29 || op == 0x2a) {
                 work.add(in.target());
             } else if (op == 0x11) {                   // return-object
             } else if (op == 0x2b) {
@@ -232,7 +232,7 @@ final class ConstantSwitchTable {
                 value = dex.string(in.index());
                 if (value == null) return null;
                 at = in.nextAddress();
-            } else if (op == 0x0a || op == 0x29 || op == 0x2a) {
+            } else if (op == Opcodes.GOTO || op == 0x29 || op == 0x2a) {
                 at = in.target();
             } else if (op == 0x11) {
                 return value != null && in.a() == reg ? value : null;
