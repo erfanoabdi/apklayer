@@ -31,27 +31,34 @@ static const char *FS_OPACK =  /* b's texel, and how unexplained it is in the al
     "uniform sampler2D lb; uniform sampler2D rs; varying vec2 uv;\n"
     "void main() { gl_FragColor = vec4(texture2D(lb, uv).rgb, texture2D(rs, uv).a); }\n";
 /* 1/16: the most unexplained of a's 2 x 2 points in the cell (red: which), what to do with it (green: 0 nothing, 0.5 the field carries it, 1 search), and whether b has
- * something unexplained here (blue) */
+ * something unexplained here (blue), how unexplained that point is (alpha) */
 static const char *FS_OPICK =
     "precision highp float;\n"
     "uniform sampler2D rs; uniform sampler2D rd; uniform vec2 lpx;\n"
     "void main() { vec2 c = floor(gl_FragCoord.xy) * 4.0 + 1.0, uv = vec2(0.0); float rb = 0.0, n = 0.0, m = 0.0;\n"
     "  for (int i = 0; i < 4; i++) { vec2 p = (c + 2.0 * vec2(mod(float(i), 2.0), floor(float(i) * 0.5))) * lpx; float q = texture2D(rs, p).b; m = max(m, texture2D(rd, p).a); if (q > rb) { rb = q; uv = p; n = float(i); } }\n"
-    "  vec4 r = texture2D(rd, uv); gl_FragColor = vec4(n / 3.0, rb == 0.0 || r.b < " TR " ? 0.0 : r.r < " TR " ? 0.5 : 1.0, m, 1.0); }\n";
-static const char *FS_ODENS =  /* the same, nothing to do where more than 0.45 of the 160 pixels round the cell are unexplained: a changing scene, not a small object (at 0.25 the damage numbers went too) */
+    "  vec4 r = texture2D(rd, uv); gl_FragColor = vec4(n / 3.0, rb == 0.0 || r.b < " TR " ? 0.0 : r.r < " TR " ? 0.5 : 1.0, m, rb); }\n";
+/* the same, nothing to do where more than 0.45 of the 160 pixels round the cell are unexplained at least half as much as it: a changing scene, not a small object (at 0.25
+ * the damage numbers went too). What stands out from a background that is itself badly predicted stays, marked in the alpha */
+static const char *FS_ODENS =
     "precision highp float;\n"
     "uniform sampler2D tex; uniform vec2 px; varying vec2 uv;\n"
-    "void main() { vec4 c = texture2D(tex, uv); if (c.y > 0.0) { float m = 0.0; for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) m += min(2.0 * texture2D(tex, uv + (2.0 * vec2(float(x), float(y)) + 0.5) * px).y, 1.0); if (m > 25.0 * 0.45) c.y = 0.0; } gl_FragColor = c; }\n";
+    "void main() { vec4 c = texture2D(tex, uv); if (c.y > 0.0) { float m = 0.0, n = 0.0; for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {\n"
+    "    vec4 q = texture2D(tex, uv + (2.0 * vec2(float(x), float(y)) + 0.5) * px); float u = min(2.0 * q.y, 1.0); n += u; if (q.a > 0.5 * c.a) m += u; }\n"
+    "  if (m > 25.0 * 0.45) c.y = 0.0; c.a = n > 25.0 * 0.45 ? 1.0 : 0.0; } gl_FragColor = c; }\n";
 /* a cell's point on the 1/4 level, by FS_OPICK; pk.y as there */
 #define PICK "uniform sampler2D pt; uniform vec2 cpx; vec4 pk;\n" \
     "vec2 pick(vec2 g) { pk = texture2D(pt, (g + 0.5) * cpx); float i = floor(pk.x * 3.0 + 0.5); return (g * 4.0 + 1.0 + 2.0 * vec2(mod(i, 2.0), floor(i * 0.5))) * lpx; }\n"
-/* the match of a's 5 x 5 texels round p (AW, RW: read once) with b's round p + d, weighted by how unexplained the texel is in either: the explained part (the
- * weights' squares) in the result, the misses in str */
+/* the match of a's 5 x 5 texels round p (AL, AH, RW: read once) with b's round p + d, weighted by how unexplained the texel is in a, or (at 0.3: that may be the
+ * background) in b: the explained part (the weights' squares) in the result, the misses in str. A miss is how far b's texel is outside what a has a quarter texel round
+ * its own: something about a texel wide seldom moves by whole texels */
 #define OCOST \
-    "const vec3 CW = vec3(1.0, 2.0, 2.0); vec3 AW[25]; float RW[25]; float str;\n" \
-    "void win(int n) { for (int i = 0; i < 25; i++) { if (n == 2 && i - (i / 2) * 2 == 1) continue; vec2 p = uv + vec2(float(i - (i / 5) * 5 - 2), float(i / 5 - 2)) * lpx; vec3 c = texture2D(la, p).rgb; AW[i] = vec3(c.x * kg, (c.yz - 0.5) * kg + 0.5); RW[i] = texture2D(rs, p).b; } }\n" \
-    "float tap(int i, vec2 d) { vec4 b = texture2D(lb, uv + vec2(float(i - (i / 5) * 5 - 2), float(i / 5 - 2)) * lpx + d); float q = min(max(RW[i], b.a), 0.4);\n" \
-    "    str += q * min(dot(abs(AW[i] - b.rgb), CW), 0.4); return q * q; }\n" \
+    "const vec3 CW = vec3(1.0, 2.0, 2.0); vec3 AL[25]; vec3 AH[25]; float RW[25]; float str;\n" \
+    "void ext(int i, vec2 p) { vec3 c = texture2D(la, p).rgb; c = vec3(c.x * kg, (c.yz - 0.5) * kg + 0.5); AL[i] = min(AL[i], c); AH[i] = max(AH[i], c); }\n" \
+    "void win() { vec2 h = 0.25 * lpx; for (int i = 0; i < 25; i += 2) { vec2 p = uv + vec2(float(i - (i / 5) * 5 - 2), float(i / 5 - 2)) * lpx; AL[i] = vec3(9.0); AH[i] = vec3(-9.0);\n" \
+    "    ext(i, p); ext(i, p + vec2(h.x, 0.0)); ext(i, p - vec2(h.x, 0.0)); ext(i, p + vec2(0.0, h.y)); ext(i, p - vec2(0.0, h.y)); RW[i] = texture2D(rs, p).b; } }\n" \
+    "float tap(int i, vec2 d) { vec4 b = texture2D(lb, uv + vec2(float(i - (i / 5) * 5 - 2), float(i / 5 - 2)) * lpx + d); float q = min(max(RW[i], 0.3 * b.a), 0.4);\n" \
+    "    str += q * min(dot(max(max(AL[i] - b.rgb, b.rgb - AH[i]), 0.0), CW), 0.4); return q * q; }\n" \
     "float ocost(vec2 d) { float w = 0.0; str = 0.0; for (int i = 0; i < 25; i += 2) w += tap(i, d); return w; }\n"
 
 /* a's frame (of equal matches the nearest: a blade or a wire matches all along itself), one cell of 16 x 16 pixels as 12 x 12 fragments, each for 4 x 4 texels of b (fewer and larger ones are one long chain of reads each, and that is what takes
@@ -62,7 +69,7 @@ static const char *FS_OSEARCH =
     ENC GAINK OCOST PICK
     "void main() { gl_FragColor = vec4(0.0); vec2 f = floor(gl_FragCoord.xy), g = floor(f / 12.0), k = g + f - g * 12.0 - 6.0; uv = pick(g);\n"
     "  if (pk.y < 0.8 || texture2D(pt, (k + 0.5) * cpx).b < " TR ") return;\n"
-    "  k *= 4.0; kg = gain(); win(2); vec2 best = vec2(0.0); float bc = 0.0;\n"
+    "  k *= 4.0; kg = gain(); win(); vec2 best = vec2(0.0); float bc = 0.0;\n"
     "  for (int j = 0; j < 4; j++) { vec2 q = k + 2.0 * vec2(mod(float(j), 2.0), floor(float(j) * 0.5)) + 1.0; if (texture2D(rd, q * lpx).a < " TR ") continue;\n"
     "    for (int i = 0; i < 4; i++) { vec2 p = q + vec2(mod(float(i), 2.0), floor(float(i) * 0.5)) - 1.0, d = p * lpx - uv; str = 0.0; float c = tap(12, d); if (str > 0.6 * c) continue;\n"
     "      c += tap(6, d) + tap(18, d); if (str > 0.7 * c) continue; c += tap(8, d) + tap(16, d); if (str > 0.6 * c) continue; c += tap(2, d) + tap(10, d) + tap(14, d) + tap(22, d);\n"
@@ -89,7 +96,7 @@ static const char *FS_OVOTE =
     "vec2 at(vec2 o) { vec4 e = texture2D(ob, (gl_FragCoord.xy + o) * px); return vec2(dec(e.xy), dec(e.zw)); }\n"
     "void main() { gl_FragColor = vec4(enc(0.0), enc(0.0)); uv = pick(floor(gl_FragCoord.xy)); if (pk.y == 0.0) return;\n"
     "  vec2 v[13]; float any = 0.0; for (int i = 0; i < 13; i++) { v[i] = at(i < 9 ? vec2(float(i - (i / 3) * 3 - 1), float(i / 3 - 1)) : i == 9 ? vec2(-2.0, 0.0) : i == 10 ? vec2(2.0, 0.0) : i == 11 ? vec2(0.0, -2.0) : vec2(0.0, 2.0)) / lpx; if (dot(v[i], v[i]) > 0.09) any += 1.0; }\n"
-    "  if (any < 0.5) return; kg = gain(); win(2); vec2 best = vec2(0.0), c1 = best, al = best; float bc = 0.0, sw = 1e-4; vec3 m = vec3(0.0);\n"
+    "  if (any < 0.5) return; kg = gain(); win(); vec2 best = vec2(0.0), c1 = best, al = best; float bc = 0.0, sw = 1e-4; vec3 m = vec3(0.0);\n"
     "  for (int i = 0; i < 25; i += 2) { vec2 p = vec2(float(i - (i / 5) * 5 - 2), float(i / 5 - 2)); float w = RW[i] * RW[i]; sw += w; c1 += w * p; m += w * vec3(p * p, p.x * p.y); }\n"
     "  c1 /= sw; m = m / sw - vec3(c1 * c1, c1.x * c1.y); float h = 0.5 * (m.x - m.y), rt = sqrt(h * h + m.z * m.z), l1 = 0.5 * (m.x + m.y) + rt, l2 = l1 - 2.0 * rt;\n"
     "  if (l1 > 0.5 && l2 < 0.35 * l1) al = abs(m.z) > 1e-4 ? normalize(vec2(l1 - m.y, m.z)) : m.x > m.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);\n"
@@ -99,7 +106,8 @@ static const char *FS_OVOTE =
     "    float c = ocost(d); if (str > (n > 1.5 ? 0.5 : 0.3) * c) continue; c = (2.0 * str - c) * (1.0 + 0.03 * min(n, 12.0)); if (c < bc) { bc = c; best = d; } }\n"
     "  gl_FragColor = vec4(enc(best.x), enc(best.y)); }\n";
 
-/* the vector fitted to a pixel on the full-resolution pictures, and dropped unless it carries what the camera does not (0.25 dropped thin things, which cover little of the 13 points) */
+/* the vector fitted to a pixel on the full-resolution pictures, and dropped unless it carries what the camera does not (0.25 dropped thin things, which cover little of the 13 points);
+ * in a badly predicted background also where a has little contrast: walls and skies match anywhere */
 static const char *FS_OFIT =
     "#extension GL_OES_EGL_image_external : require\n"
     "precision highp float;\n"
@@ -114,7 +122,8 @@ static const char *FS_OFIT =
     "  d = floor(d + 0.5); float bc = fc(d * opx);\n"
     "  for (int s = 0; s < 2; s++) { vec2 c0 = d; float st = s == 0 ? 2.0 : 1.0;\n"
     "    for (int i = 1; i < 9; i += 2) { vec2 v = c0 + vec2(float(i - (i / 3) * 3 - 1), float(i / 3 - 1)) * st; float c = fc(v * opx); if (c < bc) { bc = c; d = v; } } }\n"
-    "  if (bc > 0.5) d = vec2(0.0); d *= opx; gl_FragColor = vec4(enc(d.x), enc(d.y)); }\n";
+    "  vec3 lo = AW[0], hi = lo; for (int i = 1; i < 13; i++) { lo = min(lo, AW[i]); hi = max(hi, AW[i]); }\n"
+    "  if (bc > 0.5 || (pk.a > 0.5 && dot(hi - lo, vec3(1.0)) < 1.1)) d = vec2(0.0); d *= opx; gl_FragColor = vec4(enc(d.x), enc(d.y)); }\n";
 
 /* the window b brings, or what one that a had uncovers: neither frame has it, and that place was explained the pair before. Per 1/16 cell, of its 2 x 2 points: how many are so (red), how much they
  * differ (green) */
