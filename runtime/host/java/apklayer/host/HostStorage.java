@@ -12,7 +12,11 @@ import org.robolectric.shadows.ShadowStorageManager;
 final class HostStorage {
     private HostStorage() {}
 
-    static void install(Application app) {
+    /**
+     * The primary volume's directory and state, before any code of the app (AppEnvironment.provideExternalStorage), as a device has them: an app may read
+     * them in Application.attachBaseContext or a static field and keep them (Pojav's game directory was Robolectric's temp directory, of no volume).
+     */
+    static java.io.File directories() {
         java.io.File internal = HostVolumes.internal();  // the instance's own sdcard, not a temp directory
         if (internal != null) {
             internal.mkdirs();
@@ -22,8 +26,13 @@ final class HostStorage {
             org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(internal, Environment.MEDIA_MOUNTED);
             org.robolectric.shadows.ShadowEnvironment.setExternalStorageEmulated(internal, true);
             org.robolectric.shadows.ShadowEnvironment.setIsExternalStorageEmulated(true);
-            moveOldAppDirs(internal, app.getPackageName());
         }
+        return internal;
+    }
+
+    static void install(Application app) {
+        java.io.File internal = directories();
+        if (internal != null) moveOldAppDirs(internal, app.getPackageName());
         // Robolectric allows every app op; Android's default for "all files access" defers to the permission (Environment.isExternalStorageManager), which an
         // app holds when it declares it (HostSystemConfig grants app-op permissions at install): an app without it is not a storage manager
         android.app.AppOpsManager ops = app.getSystemService(android.app.AppOpsManager.class);

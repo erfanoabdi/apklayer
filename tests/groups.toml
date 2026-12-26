@@ -895,6 +895,11 @@ run = ["python3 -u tests/vm/progressbar.py"]
 apps = ["hello-input"]
 run = ["python3 -u tests/vm/fkeys.py"]
 
+[earlystorage]
+# the shared storage's directory and state in Application.attachBaseContext, "unknown" for a path on no volume
+apps = ["hello-earlystorage"]
+run = ["tests/vm/earlystorage.sh"]
+
 [nsc]
 # the app's network_security_config in the default trust manager a content provider and Application.onCreate take, component hosts too; another private CA stays refused
 apps = ["hello-nsc"]

@@ -43,6 +43,7 @@ public final class HostShadowProvider implements ShadowProvider {
                 Map.entry("libcore.io.BlockGuardOs", ShadowHostRealBlockGuardOs.class.getName()),
                 Map.entry("android.os.BinderProxy", ShadowHostRealBinderProxy.class.getName()),
                 Map.entry("com.android.internal.os.BinderInternal", ShadowHostRealBinderInternal.class.getName()),
+                Map.entry("android.os.Environment", ShadowHostEnvironment.class.getName()),
                 Map.entry("android.os.Process", ShadowHostProcess.class.getName()),
                 Map.entry("android.os.ServiceManager", ShadowHostServiceManager.class.getName()),  // reports calls that land on Robolectric's null/deep proxies
                 Map.entry("android.app.NotificationManager", ShadowHostNotificationManager.class.getName()),
