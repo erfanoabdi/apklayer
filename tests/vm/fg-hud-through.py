@@ -70,6 +70,6 @@ for i in range(N - 1):
         o = (y * W + x) * 4
         off += sum(abs(out[i * W * H * 4 + o + c] - t[o + c]) for c in range(3)) > 72
         total += 1
-r, most = 100 * off / total, 17.0  # 21.2 before the see-through part of the HUD hold (df_final.comp hud_share), 14.2 with it
+r, most = 100 * off / total, 12.0  # 21.2 without the see-through part of the HUD hold (df_final.comp hud_share), 9.4 with it
 print(f'{"ok  " if r <= most else "FAIL"} a see-through HUD: {r:.2f} % of its pixels wrong (at most {most})')
 sys.exit(r > most)
