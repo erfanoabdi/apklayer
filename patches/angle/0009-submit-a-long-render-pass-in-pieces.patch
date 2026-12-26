@@ -1,0 +1,151 @@
+From: apklayer
+Subject: ANGLE: a long render pass is submitted in pieces (NVIDIA)
+
+NVIDIA's GPU serves other processes between submissions and render passes only. A game that draws its
+whole frame in one pass keeps the compositor and frame generation out until it ends: behind a 40 ms
+frame there was one picture on screen a game frame. ANGLE defers glFlush to the end of the pass too.
+
+With ANGLE_SPLIT_RENDER_PASS_MS=<ms> (cli/env.cpp sets 2 while frame generation is on) such a pass is
+ended and submitted about every so many ms of drawing, and goes on in a new one (loadOp LOAD), as
+ANGLE does itself after an occlusion query. How many draws that is comes from the draws of the last
+0.1 s. Not for a pass with resolve attachments, transform feedback or tile memory; nothing without the
+variable and on other GPUs. One draw that is long by itself cannot be split.
+Test: tests/vm/gl-split.py (same pictures bit for bit), framegen-load.py --angle (pace).
+
+diff --git a/src/libANGLE/renderer/vulkan/ContextVk.cpp b/src/libANGLE/renderer/vulkan/ContextVk.cpp
+--- a/src/libANGLE/renderer/vulkan/ContextVk.cpp
++++ b/src/libANGLE/renderer/vulkan/ContextVk.cpp
+@@ -22,6 +22,7 @@
+ #include "libANGLE/ShareGroup.h"
+ #include "libANGLE/Surface.h"
+ #include "libANGLE/angletypes.h"
++#include "libANGLE/renderer/driver_utils.h"
+ #include "libANGLE/renderer/renderer_utils.h"
+ #include "libANGLE/renderer/vulkan/BufferVk.h"
+ #include "libANGLE/renderer/vulkan/CompilerVk.h"
+@@ -64,6 +65,17 @@
+ // Dumping the command stream is disabled by default.
+ static constexpr bool kEnableCommandStreamDiagnostics = false;
+ 
++// apklayer patch: ContextVk::splitLongRenderPass
++double GetSplitPieceMs()
++{
++    static const double ms = [] {
++        std::istringstream value(angle::GetEnvironmentVar("ANGLE_SPLIT_RENDER_PASS_MS"));
++        double piece = 0;
++        return value >> piece ? piece : 0.0;
++    }();
++    return ms;
++}
++
+ // All glMemoryBarrier bits that related to texture usage
+ static constexpr GLbitfield kWriteAfterAccessImageMemoryBarriers =
+     GL_SHADER_IMAGE_ACCESS_BARRIER_BIT;
+@@ -891,6 +903,8 @@
+       mHasAnyCommandsPendingSubmission(false),
+       mIsInColorFramebufferFetchMode(false),
+       mAllowRenderPassToReactivate(true),
++      mSplitDraws(0),
++      mSplitEvery(0),
+       mUseSizePointerForBindingVertexBuffers(false),
+       mTotalBufferToImageCopySize(0),
+       mEstimatedPendingImageGarbageSize(0),
+@@ -1766,6 +1780,61 @@
+     return mRenderer->onFrameBoundary(contextGL);
+ }
+ 
++// apklayer patch: NVIDIA's GPU serves other processes (the compositor, frame generation) between
++// submissions and render passes only, so a game that draws its whole frame in one pass keeps them out
++// for all of it.  Such a pass is ended and submitted every few draws, and goes on where it was.
++// ANGLE_SPLIT_RENDER_PASS_MS: a piece's length; unset or 0: off (and on any other GPU: a pass
++// ended early is dear on a tile based one, and the others preempt).
++//
++// What a draw costs the GPU is not known here.  A game that fills it draws as fast as the GPU does, so
++// over a tenth of a second or more, the draws in so many milliseconds are what the GPU does in them.
++void ContextVk::splitLongRenderPass()
++{
++    constexpr double kWindowMs = 100;
++    const double piece         = GetSplitPieceMs();
++    if (mSplitDraws++ == 0 && mSplitEvery == 0)
++    {
++        mSplitSince = std::chrono::steady_clock::now();
++    }
++
++    // Far more draws than a window should have had (a level begins after a still screen): a longer
++    // piece at once, not a submission every draw until the window ends.
++    const bool burst = mSplitEvery > 0 && mSplitDraws > 4 * (kWindowMs / piece) * mSplitEvery;
++    if (burst || mSplitDraws % 16 == 0)
++    {
++        const auto now = std::chrono::steady_clock::now();
++        const double ms =
++            std::chrono::duration<double, std::milli>(now - mSplitSince).count();
++        if (burst || ms >= kWindowMs)
++        {
++            mSplitEvery = static_cast<uint32_t>(
++                std::max(1.0, mSplitDraws * piece / std::max(ms, kWindowMs)));
++            mSplitDraws = 0;
++            mSplitSince = now;
++        }
++    }
++
++    if (mSplitEvery == 0 || !hasActiveRenderPass() ||
++        mRenderPassCommands->getCommandBuffer().getRenderPassWriteCommandCount() < mSplitEvery)
++    {
++        return;
++    }
++
++    // Not where the pass cannot be picked up again as it was: its samples are only resolved at the end,
++    // or it captures vertices.
++    const vk::RenderPassDesc &desc = mRenderPassCommands->getRenderPassDesc();
++    if (mRenderPassCommands->isTransformFeedbackStarted() || mImageWithTileMemory != nullptr ||
++        desc.getColorResolveAttachmentMask().any() || desc.hasDepthStencilResolveAttachment())
++    {
++        return;
++    }
++
++    // As handleDirtyAnySamplePassedQueryEnd: the pass ends with a submission, and this draw begins the next one.
++    mGraphicsDirtyBits.set(DIRTY_BIT_RENDER_PASS);
++    mAllowRenderPassToReactivate = false;
++    mHasDeferredRenderPassFlush  = true;
++}
++
+ angle::Result ContextVk::setupDraw(const gl::Context *context,
+                                    gl::PrimitiveMode mode,
+                                    GLint firstVertexOrInvalid,
+@@ -1800,6 +1869,12 @@
+         mCommandsPendingSubmissionCount = 0;
+     }
+ 
++    if (ANGLE_UNLIKELY(GetSplitPieceMs() > 0) &&
++        IsNvidia(mRenderer->getPhysicalDeviceProperties().vendorID))
++    {
++        splitLongRenderPass();
++    }
++
+     // Must be called before the command buffer is started. Can call finish.
+     VertexArrayVk *vertexArrayVk = getVertexArray();
+     if (vertexArrayVk->getStreamingVertexAttribsMask().any())
+diff --git a/src/libANGLE/renderer/vulkan/ContextVk.h b/src/libANGLE/renderer/vulkan/ContextVk.h
+--- a/src/libANGLE/renderer/vulkan/ContextVk.h
++++ b/src/libANGLE/renderer/vulkan/ContextVk.h
+@@ -10,6 +10,7 @@
+ #ifndef LIBANGLE_RENDERER_VULKAN_CONTEXTVK_H_
+ #define LIBANGLE_RENDERER_VULKAN_CONTEXTVK_H_
+ 
++#include <chrono>
+ #include <condition_variable>
+ 
+ #include "common/PackedEnums.h"
+@@ -1759,6 +1760,12 @@
+     // True if current started render pass is allowed to reactivate.
+     bool mAllowRenderPassToReactivate;
+ 
++    // apklayer patch: a long render pass is submitted in pieces (splitLongRenderPass).
++    void splitLongRenderPass();
++    std::chrono::steady_clock::time_point mSplitSince;
++    uint32_t mSplitDraws;   // draws since then
++    uint32_t mSplitEvery;   // a piece, in draws; 0: not measured yet
++
+     // This flag indicates whether size pointer should be used as arg for binding vertex buffers.
+     bool mUseSizePointerForBindingVertexBuffers;
+ 

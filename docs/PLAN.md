@@ -39,7 +39,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Frame generation: about 3 ms of latency at 60 Hz on top of the one frame it holds (12 ms on a shared GPU).
 - Frame generation: with an empty shader cache, a window that opens within about 3 s of its app's launch is unfiltered at first.
 - Frame generation: fast-turning swords, thin and small things still double or vanish at times; a closing dialogue or menu can tear.
-- Frame generation: behind a game that fills the GPU in one submission a frame, no in-between pictures on NVIDIA (fullscreen without compositing not tried).
+- Frame generation on NVIDIA: no in-between pictures behind a game whose frame is one long draw, or one long pass without ANGLE; ANGLE 0009 to be run in an app.
 - Frame generation: a game of about 40 fps that fills the GPU in one submission a frame on 60 Hz often stays about 100 ms old.
 - Frame generation: on a full GPU a 144 or 180 Hz display misses part of its pictures behind a slow or Vulkan game (check with a real game).
 - Frame generation on integrated GPUs: a translucent HUD still smears in part; cost not measured on one.

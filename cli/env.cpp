@@ -281,6 +281,15 @@ static void deviceGraphicsEnv(const Instance& instance, Env& env, const std::str
     env["XDG_DATA_DIRS"] = prepend(share, env["XDG_DATA_DIRS"]);
 }
 
+// frame generation is on in the settings, for every app or for some (cli/run.cpp reads which)
+static bool framegenOn(const Instance& instance) {
+    for (const std::string& line : split(readFile(join(instance.root, "settings")).value_or(""), '\n')) {
+        size_t eq = line.find('=');
+        if (eq != std::string::npos && (line.compare(0, eq, "framegen") == 0 || line.compare(0, 9, "framegen.") == 0) && line.substr(eq + 1) != "off" && eq + 1 < line.size()) return true;
+    }
+    return false;
+}
+
 NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
     layout.requireRuntime();
     NativeEnv result;
@@ -447,9 +456,12 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
         // The app's Vulkan setting can differ from the stack's. Pass the backend through
         // to Bionic's app environment, where ANGLE can use it for this process.
         env["ANGLE_DEFAULT_PLATFORM"] = angleVulkan ? "vulkan" : "gl";
+        // With frame generation on, a game's long render pass goes to the GPU in pieces of so many ms (patches/angle 0009; NVIDIA only, ANGLE sees to that):
+        // NVIDIA lets the compositor and the generated pictures in between them. Here and not at the launch: a warm spare is the app's process too
+        if (angleVulkan && !env.count("ANGLE_SPLIT_RENDER_PASS_MS") && framegenOn(instance)) env["ANGLE_SPLIT_RENDER_PASS_MS"] = "2";
         auto& passthrough = env["APKLAYER_GUEST_ENV_PASSTHROUGH"];
         const auto names = split(passthrough, ',');
-        for (const char* name : {"ANGLE_DEFAULT_PLATFORM", "ANGLE_FEATURE_OVERRIDES_ENABLED", "ANGLE_FEATURE_OVERRIDES_DISABLED"}) {
+        for (const char* name : {"ANGLE_DEFAULT_PLATFORM", "ANGLE_FEATURE_OVERRIDES_ENABLED", "ANGLE_FEATURE_OVERRIDES_DISABLED", "ANGLE_SPLIT_RENDER_PASS_MS"}) {
             if (env.count(name) && std::find(names.begin(), names.end(), name) == names.end())
                 passthrough = name + (passthrough.empty() ? std::string() : "," + passthrough);
         }
