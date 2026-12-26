@@ -44,7 +44,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Frame generation: on a full GPU a 144 or 180 Hz display misses part of its pictures behind a slow or Vulkan game (check with a real game).
 - Frame generation on integrated GPUs: a translucent HUD still smears in part; cost not measured on one.
 - GPU reset, hang or lost device: noticing and recovery never seen with a real one.
-- AMD integrated, full GPU: `APKLAYER_FRAME_PACE=1` helps but is off; run it in an Android app, ship the libraries, then decide the default; a full load can reset the compute ring.
+- AMD integrated, full GPU: frame generation in an app is old and makes no pictures in between; `APKLAYER_FRAME_PACE=1` does not help there (SurfaceFlinger's copy waits behind the game); a full load can reset the compute ring.
+- GLES apps without ANGLE (AMD, Intel): a game that fills the GPU kept its window empty; fixed in source, libapklayer_egl's prebuilts to update; Intel and arm64 not run.
 - cage: our title bar is off the screen, with a black strip below (not in fullscreen).
 - Video with ANGLE on NVIDIA: fixed in source, vulkan.apklayer's prebuilts to update; arm64 not run.
 - Codecs: a reclaim can stall 10 s because `processinfo` is not served (#26 logs; likely no camera service; not reproduced).

@@ -48,10 +48,12 @@ static GLuint shader(GLenum type, const char *src)
     return s;
 }
 
+static int fill_iter;  /* scene fill<n>: n times round the loop (an Android app does not see GLBENCH_ITER) */
+
 static GLuint program(const char *fs)
 {
     char src[1024];
-    snprintf(src, sizeof src, "#define ITER %d\n%s", getenv("GLBENCH_ITER") ? atoi(getenv("GLBENCH_ITER")) : 400, fs);  /* fill's loop length */
+    snprintf(src, sizeof src, "#define ITER %d\n%s", fill_iter > 0 ? fill_iter : getenv("GLBENCH_ITER") ? atoi(getenv("GLBENCH_ITER")) : 400, fs);  /* fill's loop length */
     GLuint p = glCreateProgram();
     glAttachShader(p, shader(GL_VERTEX_SHADER, vs_src));
     glAttachShader(p, shader(GL_FRAGMENT_SHADER, src));
@@ -74,7 +76,7 @@ static void draw(const struct gl_state *g, const char *scene, int frame)
 {
     glClearColor((frame % 60) / 60.0f * clear_alpha, 0.2f * clear_alpha, 0.3f * clear_alpha, clear_alpha);
     glClear(GL_COLOR_BUFFER_BIT);
-    if (!strcmp(scene, "fill")) {
+    if (!strncmp(scene, "fill", 4)) {
         glUseProgram(g->fill);
         glUniform1f(g->fill_t, frame * 0.01f);
         glUniform4f(g->fill_rect, -1, -1, 2, 2);
@@ -188,6 +190,8 @@ int bench_run(const struct bench_target *t, const char *scenes, double seconds)
              eglQueryString(t->dpy, EGL_VERSION));
     t->print(line);
     clear_alpha = strstr(t->mode, "alpha") ? 0.5f : 1.0f;
+    const char *n = scenes ? strstr(scenes, "fill") : NULL;
+    if (n) fill_iter = atoi(n + 4);
     struct gl_state g = { program(fs_fill), program(fs_flat), 0, 0, 0, 0, 0, 0 };
     g.fill_t = glGetUniformLocation(g.fill, "t");
     g.fill_rect = glGetUniformLocation(g.fill, "rect");
