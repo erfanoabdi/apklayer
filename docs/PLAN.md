@@ -10,9 +10,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Replace a mapped library with a temp file and `mv`, never `cp`.
 - No cached app processes. Always-on only for push.
 
-## Next release
-- The next release needs a new runtime version and prebuilts pin (`tools/release/versions`, `nix/prebuilts.nix`).
-
 ## Droidian
 - Vendor codec service can deadlock and needs a reboot.
 - `APKLAYER_AOT=off` crashed in libjvm once; not reproduced since.

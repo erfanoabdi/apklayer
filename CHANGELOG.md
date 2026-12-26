@@ -1,6 +1,9 @@
 ## 2026-12-27: Droidian: an install no longer waits for the screen
 mobile-power-saver (on logind's idle hint, some 30 s after the screen goes off) writes cgroup.freeze of every user service and app-*.scope; other scopes run on. It reads no inhibitor, and its blacklist is the user's setting. `apklayer install` and `reconvert` now leave the caller's unit for a scope of their own, and they and `setup` thaw apklayerd and the instance unit (systemd ThawUnit) every 2 s while they run. Volla Quintus, screen locked, services frozen: an install did not finish within 150 s before, 31 s after. Not covered: a terminal or manager window frozen with the screen off reads no output until it wakes.
 
+## 2026-12-27: runtime 0.5.28 and its prebuilts pin
+- `runtime=0.5.28`, `nix/prebuilts.nix` on prebuilts `48590d32`. Both hashes computed locally (NAR of the sparse checkout); the same script reproduces the two previous ones. `check-runtime.py` ok; no Nix build run, nothing released.
+
 ## 2026-12-27: server frameworks/av back to clean
 - Reversed apklayer's av 0001-0009 in `~/los24/frameworks/av` (re-applied for the codec builds; the owner had them stashed for a haydn ROM). `git status` clean, both stashes untouched. `binary_translation` and `native_bridge_support` still carry their patches (reversing would delete files). Apply `patches/aosp/frameworks/av` again before the next build of those libraries.
 
