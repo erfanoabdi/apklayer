@@ -1,3 +1,6 @@
+## 2026-12-26: Droidian: blank WebView reproduced, AOT=off not
+Volla Quintus, apklayer 0.5.27.8. hello.wvprobe (static page with a field): the screen (grim) stayed blank 10 s after "page finished" in 2 of 3 starts while SurfaceFlinger's screenshot had the text, and showed it after that screenshot; not fixed. APKLAYER_AOT=off with its own cache directory: 30 starts with the archive and at least 8 that wrote it (hello.input), no SIGSEGV, no hs_err.
+
 ## 2026-12-26: The shared storage before the app's first code (Pojav Glow·Worm)
 - Pojav Glow·Worm crashed at its start (`String.equals` on null in checkStorageRoot): it reads Environment.getExternalStorageDirectory in attachBaseContext and keeps it, and got Robolectric's temp directory, of no volume. The directory and its state are set before the Application is created now.
 - Environment.getExternalStorageState(path) says "unknown" for a path on no volume, as Android, not null.

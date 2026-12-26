@@ -15,9 +15,9 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## Droidian
 - Vendor codec service can deadlock and needs a reboot.
-- `APKLAYER_AOT=off` crashes in libjvm.
+- `APKLAYER_AOT=off` crashed in libjvm once; not reproduced since.
 - Stack start at login can fail once before the compositor is up ("cannot open the display"; the unit restarts).
-- A static WebView page can stay blank on screen until the next touch.
+- A static WebView page can stay blank on screen until something else makes SurfaceFlinger compose.
 - First response to a touch is about 85 ms (UBports 31 ms).
 
 ## Bugs
