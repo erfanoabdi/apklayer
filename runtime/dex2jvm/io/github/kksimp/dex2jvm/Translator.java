@@ -258,6 +258,11 @@ public final class Translator {
                                               superIfaces, null, null);
         if (!allowOutlining) return;
 
+        if (done.mainWriter.measuredLength() > MethodSplitter.codeLimit()
+                && ConstantSwitchTable.rewrite(method, code, mw)) {
+            return;
+        }
+
         // MethodOutliner first: it is the older, narrower transform, it leaves
         // the method's own control flow untouched, and where it applies it is
         // strictly cheaper than a chain. MethodSplitter is the fallback for the
