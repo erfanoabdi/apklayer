@@ -46,8 +46,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Build server: stale `vendor/apklayer/.find-ignore`; builds use the partial copy `vendor/apklayer-wgpu` (owner's to remove).
 
 ## Checks still to run
-- Back from a screen another app opened: the caller's window comes to the front with real input (phone, Droidian).
-- Droidian: install WhatsApp with the converter's 1 GB cap.
 - AV1 through VA; Intel Arc/Xe buffers and VP8.
 - Game A/B for berberis 0304 and 0306.
 - CPU-drawn tiled windows (NVIDIA PC).
