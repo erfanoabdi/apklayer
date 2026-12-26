@@ -136,11 +136,12 @@ static const char *FS_OGRO =  /* the square back, a cell wider */
     "uniform sampler2D tex; uniform vec2 px; varying vec2 uv;\n"
     "void main() { float m = 0.0; for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec2 o = vec2(float(x), float(y)); m = max(m, texture2D(tex, uv + (2.0 * o - 0.5 * sign(o)) * px).r); } gl_FragColor = vec4(step(0.2, m)); }\n";
 
-static const char *FS_ODIR =  /* 1 x 1: whether b is explained outside it: the pair is no cut but for the window (green; 0.2 to 0.4 beside a menu of 40 % of the picture) */
+static const char *FS_ODIR =  /* 1 x 1: whether b is explained outside it: the pair is no cut but for the window (green; 0.2 to 0.4 beside a menu of 40 % of the picture).
+ * Or the window is over 0.7 of the picture: too little is left beside it to judge. A fast turn that ZeroFG still follows brings less (0.46 where this test decided) */
     "precision highp float;\n"
     "uniform sampler2D nw; uniform sampler2D rs;\n"
     "void main() { vec2 n = vec2(0.0); for (int y = 0; y < 18; y++) for (int x = 0; x < 32; x++) { vec2 p = (vec2(float(x), float(y)) + 0.5) / vec2(32.0, 18.0); if (texture2D(nw, p).r < 0.5) n += vec2(step(0.1, texture2D(rs, p).g), 1.0); }\n"
-    "  gl_FragColor = vec4(0.0, n.x < 0.45 * n.y ? 1.0 : 0.0, 0.0, 1.0); }\n";
+    "  gl_FragColor = vec4(0.0, n.x < 0.45 * n.y || n.y < 173.0 ? 1.0 : 0.0, 0.0, 1.0); }\n";
 
 static const char *FS_OZONE =  /* 1/32: an object near (red), a new window (green) */
     "precision highp float;\n"

@@ -135,14 +135,16 @@ def build(scene, g, seed=0):
         for o in objs: o.put(im, n)
         A.append(im)
     return objs, np.stack(A), gt
-def dialog(rng, g, opens=True):
-    """a panel 300-460 x 150-230 that is there from frame 3 on (or until it)"""
-    ab, gt = footage(g); w, h = int(rng.integers(300, 460)), int(rng.integers(150, 230)); x, y = int(rng.integers(80, W - w - 80)), int(rng.integers(60, H - h - 60))
+def dialog(rng, g, opens=True, menu=False, fast=False):
+    """a panel 300-460 x 150-230 that is there from frame 3 on (or until it); menu: 35 to 70 % of the picture; fast: every other frame, so twice the motion"""
+    ab, gt = footage(g)
+    if fast: ab, gt = ab[::2], ab[1::2]
+    w, h = (int(rng.integers(800, 1100)), int(rng.integers(410, 580))) if menu else (int(rng.integers(300, 460)), int(rng.integers(150, 230))); x, y = int(rng.integers(80, W - w - 80)), int(rng.integers(60, H - h - 60))
     p = np.zeros((H, W, 4), np.float32); light = rng.random() < .5
     q = p[y:y + h, x:x + w]; al = 1 if rng.random() < .6 else .85; q[:] = [c * al for c in ((225, 225, 230) if light else (28, 32, 44))] + [al]
     q[:2] = q[-2:] = (120, 130, 160, 1); q[:, :2] = q[:, -2:] = (120, 130, 160, 1); c = (20, 20, 20) if light else (235, 235, 235)
     def put(t, X, Y): r = q[Y:Y + t.shape[0], X:X + t.shape[1]]; t = t[:r.shape[0], :r.shape[1]]; r[:] = t + r * (1 - t[..., 3:])
     put(text_patch('Leave the area?', 24, c, 0), 20, 18); put(text_patch('Unsaved progress is lost.', 15, c, 0), 20, 60)
     for X in (20, w - 120): q[h - 48:h - 14, X:X + 100] = (70, 120, 220, 1); put(text_patch('Yes' if X == 20 else 'No', 17, (255, 255, 255), 0), X + 32, h - 40)
-    A = np.stack([over(ab[n], p) if (n >= 3) == opens else ab[n] for n in range(7)])
+    A = np.stack([over(ab[n], p) if (n >= 3) == opens else ab[n] for n in range(len(ab))])
     return A, gt, p, (x, y, w, h)
