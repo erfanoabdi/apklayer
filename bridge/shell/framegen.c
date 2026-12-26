@@ -283,6 +283,9 @@ static void latch_off(struct fgwin *fg, const char *why)
 }
 
 static void frame_done(void *data, struct wl_callback *cb, uint32_t ms);
+
+/* a commit for refresh T (fgc_prompt) */
+static void committed(struct fgwin *fg, long long T) { fg->cm_idle = T > fg->cm_idx + 1; fg->cm_idx = T; fg->cm_us = fgc_mono_us(); }
 static const struct wl_callback_listener frame_listener = { frame_done };
 
 static void arm(struct fgwin *fg)
@@ -440,6 +443,7 @@ static int commit_due(struct fgwin *fg, long long T)
     flush_rel(fg, 0);
     fg->shown = 1; fg->shown_a = p.a; fg->shown_b = p.b; fg->shown_t = p.t;
     fg->c_idx = fg->pic_idx = T;
+    committed(fg, T);
     fg->due_c = fg->vs_us > 0 && fg->vs_us + (double)(T - fg->vs_n) * fgc_period_us(fg) - (double)fgc_mono_us() < fgc_period_us(fg) / 2 ? T : -1;
     fg->commits++;
     fgc_stats_motion(fg, p.pos, T);
@@ -501,6 +505,7 @@ static void step(struct fgwin *fg, long long now)
     arm(fg);                                               /* the same picture this refresh: keep the callback coming without a draw */
     surface_damage(w->surface, 0, 0, 1, 1);
     fg->c_idx = T;
+    committed(fg, T);
     wl_surface_commit(w->surface);
     if (fgc_debug()) fg->st_repeat++;
 }
@@ -516,8 +521,10 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
     long long now = fgc_mono_us();
     if (fgc_tracing()) fgc_trace("C %lld\n", now);
     int next = fg->cb_last != 0;                           /* no idle or slept refresh between */
-    fgc_measure_refresh(fg, now);
+    int prompt = fgc_prompt(fg, now);
+    if (!prompt) fgc_measure_refresh(fg, now);
     fgc_lock_grid(fg, now, next);
+    if (prompt) fg->cb_last = 0;                           /* nor is the time from here to the next one */
     fgc_calm(fg, now, fg->due_c < 0 || fg->vs_n <= fg->due_c ? 0 : fg->vs_n == fg->due_c + 1 ? 2 : 1);  /* committed shortly before its refresh, called back one later: the compositor had closed already (more: it stood still, a hidden window) */
     fg->due_c = -1;
     harvest(fg);

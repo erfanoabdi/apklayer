@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 
+import compositors
 import kwin
 
 
@@ -33,6 +34,13 @@ class Session:
                                       '<allow eavesdrop="true"/><allow own="*"/></policy></busconfig>' % run)
         self.bus = subprocess.run(['dbus-daemon', '--config-file=%s' % (run / 'bus.conf'), '--fork', '--print-address=1', '--print-pid=1'], env=env, capture_output=True, text=True, check=True).stdout.split()
         env['DBUS_SESSION_BUS_ADDRESS'] = os.environ['DBUS_SESSION_BUS_ADDRESS'] = self.bus[0]
+        self.display = self._kwin(width, height) if compositors.NAME == 'kwin' else compositors.start(self, width, height)
+        (run / 'apklayer').mkdir(exist_ok=True)
+        self.shell = self._spawn([str(self.build / 'bridge/shell/apklayer-shell')], dict(env, WAYLAND_DISPLAY=self.display), 'shell.log')
+        self.until('shell socket', lambda: (run / 'apklayer/shell.sock').exists(), 10)
+
+    def _kwin(self, width, height):
+        run, env = self.run, self.env
         kwin.LOG, kwin.ENV = run / 'kwin.log', dict(env, WAYLAND_DISPLAY='nest', QT_QPA_PLATFORM='wayland')
         # without the preload a virtual KWin shows nothing on NVIDIA (tests/native/kwin-nvidia.c); a copy of the program, as the packaged one has a file
         # capability (cap_sys_nice), with which the loader ignores LD_PRELOAD
@@ -42,9 +50,7 @@ class Session:
                     dict(env, LD_PRELOAD=str(fix)) if fix.exists() else env, 'kwin.log')
         self.until('KWin socket', lambda: (run / 'nest').exists(), 15)
         self.until('KWin on D-Bus', lambda: subprocess.run([kwin.QDBUS, 'org.kde.KWin', '/Scripting'], env=kwin.ENV, capture_output=True).returncode == 0, 15)
-        (run / 'apklayer').mkdir(exist_ok=True)
-        self.shell = self._spawn([str(self.build / 'bridge/shell/apklayer-shell')], dict(env, WAYLAND_DISPLAY='nest'), 'shell.log')
-        self.until('shell socket', lambda: (run / 'apklayer/shell.sock').exists(), 10)
+        return 'nest'
 
     def _spawn(self, command, env, log):
         with open(self.run / log, 'w') as out: self.procs.append(subprocess.Popen(command, env=env, stdout=out, stderr=subprocess.STDOUT))

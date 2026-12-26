@@ -8,9 +8,10 @@ framegen's shaders while the game runs), then with the cache that run left. Chec
   framegen's own statistics (the shell's log, 10 s of pictures): no picture interval over INTERVAL_MS, the wanted pictures a second (its count of late
   pictures is only printed: at 60 fps x2 it counts pictures done just after the callback that still make their refresh)
   the cases reset-*: the filter's GL context loses everything after a few seconds, as after a GPU reset (injected, no real one): the shell notices, and all the rest holds
-  the screen (KWin's ScreenShot2, taken after the statistics: a capture costs GPU time): the pattern as one sharp picture, not blank, torn or two frames
+  the screen (KWin's ScreenShot2, elsewhere grim, taken after the statistics: a capture costs GPU time): the pattern as one sharp picture, not blank, torn or two frames
   blended; the HUD block still; the picture at most AGE_MS old; the pictures go forward, and with framegen on a game slower than the display some lie between two of its frames
   BUILD=<meson build dir> (default b) framegen-window.py [-v] [case ...]      -v: the shell's log of every case
+APKLAYER_TEST_COMPOSITOR=sway|labwc|cage|mutter: under that one (tests/lib/compositors.py).
 Needs kwin_wayland, qdbus6, dbus-daemon, python3-gi and a GPU of the host. Timing: do not run it beside another load; the case
 "off" (no framegen) is the control: when it fails, the PC was too busy and the other cases' times say nothing."""
 import os
@@ -24,8 +25,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests/lib'))
+import compositors  # noqa: E402
 import headless  # noqa: E402
-if not shutil.which('kwin_wayland'): sys.exit('SKIP kwin_wayland is not installed')
+if compositors.NAME == 'kwin' and not shutil.which('kwin_wayland'): sys.exit('SKIP kwin_wayland is not installed')
 try: from gi.repository import Gio, GLib  # noqa: E402
 except ImportError: sys.exit('SKIP python3-gi is not installed')
 BUILD = Path(os.environ.get('BUILD', ROOT / 'b')).resolve()
@@ -68,11 +70,18 @@ def cell(x, y):
 class Screen:
     """Captures of the session's output (KWin's ScreenShot2): raw pixels, no image library."""
     def __init__(self, session):
+        self.session = session
+        if compositors.NAME != 'kwin': return
         flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
         self.bus = Gio.DBusConnection.new_for_address_sync(session.env['DBUS_SESSION_BUS_ADDRESS'], flags, None, None)
 
     def capture(self):
         """(time, pixel(x, y) -> (r, g, b)); the time is the middle of the call that captures."""
+        if compositors.NAME != 'kwin':
+            t0 = time.monotonic()
+            w, h, rgb = compositors.capture(self.session)
+            if (w, h) != (W, H): raise SystemExit('FAIL a capture of %dx%d' % (w, h))
+            return (t0 + time.monotonic()) / 2, lambda x, y: tuple(rgb[(y * w + x) * 3:(y * w + x) * 3 + 3])
         r, w = os.pipe()
         fds = Gio.UnixFDList.new()
         fds.append(w)
@@ -169,7 +178,8 @@ def run(name, filt, fg, fps, size, cache):
                 pictures, late, avg, sd, worst = float(m[2]), int(m[3]), *(float(m[i]) for i in (4, 5, 6))
                 case(name + ' interval', worst <= INTERVAL_MS, 'between new pictures avg %.2f ms, sd %.2f, worst %.0f (at most %d), %d not finished at the callback' % (avg, sd, worst, INTERVAL_MS, late))
                 case(name + ' pictures', pictures >= min(HZ, fps * fg) * 0.9, '%.1f a second' % pictures)
-        look(name, Screen(session), client_log, size, fg and fps < HZ)  # at the display's own rate there is one picture a refresh, at one phase: it may be the app's frames'
+        if compositors.NAME == 'mutter': print('     %s: no captures under Mutter, the screen is not checked' % name)
+        else: look(name, Screen(session), client_log, size, fg and fps < HZ)  # at the display's own rate there is one picture a refresh, at one phase: it may be the app's frames'
         case(name + ' shell', session.shell.poll() is None, 'lives')
     finally:
         if client and client.poll() is None: client.terminate(); client.wait(5)
