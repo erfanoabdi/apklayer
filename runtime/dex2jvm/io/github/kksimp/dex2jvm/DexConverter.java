@@ -456,7 +456,14 @@ public final class DexConverter {
             ClassFileWriter.FieldWriter fw =
                 cw.addField(fieldAccessFlags(cls, f, superIfaces), f.name(), f.type());
             DexFile.Value v = f.staticValue();
-            if (v != null && f.isStatic()) applyConstantValue(fw, v, f.type());
+            if (v != null && f.isStatic()) {
+                if ("Ljava/lang/Class;".equals(f.type()) && v.tag() == DexFile.VALUE_TYPE) {
+                    String literal = v.asTypeDescriptor();
+                    if (literal != null) cw.staticClassValues.add(new String[]{f.name(), literal});
+                } else {
+                    applyConstantValue(fw, v, f.type());
+                }
+            }
             applyMemberAnnotations(cw, fw, f.annotations());
         }
 
@@ -509,6 +516,21 @@ public final class DexConverter {
             // table alive for as long as the class is reachable -- which, on the
             // bulk path, is the whole session. See DexMethod.releaseCode.
             m.releaseCode();
+        }
+
+        // A DEX static_value of VALUE_TYPE is runtime state for a Class field:
+        // the JVM has no ConstantValue for it and R8 leaves it out of <clinit>.
+        // Materialise it at class initialization; classes with a real <clinit>
+        // get the stores at the top of that method in Translator.emitPrologue.
+        if (!cw.staticClassValues.isEmpty() && !cw.hasMethod("<clinit>", "()V")) {
+            ClassFileWriter.MethodWriter init = cw.addMethod(ClassFileWriter.ACC_STATIC, "<clinit>", "()V");
+            CodeWriter out = init.newCode();
+            for (String[] literal : cw.staticClassValues) {
+                Translator.emitClassLiteral(out, literal[1]);
+                out.fieldOp(CodeWriter.PUTSTATIC, cls.name(), literal[0], "Ljava/lang/Class;");
+            }
+            out.op(CodeWriter.RETURN);
+            init.setCode(out);
         }
 
         // A split or outlined <clinit> / <init> writes the class's own finals
