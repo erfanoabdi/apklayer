@@ -1,5 +1,5 @@
 """run.py <sharpen-test> [-e default|zfg|light|full] [-s scene,..] [-g background,..] [-t 0.5] [--seed N] [-k picture dir] [-v]: generated pictures of small moving
-things (scenes.py: damage numbers, plates, markers, a bar, lists, posts, swords, wires, shots, a dialogue, a large menu, also in fast motion) over real footage, against the exact picture between. Per scene
+things (scenes.py: damage numbers, plates, markers, a bar, lists, posts, swords, blades, wires, shots, a dialogue, a large menu, also in fast motion) over real footage, against the exact picture between. Per scene
 round the objects: mae, bad (% of pixels over 24 levels), double (% of a second copy), gone (% missing); a dialogue or menu: torn (% of its smaller part); -v: also each one, and the error of the newer frame shown whole. Lower is better."""
 import sys, os, subprocess, numpy as np, argparse, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
