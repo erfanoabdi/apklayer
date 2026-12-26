@@ -62,3 +62,4 @@ x86_64 webview: com.android.webview 156.0.8078.47, sha256 a98312a1427ca5c029e300
 
 2026-12-26: libberberis_arm64 x86_64 and x86_64_v3 with binary_translation_lite 0429 (lite mem-elim: a load pair over its own base)
 2026-12-26: arm64 libapklayer_codec2 with the output crop rect (the 2026-12-15 build, never staged)
+2026-12-26: x86_64 and x86_64_v3 libapklayer_codec2 (output crop rect), libsfplugin_ccodec (frameworks/av 0007), libcodec2_client (0008)
