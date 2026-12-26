@@ -43,7 +43,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - GPU reset, hang or lost device: noticing and recovery never seen with a real one.
 - AMD integrated, full GPU: frame generation in an app is old and makes no pictures in between; `APKLAYER_FRAME_PACE=1` does not help there (SurfaceFlinger's copy waits behind the game); a full load can reset the compute ring.
 - GLES apps without ANGLE (AMD, Intel): a game that fills the GPU kept its window empty; fixed, to be run on Intel and arm64.
-- cage: our title bar is off the screen, with a black strip below (not in fullscreen).
+- cage: it ignores window geometry, so our title bar is off the screen (workaround: fullscreen).
 - Video with ANGLE on NVIDIA: fixed, to be run on arm64.
 - arm32 on x86_64: gamepads, large video.
 - Clipboard: no paste in manager on Lomiri; UT copies HTML/images as text.
