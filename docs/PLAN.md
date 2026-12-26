@@ -36,13 +36,17 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Bilibili: MediaFormat crash (needs a real key).
 - Godot 4 game crashes compiling shaders (x86_64).
 - Scoped storage: old links in the app's own data.
-- Frame generation: about 6 ms of latency at 60 Hz on top of the one frame it holds (13 ms on a shared GPU).
+- Frame generation: about 3 ms of latency at 60 Hz on top of the one frame it holds (12 ms on a shared GPU).
 - Frame generation: with an empty shader cache, a window that opens within about 3 s of its app's launch is unfiltered at first.
 - Frame generation: fast-turning swords, thin and small things still double or vanish at times; a closing dialogue or menu can tear.
-- Frame generation: behind a game that fills the GPU in one submission a frame, no in-between pictures.
-- Frame generation: on a full GPU a 144 or 180 Hz display can get only 60 pictures/s (check with a real game), 3 to 4 % less right.
+- Frame generation: behind a game that fills the GPU in one submission a frame, no in-between pictures on NVIDIA (fullscreen without compositing not tried).
+- Frame generation: a game of about 40 fps that fills the GPU in one submission a frame on 60 Hz often stays about 100 ms old.
+- Frame generation: on a full GPU a 144 or 180 Hz display misses part of its pictures behind a slow or Vulkan game (check with a real game).
 - Frame generation on integrated GPUs: a translucent HUD still smears in part; cost not measured on one.
-- GPU reset: not noticed on NVIDIA; recovery never seen with a real reset.
+- GPU reset, hang or lost device: noticing and recovery never seen with a real one.
+- AMD integrated: frame generation behind a full GPU is old and uneven (try `APKLAYER_FRAMEGEN_NEWEST=2`); a full load can reset the compute ring.
+- cage: our title bar is off the screen, with a black strip below (not in fullscreen).
+- Video with ANGLE on NVIDIA: fixed in source, vulkan.apklayer's prebuilts to update; arm64 not run.
 - arm32 on x86_64: gamepads, large video.
 - Desktop: Android keyboard shows no window (only its text works; service processes cannot own windows yet).
 - Clipboard: no paste in manager on Lomiri; UT copies HTML/images as text.
