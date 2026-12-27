@@ -22,6 +22,10 @@
 #include "sharpen_int.h"
 #include "sharpen_stand.h"
 
+#ifndef SYS_close_range
+#define SYS_close_range 436  /* old headers (Sailfish); a kernel without it answers ENOSYS */
+#endif
+
 enum { STAND_IMPORT, STAND_FORGET, STAND_READY, STAND_DRAW, STAND_RELEASE };
 struct ask { int op, buf, w, h, n; uint32_t fourcc, stride[4], offset[4]; uint64_t mod; float sharp; };  /* buf: STAND_RELEASE's slot; w, h: also the output's size */
 struct stand { int fd; pid_t pid; };
