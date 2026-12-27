@@ -2,6 +2,10 @@
 - Bamboo Launcher (arm64 only) on x86_64: "Invalid JVM launch configuration", game exit 1. Its game process enters its directory on /storage first; the translator runs that as `syscall(SYS_chdir)`, whose path the preload's `syscall()` did not map (paths_preload.c; truncate and statfs were). `path-layer` tests it (fails without the fix).
 - With it Minecraft 1.20.4's own Java 17 starts, then ends within a second on x86_64, differently per run: "Field too big for insn" (assembler_aarch64.hpp:248), a jump to an untranslated guest address, or no message. Not explained; not run on arm64.
 
+## 2026-12-27: Droidian audio (WhatsApp calls)
+- The phone's PulseAudio segfaults on start (at boot and on restart; its own, not diagnosed), and apklayer picked PipeWire, which runs there without any audio output: the first write timed out and the HAL stream stayed in ERROR (13,000 rejected bursts).
+- The PipeWire backend probes 20 only with an `Audio/Sink`, else 5 (below PulseAudio); a write timeout is `-EAGAIN`, not fatal. `tests/hals/audio-probe.sh` on UTM: 20 / 5. Not heard on a phone.
+
 ## 2026-12-27: Droidian checks: caller's window, WhatsApp install, first touch
 Volla Quintus, 0.5.27.10, a separate instance and data home; input from a uinput touch screen.
 - Back on a screen hello.actcaller opened in hello.acttarget: the target is destroyed and the caller's window is in front.

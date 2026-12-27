@@ -12,6 +12,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - A background start (boot receiver, job) at the moment an app's window starts gives the app a second main process.
 
 ## Droidian
+- WhatsApp calls: not checked with a working sound server (this phone's PulseAudio segfaults).
 - Vendor codec service can deadlock and needs a reboot.
 - `APKLAYER_AOT=off` crashed in libjvm once; not reproduced since.
 - First response to a touch is about 85 ms (UBports 31 ms).

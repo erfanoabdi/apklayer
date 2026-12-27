@@ -92,6 +92,43 @@ static void format_changed(void *opaque, uint32_t id, const struct spa_pod *para
 static const struct pw_stream_events events = {
     PW_VERSION_STREAM_EVENTS, .state_changed = state_changed, .process = process, .drained = drained, .param_changed = format_changed,
 };
+struct sinks { struct pw_thread_loop *loop; int found, done; };
+static void global(void *opaque, uint32_t id, uint32_t permissions, const char *type, uint32_t version, const struct spa_dict *props) {
+    const char *kind = props ? spa_dict_lookup(props, PW_KEY_MEDIA_CLASS) : NULL;
+    if (kind && (!strcmp(kind, "Audio/Sink") || !strcmp(kind, "Audio/Duplex"))) ((struct sinks *)opaque)->found = 1;
+}
+static void synced(void *opaque, uint32_t id, int seq) {
+    struct sinks *s = opaque;
+    if (id == PW_ID_CORE) { s->done = 1; pw_thread_loop_signal(s->loop, false); }
+}
+static const struct pw_registry_events registry_events = { PW_VERSION_REGISTRY_EVENTS, .global = global };
+static const struct pw_core_events core_events = { PW_VERSION_CORE_EVENTS, .done = synced };
+/* Is there an audio output? A daemon without one (Droidian: PipeWire is there for the camera, PulseAudio has the sound) takes streams and never plays them. */
+int apklayer_pipewire_has_sink(void) {
+    pthread_once(&initialized, initialize);
+    struct sinks s = { pw_thread_loop_new("apklayer-probe", NULL), 0, 0 };
+    if (!s.loop) return 0;
+    struct pw_context *context = pw_context_new(pw_thread_loop_get_loop(s.loop), NULL, 0);
+    struct pw_core *core = NULL;
+    struct spa_hook core_hook, registry_hook;
+    if (context && pw_thread_loop_start(s.loop) >= 0) {
+        pw_thread_loop_lock(s.loop);
+        if ((core = pw_context_connect(context, NULL, 0))) {
+            struct pw_registry *registry = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
+            pw_registry_add_listener(registry, &registry_hook, &registry_events, &s);
+            pw_core_add_listener(core, &core_hook, &core_events, &s);
+            pw_core_sync(core, PW_ID_CORE, 0);
+            while (!s.done && !pw_thread_loop_timed_wait(s.loop, 2)) {}
+            pw_proxy_destroy((struct pw_proxy *)registry);
+            pw_core_disconnect(core);
+        }
+        pw_thread_loop_unlock(s.loop);
+        pw_thread_loop_stop(s.loop);
+    }
+    if (context) pw_context_destroy(context);
+    pw_thread_loop_destroy(s.loop);
+    return s.found;
+}
 static int wait_event(struct apklayer_audio *audio, const struct timespec *end) {
     if (audio->state == PW_STREAM_STATE_ERROR || audio->state == PW_STREAM_STATE_UNCONNECTED) return -EPIPE;
     return pw_thread_loop_timed_wait_full(audio->loop, end);
@@ -173,6 +210,7 @@ ssize_t apklayer_audio_write(struct apklayer_audio *audio, const void *pcm, size
         done += bytes / audio->stride; audio->written += bytes / audio->stride; audio->drained = false;
     }
     pw_thread_loop_unlock(audio->loop);
+    if (status == -ETIMEDOUT) status = -EAGAIN;  // a stalled graph (a frozen daemon): the HAL keeps the stream and writes again; an error is for good
     return done ? (ssize_t)done : status;
 }
 /* PipeWire stream.h documents queued + resampler buffered + extrapolated device
