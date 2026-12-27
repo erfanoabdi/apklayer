@@ -496,8 +496,8 @@ long syscall(long nr, ...)
              ;
     int two = nr == SYS_renameat || nr == SYS_renameat2 || nr == SYS_linkat;  /* (fd, path, fd, path, ...) */
     /* the other spellings (a translated Gecko's profile lock is symlinkat(target, fd, "<profile>/lock"), ENOENT on a host without /data/data): the
-     * link's own path is argument 3, its target text is the caller's; truncate and statfs take the path first */
-    int link = nr == SYS_symlinkat, first = nr == SYS_truncate || nr == SYS_statfs;
+     * link's own path is argument 3, its target text is the caller's; truncate, statfs and chdir take the path first */
+    int link = nr == SYS_symlinkat, first = nr == SYS_truncate || nr == SYS_statfs || nr == SYS_chdir;
     const char *path = at ? (const char *)a[1] : link ? (const char *)a[2] : first ? (const char *)a[0] : NULL, *path2 = two ? (const char *)a[3] : NULL;
     if (at) PROC_GONE((int)a[0], path);
     if (link) { apklayer_note_symlink((int)a[1] == AT_FDCWD ? path : NULL); PROC_GONE((int)a[1], path); a[0] = (long)apklayer_link_target((const char *)a[0]); }
