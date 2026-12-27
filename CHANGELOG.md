@@ -1,6 +1,6 @@
 ## 2026-12-27: Minecraft in Pojav Glow-Worm on Fedora: Java ends at startup
 - Poco Pad X1 (Fedora 46): the game process ends about 5 s after Play. `/etc/fedora-release` was visible to apps (the hidden list had only Debian and Ubuntu names), so Java 17's font setup reads it with a Scanner, which needs the system class loader while that is still being made.
-- The Fedora, Red Hat, CentOS, SUSE, Arch and Alpine release files are hidden too. On x86_64 with a stand-in `/etc/fedora-release`, 1.20.4: the same exception and end without the filter, up to "Sound engine started" with it (MobileGlues). Not run on the tablet.
+- The Fedora, Red Hat, CentOS, SUSE, Arch and Alpine release files are hidden too. On x86_64 with a stand-in `/etc/fedora-release`, 1.20.4: the same exception and end without the filter, up to "Sound engine started" with it (MobileGlues). On the tablet with package 0.5.28.2: title screen with its VirGL renderer, about 27 fps. No world opened.
 
 ## 2026-12-27: Bamboo Launcher: chdir of translated ARM code
 - Bamboo Launcher (arm64 only) on x86_64: "Invalid JVM launch configuration", game exit 1. Its game process enters its directory on /storage first; the translator runs that as `syscall(SYS_chdir)`, whose path the preload's `syscall()` did not map (paths_preload.c; truncate and statfs were). `path-layer` tests it (fails without the fix).
