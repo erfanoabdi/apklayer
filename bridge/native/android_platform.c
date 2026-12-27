@@ -3,6 +3,7 @@
  * finds symbols nothing else defines (dlsym on the global scope). Almost all are stubs: a desktop has no
  * property service, no linker namespaces, no malloc debugging.  Names and signatures follow bionic's headers. */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -66,14 +67,16 @@ bool android_init_anonymous_namespace(const char *a, const char *b) { (void)a; (
 bool android_dlwarning(void *obj, void (*cb)(void *, const char *)) { (void)obj; (void)cb; return false; }
 /* The linker's private API (ld-android.so, reached through libdl.so/libdl_android.so on a device): Pojav/FCL's androidnsbypass dlsyms
  * __loader_* from libdl.so and ld-android.so (bionic_translation.cfg maps both names to its libdl). bionic_dlsym answers any handle with a
- * global "bionic_<name>" first, so these are found there. The caller address only picks a namespace, which the shim linker has not; a
- * namespace is a dummy that must not be NULL (androidnsbypass exits without one), dlopen in it is a plain dlopen. */
-extern void *bionic_dlopen(const char *filename, int flag);
+ * global "bionic_<name>" first, so these are found there. The caller address picks the namespace: androidnsbypass passes dlsym's to open
+ * ld-android.so, which the app's own namespace refuses, so it goes to the linker's own __loader_dlopen (bionic_translation's libdl exports it
+ * under a hidden version). A namespace is a dummy that must not be NULL (androidnsbypass exits without one), dlopen in it is a plain dlopen. */
+static void *loader_dlopen(const char *f, int flags, const void *caller)
+{ return ((void *(*)(const char *, int, const void *))dlvsym(RTLD_DEFAULT, "__loader_dlopen", "APKLAYER_LIBDL"))(f, flags, caller); }
 extern void *bionic_dlsym(void *handle, const char *symbol);
 extern int bionic_dlclose(void *handle);
 static char apklayer_namespace;
-void *bionic___loader_dlopen(const char *f, int flags, const void *caller) { (void)caller; return bionic_dlopen(f, flags); }
-void *bionic___loader_android_dlopen_ext(const char *f, int flags, const void *info, const void *caller) { (void)info; (void)caller; return bionic_dlopen(f, flags); }
+void *bionic___loader_dlopen(const char *f, int flags, const void *caller) { return loader_dlopen(f, flags, caller); }
+void *bionic___loader_android_dlopen_ext(const char *f, int flags, const void *info, const void *caller) { (void)info; return loader_dlopen(f, flags, caller); }
 int bionic___loader_dlclose(void *h) { return bionic_dlclose(h); }
 void *bionic___loader_dlsym(void *h, const char *s, const void *caller) { (void)caller; return bionic_dlsym(h, s); }
 void *bionic___loader_android_create_namespace(const char *a, const char *b, const char *c, uint64_t d, const char *e, void *f, const void *caller)

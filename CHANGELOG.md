@@ -1,3 +1,7 @@
+## 2026-12-27: Bamboo Launcher: chdir of translated ARM code
+- Bamboo Launcher (arm64 only) on x86_64: "Invalid JVM launch configuration", game exit 1. Its game process enters its directory on /storage first; the translator runs that as `syscall(SYS_chdir)`, whose path the preload's `syscall()` did not map (paths_preload.c; truncate and statfs were). `path-layer` tests it (fails without the fix).
+- With it Minecraft 1.20.4's own Java 17 starts, then ends within a second on x86_64, differently per run: "Field too big for insn" (assembler_aarch64.hpp:248), a jump to an untranslated guest address, or no message. Not explained; not run on arm64.
+
 ## 2026-12-27: Droidian checks: caller's window, WhatsApp install, first touch
 Volla Quintus, 0.5.27.10, a separate instance and data home; input from a uinput touch screen.
 - Back on a screen hello.actcaller opened in hello.acttarget: the target is destroyed and the caller's window is in front.
@@ -19,6 +23,22 @@ mobile-power-saver (on logind's idle hint, some 30 s after the screen goes off) 
 
 ## 2026-12-27: server frameworks/av back to clean
 - Reversed apklayer's av 0001-0009 in `~/los24/frameworks/av` (re-applied for the codec builds; the owner had them stashed for a haydn ROM). `git status` clean, both stashes untouched. `binary_translation` and `native_bridge_support` still carry their patches (reversing would delete files). Apply `patches/aosp/frameworks/av` again before the next build of those libraries.
+
+## 2026-12-26: MJLauncher's clean install and Minecraft in it; Fold Craft Launcher's crash
+- MJLauncher (owner: its Java does not unpack on a clean install): `<application android:process=":launcher">`, but its service got a second process, whose Application unpacked the JRE into the same directory at the same time. Services follow HostProcessName.of now, as activities did: the application's process is the main one.
+- Then Minecraft 1.12.2 missed java.awt.Font.initIDs: RTLD_NOLOAD loaded the app's stub libawt_headless.so (bionic_translation 0103).
+- Fold Craft Launcher 1.3.5.4 crashed at a game's start: androidnsbypass opens ld-android.so through `__loader_dlopen` with a system caller, which was dropped, and the app's namespace refused the name. The caller is passed on (bridge/native/android_platform.c).
+- Then its Java could not open a jar in app_runtime: realpath's answer was moved over itself with memcpy (paths.c own_data_spelling; "aparruntime"), depending on the path's length. memmove; own-data-spelling checks 200 lengths and failed before.
+- startService on the main thread returns before the service's onCreate, as Android's (Services.java). Delivered inline, Pojav's Play crashed once ProgressService ran in the launcher's own process (ConcurrentModificationException). A stop made after a queued start runs after it.
+- New group `appprocess`; `services` (12 phases) and `appprocess` passed on the owner's PC (Android SDK of the ANGLE checkout), native suite 96 passed, 3 skipped.
+- RTX 5060 Ti, ANGLE off: MJLauncher unpacked whole on each clean start tried (115 files) and showed Minecraft 1.12.2's world list; Fold Craft (MobileGlues) 1.12.2's main menu; Pojav (Krypton) shows the main menu of 1.20.4 and 1.12.2. Not run: playing in a world, arm64, AMD, Intel, the sandbox.
+
+## 2026-12-26: Minecraft in Pojav Glow·Worm; ANGLE off by default on NVIDIA
+- 1.20.4 crashed in GL_GetString of the ANGLE that Pojav bundles: it keeps its context at fs:0x18 (Android's OpenGL TLS slot), glibc's own bytes. The accesses are moved when a GL library is linked (bionic_translation 0099).
+- 1.12.2 ended at once: its Java 8 did not find JVM_FindClassFromBootLoader in its own libjvm, a name hidden from apps (0100). Then "Unable to fit": Krypton Wrapper's glXGetProcAddress, dlsym(RTLD_DEFAULT), got the system's libGLESv2 (0101). Then SIGSEGV in SPIRV-Cross: nl_langinfo has other numbers in bionic (0102).
+- `gles-angle` auto is native GLES on NVIDIA too (owner). With it on, MobileGlues stays black (the system's and Pojav's ANGLE have the same names; not looked into further).
+- RTX 5060 Ti, ANGLE off, runtime 0.5.26's libraries, offline account: 1.20.4 with MobileGlues and with Krypton Wrapper, 1.12.2 with Krypton Wrapper reach their menus and draw; a world of 1.12.2 was played with ANGLE on. MobileGlues does not support 1.17 and below (white). Not run: arm64, AMD, Intel, the sandbox.
+- New native tests `gl-tls-slot`, `langinfo`.
 
 ## 2026-12-26: Droidian: a still page stayed blank
 A WAYLAND_DEBUG shell during blank starts of hello.wvprobe: the last buffer was committed about 0.1 s after "page finished" with full damage, the frame callback answered, and the screen still showed the previous picture 10 s later; a later grim showed the page with no new commit. So phoc (hwcomposer, android_wlegl) had the frame and did not show it. The shell now commits a gralloc window's last frame once more after 100 ms without a new one. Volla Quintus: blank in 4 of 7 starts before, 0 of 6 with the new shell (grim).

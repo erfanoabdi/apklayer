@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apklayer <apklayer@localhost>
+Date: Sat, 26 Dec 2026 00:00:00 +0000
+Subject: [PATCH] apklayer: bionic's nl_langinfo
+
+bionic numbers the nl_item values differently from glibc: SPIRV-Cross (bundled in Pojav Glow-Worm's Krypton Wrapper) asked for RADIXCHAR and crashed on what glibc returned.
+
+apklayer patch: see docs/PATCHES.md.
+---
+diff --git a/libc/libc-langinfo.c b/libc/libc-langinfo.c
+new file mode 100644
+index 0000000..56734bb
+--- /dev/null
++++ b/libc/libc-langinfo.c
+@@ -0,0 +1,24 @@
++/* apklayer patch: bionic's nl_langinfo (bionic/libc/bionic/langinfo.cpp). Its nl_item numbers are its own (RADIXCHAR is 51, glibc's 0x10000), so an
++ * app's call got a glibc value of another category, not even a pointer; and Android's answers are the C locale's whatever the language is. */
++#include <stddef.h>
++
++static const char *const bionic_langinfo[] = {
++	"", "UTF-8", "%F %T %z", "%F", "%T", "%I:%M:%S %p", "AM", "PM",
++	"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", /* DAY_1 8 */
++	"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", /* ABDAY_1 15 */
++	"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December", /* MON_1 22 */
++	"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", /* ABMON_1 34 */
++	"", "", "", "", "", /* ERA 46, ERA_D_FMT, ERA_D_T_FMT, ERA_T_FMT, ALT_DIGITS */
++	".", "", "^[yY]", "^[nN]", "", /* RADIXCHAR 51, THOUSEP, YESEXPR, NOEXPR, CRNCYSTR */
++};
++
++char *bionic_nl_langinfo(int item)
++{
++	return (char *)(item >= 0 && (size_t)item < sizeof(bionic_langinfo) / sizeof(*bionic_langinfo) ? bionic_langinfo[item] : "");
++}
++
++char *bionic_nl_langinfo_l(int item, void *locale)
++{
++	(void)locale;
++	return bionic_nl_langinfo(item);
++}
+diff --git a/meson.build b/meson.build
+index f9ae28d..1563385 100644
+--- a/meson.build
++++ b/meson.build
+@@ -120,6 +120,7 @@ c_bio = shared_library('c_bio',
+ 		'libc/libc-math.c',
+ 		'libc/libc-misc.c',
+ 		'libc/libc-funopen.c',
++		'libc/libc-langinfo.c', # apklayer patch
+ 		'libc/libc-environment.cpp', # apklayer: isolated app environment
+ 		'libc/libc-exec.cpp', # apklayer: inherited guest environment and PATH
+ 		'libc/libc-spawn.cpp', # apklayer: guest system, popen and posix_spawn

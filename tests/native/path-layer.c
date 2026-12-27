@@ -49,6 +49,11 @@ int main(int argc, char **argv) {
     assert(syscall(SYS_symlinkat, "127.0.0.1:+1", AT_FDCWD, "/storage/t/lock") == 0);
     assert(readlinkat(AT_FDCWD, in("t/lock"), buf, sizeof buf) == 12 && !memcmp(buf, "127.0.0.1:+1", 12));
     assert(syscall(SYS_truncate, "/storage/t/b", 0) == 0 && unlink("/storage/t/lock") == 0);
+    {   /* the guest's chdir too (Bamboo Launcher's game process enters its game directory on /storage before it starts Java) */
+        char *was = getcwd(NULL, 0);
+        assert(syscall(SYS_chdir, "/storage/t") == 0 && access("b", F_OK) == 0 && syscall(SYS_chdir, was) == 0);
+        free(was);
+    }
     assert(fchownat(AT_FDCWD, "/storage/t/b", getuid(), getgid(), 0) == 0);
     {   /* a descriptor-relative stat (glibc's fstat is fstatat(fd, "", AT_EMPTY_PATH)): the /proc filter asks whether fd is /proc with a raw
          * syscall that reaches the preload's syscall() again; it recursed until the stack ran out (systemd-run under the preload, 2026-11-13) */

@@ -9,6 +9,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Hardware only through Android's own interfaces.
 - Replace a mapped library with a temp file and `mv`, never `cp`.
 - No cached app processes. Always-on only for push.
+- A background start (boot receiver, job) at the moment an app's window starts gives the app a second main process.
 
 ## Droidian
 - Vendor codec service can deadlock and needs a reboot.
@@ -27,6 +28,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Video encoding is software only (needs an Android-side build; the server is in the owner's use).
 - AIDA64 aborts at render scale 200 (NVIDIA PC).
 - Minecraft: crashes in PairIP check.
+- Bamboo Launcher on x86_64: Minecraft's own ARM Java crashes in the translator as it starts; arm64 not run.
 - Bilibili: MediaFormat crash (needs a real key).
 - Scoped storage: a later run follows a link to `Android/data` itself made in the app's own data.
 - Frame generation: about 3 ms of latency at 60 Hz on top of the one frame it holds (12 ms on a shared GPU).

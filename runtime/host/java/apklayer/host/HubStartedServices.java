@@ -61,9 +61,8 @@ final class HubStartedServices {
      *  the process's name as a bind keys it (HubServices.ownProcess: services sharing an android:process share it), an isolatedProcess one by the
      *  service; the package's process would refuse it. */
     static String processKey(ServiceInfo info) {
-        String process = info.processName != null ? info.processName : info.packageName;
         if ((info.flags & ServiceInfo.FLAG_ISOLATED_PROCESS) != 0) return HubDirectory.key(info.packageName, info.name);
-        return HubDirectory.key(info.packageName, process.equals(info.packageName) ? null : process);
+        return HubDirectory.key(info.packageName, HostProcessName.of(info));
     }
 
     private ComponentName deliver(HubDirectory.Peer target, Intent explicit, Intent delivered) {

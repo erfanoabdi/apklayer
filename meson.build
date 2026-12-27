@@ -191,7 +191,7 @@ if not arm32_only and host_machine.cpu_family() == 'x86_64'
   endforeach
 endif
 # aarch64 hosts: the Linux ANGLE (the compositor and buffer transfers under ANGLE on Vulkan), from runtime/angle/aarch64/host if built here, else from the
-# prebuilts branch (arm64/angle/host); without it `gles-angle` auto stays on native GLES
+# prebuilts branch (arm64/angle/host); `gles-angle=on` needs it
 if not arm32_only and host_machine.cpu_family() == 'aarch64'
   angle_host = ''
   foreach d : ['runtime/angle/aarch64/host', prebuilts != '' ? prebuilts / 'arm64/angle/host' : '']

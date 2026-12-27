@@ -895,6 +895,11 @@ run = ["python3 -u tests/vm/progressbar.py"]
 apps = ["hello-input"]
 run = ["python3 -u tests/vm/fkeys.py"]
 
+[appprocess]
+# <application android:process> names the main process: activity and services share it (HostProcessName.of)
+apps = ["hello-appprocess"]
+run = ["tests/vm/appprocess.sh"]
+
 [earlystorage]
 # the shared storage's directory and state in Application.attachBaseContext, "unknown" for a path on no volume
 apps = ["hello-earlystorage"]

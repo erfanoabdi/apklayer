@@ -1,0 +1,13 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="hello.appprocess">
+  <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="34"/>
+  <!-- the whole app in a named process, as MJLauncher: its main process -->
+  <application android:label="appprocess" android:name=".App" android:process=":launcher">
+    <activity android:name=".Main" android:exported="true">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+    <service android:name=".Started"/>
+    <service android:name=".Brief"/>
+    <service android:name=".Bound"/>
+    <service android:name=".Other" android:process=":other"/>
+  </application>
+</manifest>

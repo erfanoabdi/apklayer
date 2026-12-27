@@ -56,8 +56,6 @@ public final class Services {
     private static int startId;
     /** ServiceController.create (and destroy) idles the main looper: a bind queued behind the one that creates a service would run inside it and create the service again. */
     private static boolean creating;
-    /** An onStartCommand runs (main thread). */
-    private static boolean delivering;
     private static final java.util.ArrayDeque<Runnable> DEFERRED = new java.util.ArrayDeque<>();
     /**
      * Application.onCreate has returned (ShadowHostInstrumentation). Before that a start waits in BEFORE_APPLICATION, as Android creates services only
@@ -197,7 +195,7 @@ public final class Services {
     static final java.util.concurrent.atomic.AtomicInteger HUB_CALLS = new java.util.concurrent.atomic.AtomicInteger();
 
     /** No service runs in this process and none is being created. */
-    static boolean none() { return RUNNING.isEmpty() && !creating; }
+    static boolean none() { return RUNNING.isEmpty() && QUEUED.isEmpty() && !creating; }
 
     /**
      * A component host with no service left ends (main thread); not while a job it planned to run at once has yet to start (WorkManager schedules a
@@ -206,7 +204,7 @@ public final class Services {
      * schedules its job from another thread.
      */
     static void exitIfIdle() {
-        if (!Boolean.getBoolean("apklayer.componenthost") || !RUNNING.isEmpty() || creating || ending) return;
+        if (!Boolean.getBoolean("apklayer.componenthost") || !none() || ending) return;
         // a client handed a callback binder to a service of this process: its answer may come after the last service is gone (microG's LicensingService
         // answers a game's checkLicense seconds later from a worker thread); Android keeps the process until memory runs short, not for seconds
         long callbackLeft = ShadowHostRealBinder.CALLBACK_HELD_MS - (System.nanoTime() - ShadowHostRealBinder.LAST_CALLBACK) / 1_000_000;
@@ -217,7 +215,7 @@ public final class Services {
         if (!HostJobs.scheduled) { exit(); return; }
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
             // a service came meanwhile, or a client's call runs (a provider's): the next service end or the idle rule decides
-            if (!RUNNING.isEmpty() || creating || ShadowHostRealBinder.IN_FLIGHT.get() > 0) return;
+            if (!none() || ShadowHostRealBinder.IN_FLIGHT.get() > 0) return;
             if (HostJobs.due()) { System.out.println("[apklayer] last service of this process destroyed: a job is due, staying"); return; }
             exit();
         }, EXIT_GRACE_MS);
@@ -257,33 +255,28 @@ public final class Services {
     public static ComponentName startService(Context ctx, Intent intent) {
         ComponentName cn = resolve(ctx, intent);
         if (cn == null) return ctx.startService(intent);
-        if (Looper.myLooper() != Looper.getMainLooper() || delivering || !applicationReady) {
-            // Android's startService returns before onCreate runs: a caller that holds a lock the service's onCreate takes (WorkManager's
-            // Processor starting SystemForegroundService) would otherwise deadlock with the main thread. A start from inside onStartCommand
-            // is posted too: delivered inline, Play Integrity's start of itself recursed until StackOverflowError. One made before the
-            // Application exists waits for it (applicationReady).
-            Runnable start = () -> {
-                try { deliver(cn, intent, intent); }
-                catch (ClassNotFoundException e) { System.out.println("[apklayer] service class missing: " + cn); }
-            };
-            new Handler(Looper.getMainLooper()).post(() -> later(start));
-            return cn;
-        }
-        if (creating) {  // a start from inside a service's creation (its factory, its onCreate): later, as Android's startService returns at once
-            DEFERRED.add(() -> {
-                try { deliver(cn, intent, intent); }
-                catch (ClassNotFoundException e) { System.out.println("[apklayer] service class missing: " + cn); }
-            });
-            return cn;
-        }
-        return onMain(() -> {
-            try {
-                deliver(cn, intent, intent);
-                return cn;
-            } catch (ClassNotFoundException e) {
-                return null;
-            }
-        });
+        // Android's startService returns before onCreate runs, on the main thread too. Delivered inline, a caller that holds a lock the service's
+        // onCreate takes (WorkManager's Processor starting SystemForegroundService) deadlocked, Play Integrity's start of itself recursed until
+        // StackOverflowError, and Pojav's ProgressService added itself to the listener list its starter was going through
+        // (ConcurrentModificationException). One made before the Application exists waits for it (applicationReady).
+        QUEUED.merge(className(cn), 1, Integer::sum);
+        Runnable start = () -> {
+            QUEUED.computeIfPresent(className(cn), (c, n) -> n > 1 ? n - 1 : null);
+            try { deliver(cn, intent, intent); }
+            catch (ClassNotFoundException e) { System.out.println("[apklayer] service class missing: " + cn); }
+        };
+        new Handler(Looper.getMainLooper()).post(() -> later(start));
+        return cn;
+    }
+
+    /** startService calls not delivered yet, per class: a stop made after one runs after it. */
+    private static final Map<String, Integer> QUEUED = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Runs a stop (onDestroy) on the main thread, behind the class's queued starts. */
+    private static void stopOnMain(String service, Runnable stop) {
+        if (QUEUED.containsKey(service)) new Handler(Looper.getMainLooper()).post(() -> later(stop));
+        else if (Looper.myLooper() == Looper.getMainLooper()) stop.run();
+        else new Handler(Looper.getMainLooper()).post(stop);
     }
 
     /** Creates the service when needed and delivers one start command (this call's intent: the controller would resend the creation one); {start id, onStartCommand's result}. */
@@ -292,9 +285,7 @@ public final class Services {
         touched = System.nanoTime();
         r.started = true;
         r.lastStartId = ++startId;
-        boolean nested = delivering;
-        delivering = true;
-        try { r.startResult = r.service.onStartCommand(delivered, 0, r.lastStartId); } finally { delivering = nested; }
+        r.startResult = r.service.onStartCommand(delivered, 0, r.lastStartId);
         for (Runnable next; (next = DEFERRED.poll()) != null; ) next.run();  // binds that arrived while the service was being created
         return new int[] {r.lastStartId, r.startResult};
     }
@@ -321,14 +312,14 @@ public final class Services {
         // As ActivityManager: the answer now, onDestroy later on the main thread. A caller off the main thread never waits for it (it may hold a lock
         // that the service's onDestroy takes: Meet's background thread stopped a service whose onDestroy waited for that thread's lock).
         Running seen = RUNNING.get(className(cn));
-        boolean stops = seen != null && !seen.destroying && (id < 0 || id == seen.lastStartId);
+        boolean stops = seen != null && !seen.destroying && (id < 0 || id == seen.lastStartId && !QUEUED.containsKey(className(cn)));
         Runnable stop = () -> {
             Running r = RUNNING.get(className(cn));
             if (r == null || r.destroying || (id >= 0 && id != r.lastStartId)) return;
             r.started = false;
             if (r.connections == 0) destroy(className(cn), r);
         };
-        if (Looper.myLooper() == Looper.getMainLooper()) stop.run(); else new Handler(Looper.getMainLooper()).post(stop);
+        stopOnMain(className(cn), stop);
         return stops;
     }
 
@@ -339,14 +330,14 @@ public final class Services {
     public static boolean stopService(Context ctx, Intent intent) {
         ComponentName cn = resolve(ctx, intent);
         if (cn == null) return ctx.stopService(intent);
-        boolean running = RUNNING.get(className(cn)) != null;  // the answer now, the destroy on the main thread (stopSelf above says why)
+        boolean running = RUNNING.get(className(cn)) != null || QUEUED.containsKey(className(cn));  // the answer now, the destroy on the main thread (stopSelf above says why)
         Runnable stop = () -> {
             Running r = RUNNING.get(className(cn));
             if (r == null) return;
             r.started = false;
             if (r.connections == 0) destroy(className(cn), r);
         };
-        if (Looper.myLooper() == Looper.getMainLooper()) stop.run(); else new Handler(Looper.getMainLooper()).post(stop);
+        stopOnMain(className(cn), stop);
         return running;
     }
 

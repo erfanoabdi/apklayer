@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apklayer <apklayer@localhost>
+Date: Sat, 26 Dec 2026 00:00:00 +0000
+Subject: [PATCH] apklayer: a bundled GL implementation's TLS slot on x86_64
+
+An ANGLE bundled in an app keeps its current context in bionic's TLS_SLOT_OPENGL, which on x86_64 is glibc's multiple_threads and gscope_flag; the dynamic loader cut the pointer in half (Pojav Glow-Worm: SIGSEGV in GL_GetString). A library that defines glGetString gets the slot's accesses moved to a word glibc does not use.
+
+apklayer patch: see docs/PATCHES.md.
+---
+diff --git a/linker/gl_tls_slot.c b/linker/gl_tls_slot.c
+new file mode 100644
+index 0000000..004b0a0
+--- /dev/null
++++ b/linker/gl_tls_slot.c
+@@ -0,0 +1,33 @@
++/* apklayer patch: bionic's TLS_SLOT_OPENGL on an x86_64 glibc host. A GL implementation built for Android 10+ (an ANGLE bundled in an app) keeps
++ * its current context at fs:0x18. There glibc has multiple_threads and gscope_flag (fs:0x1c): the dynamic loader clears the flag, and with it the
++ * pointer's upper half. The accesses are inline (the thread pointer, then offset 0x18 in the next instruction), so their offset is changed when the
++ * library is linked: to fs:0x60, a word of tcbhead_t.__private_tm that glibc only reserves. */
++#include "gl_tls_slot.h"
++
++#define SLOT_OPENGL 0x18
++#define SLOT_HOST 0x60
++
++size_t apkenv_move_gl_tls_slot(unsigned char *text, size_t size)
++{
++	size_t moved = 0;
++	/* 9 bytes of `mov %fs:0x0,%reg`, then an access whose fourth byte is the offset */
++	for (size_t i = 0; i + 13 <= size; i++) {
++		unsigned char *p = text + i;
++		if (p[0] != 0x64 || (p[1] & 0xfb) != 0x48 || p[2] != 0x8b || (p[3] & 0xc7) != 0x04 || p[4] != 0x25 ||
++		    p[5] || p[6] || p[7] || p[8])
++			continue;
++		unsigned tp = (p[3] >> 3 & 7) | (p[1] & 4) << 1; /* the register that holds the thread pointer */
++		unsigned char rex = p[9], op = p[10], modrm = p[11];
++		if ((rex & 0xfa) != 0x48 || ((modrm & 7) | (rex & 1) << 3) != tp || p[12] != SLOT_OPENGL)
++			continue;
++		bool add = op == 0x83 && (modrm & 0xf8) == 0xc0; /* add $0x18,%reg */
++		bool mov = (op == 0x89 || op == 0x8b || (op == 0xc7 && !(modrm & 0x38))) && /* to or from 0x18(%reg) */
++			   modrm >> 6 == 1 && (modrm & 7) != 4;
++		if (add || mov) {
++			p[12] = SLOT_HOST;
++			moved++;
++			i += 12;
++		}
++	}
++	return moved;
++}
+diff --git a/linker/gl_tls_slot.h b/linker/gl_tls_slot.h
+new file mode 100644
+index 0000000..d8ce47d
+--- /dev/null
++++ b/linker/gl_tls_slot.h
+@@ -0,0 +1,6 @@
++#pragma once
++#include <stdbool.h>
++#include <stddef.h>
++
++/* Moves the accesses to bionic's TLS_SLOT_OPENGL in x86_64 code to a word glibc does not use; returns how many. */
++size_t apkenv_move_gl_tls_slot(unsigned char *text, size_t size);
+diff --git a/linker/linker.c b/linker/linker.c
+index cd1a0a3..fa0c81f 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -77,6 +77,9 @@
+ #include "linker_debug.h"
+ #include "linker_environ.h"
+ #include "linker_tls.h"
++#ifdef __x86_64__
++#include "gl_tls_slot.h" /* apklayer patch */
++#endif
+ #include "linker_format.h"
+ #include "linker_relocs.h"
+ #include "linker_sleb128.h"
+@@ -3172,6 +3175,17 @@ static int apkenv_link_image_one(soinfo *si, /*unused...?*/ unsigned wr_offset)
+ 
+ 	apkenv_create_latehook_wrappers(si);
+ 
++#ifdef __x86_64__
++	/* apklayer patch: a GL implementation's current context leaves the slot glibc uses (gl_tls_slot.c); the text is still writable here */
++	if (apkenv__elf_lookup(si, &(struct symbol_name){ .name = "glGetString" })) {
++		for (size_t i = 0; si->phdr && i < si->phnum; i++) {
++			const ElfW(Phdr) *text = &si->phdr[i];
++			if (text->p_type == PT_LOAD && (text->p_flags & PF_X))
++				apkenv_move_gl_tls_slot((unsigned char *)(si->base + text->p_vaddr), text->p_filesz);
++		}
++	}
++#endif
++
+ 	si->flags |= FLAG_LINKED;
+ 	apkenv_lookup_generation++;
+ 	DEBUG("[ %5d finished linking %s ]\n", apkenv_pid, si->name);
+diff --git a/meson.build b/meson.build
+index 605fd97..f9ae28d 100644
+--- a/meson.build
++++ b/meson.build
+@@ -35,6 +35,8 @@ dl_bio_architecture_sources = []
+ 
+ if (host_machine.cpu_family() == 'aarch64')
+ 	dl_bio_architecture_sources += 'linker/aarch64/tlsdesc_resolver.S'
++elif (host_machine.cpu_family() == 'x86_64') # apklayer patch
++	dl_bio_architecture_sources += 'linker/gl_tls_slot.c'
+ endif
+ 
+ dl_bio = shared_library('dl_bio',
