@@ -16,7 +16,8 @@ static int has(const char *path) { struct stat st; return stat(path, &st) == 0; 
 
 int main(int argc, char **argv) {
     (void)argc;
-    static const char *const hidden[] = {"/etc/os-release", "/etc/lsb-release", "/etc/hostname", "/etc/machine-id", "/etc/fstab", "/etc/shells", "/etc/apt", "/etc/systemd", NULL};
+    static const char *const hidden[] = {"/etc/os-release", "/etc/lsb-release", "/etc/hostname", "/etc/machine-id", "/etc/fstab", "/etc/shells", "/etc/apt", "/etc/systemd",
+                                         "/etc/fedora-release", "/etc/redhat-release", "/etc/system-release", NULL};
     static const char *const kept[] = {"/etc/localtime", "/etc/resolv.conf", "/etc/ld.so.cache", "/etc/ssl", "/etc/nsswitch.conf", NULL};
     if (!getenv("APKLAYER_TEST_ETC")) {
         int on_host = 0;

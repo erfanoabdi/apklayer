@@ -1,3 +1,7 @@
+## 2026-12-27: Minecraft in Pojav Glow-Worm on Fedora: Java ends at startup
+- Poco Pad X1 (Fedora 46): the game process ends about 5 s after Play. `/etc/fedora-release` was visible to apps (the hidden list had only Debian and Ubuntu names), so Java 17's font setup reads it with a Scanner, which needs the system class loader while that is still being made.
+- The Fedora, Red Hat, CentOS, SUSE, Arch and Alpine release files are hidden too. On x86_64 with a stand-in `/etc/fedora-release`, 1.20.4: the same exception and end without the filter, up to "Sound engine started" with it (MobileGlues). Not run on the tablet.
+
 ## 2026-12-27: Bamboo Launcher: chdir of translated ARM code
 - Bamboo Launcher (arm64 only) on x86_64: "Invalid JVM launch configuration", game exit 1. Its game process enters its directory on /storage first; the translator runs that as `syscall(SYS_chdir)`, whose path the preload's `syscall()` did not map (paths_preload.c; truncate and statfs were). `path-layer` tests it (fails without the fix).
 - With it Minecraft 1.20.4's own Java 17 starts, then ends within a second on x86_64, differently per run: "Field too big for insn" (assembler_aarch64.hpp:248), a jump to an untranslated guest address, or no message. Not explained; not run on arm64.

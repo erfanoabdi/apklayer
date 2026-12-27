@@ -837,7 +837,8 @@ static int desktop_etc_path(const char *path)
                                         "/etc/debian_version", "/etc/fstab", "/etc/mtab", "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/shells", "/etc/motd",
                                         "/etc/apt", "/etc/dpkg", "/etc/systemd", "/etc/netplan", "/etc/NetworkManager", "/etc/X11", "/etc/xdg", "/etc/alternatives",
                                         "/etc/default", "/etc/network", "/etc/cloud", "/etc/udev", "/etc/pam.d", "/etc/security", "/etc/sudoers.d", "/etc/profile.d",
-                                        "/etc/profile", "/etc/environment", NULL};
+                                        "/etc/profile", "/etc/environment", "/etc/fedora-release", "/etc/redhat-release", "/etc/centos-release",
+                                        "/etc/system-release", "/etc/system-release-cpe", "/etc/SuSE-release", "/etc/arch-release", "/etc/alpine-release", NULL};
     if (strncmp(path, "/etc/", 5) || !__atomic_load_n(&own_data, __ATOMIC_ACQUIRE)) return 0;
     static int host_view = -1;
     if (host_view < 0) { const char *v = getenv("APKLAYER_ETC_VIEW"); host_view = v && !strcmp(v, "host"); }
