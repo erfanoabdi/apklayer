@@ -11,7 +11,13 @@
 #pragma once
 
 #include <errno.h>
+#if __has_include(<linux/sync_file.h>)
 #include <linux/sync_file.h>
+#else  /* not in Sailfish's headers: the kernel's interface, as bridge/shell/framegen_clock.c */
+struct sync_fence_info { char obj_name[32], driver_name[32]; int32_t status; uint32_t flags; uint64_t timestamp_ns; };
+struct sync_file_info { char name[32]; int32_t status; uint32_t flags, num_fences, pad; uint64_t sync_fence_info; };
+#define SYNC_IOC_FILE_INFO _IOWR('>', 4, struct sync_file_info)
+#endif
 #include <poll.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
@@ -37,8 +43,9 @@ struct frame_pace {
     double paced;              /* what they took with it when it was given up, 0: judged */
     int64_t off_until, off;
     int64_t slept;             /* waited in all since it began */
+    int running;               /* the last frame was still on the GPU when this one's swap began (frame_pace_swapping) */
 };
-#define FRAME_PACE_INIT { -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+#define FRAME_PACE_INIT { -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
 
 static inline int64_t frame_pace_now(void)
 {
@@ -88,12 +95,16 @@ static inline int64_t frame_pace_wait(struct frame_pace *p)
     return t - from;
 }
 
+/* before a swap that itself waits for the last frame (Mesa's eglSwapBuffers does, so that one always looks done after it) */
+static inline void frame_pace_swapping(struct frame_pace *p) { p->running = p->fence >= 0 && !frame_pace_done(p->fence, 0); }
+
 /* a frame was presented; fence: its end on the GPU (a sync fd of the caller's, copied; -1: done). 1: pacing began or (-1) ended with this frame */
 static inline int frame_pace_presented(struct frame_pace *p, int fence)
 {
     const int64_t now = frame_pace_now(), took = p->last ? now - p->last : 0;
-    const int queued = p->fence >= 0 && !frame_pace_done(p->fence, 0);
+    const int queued = p->running || (p->fence >= 0 && !frame_pace_done(p->fence, 0));
     int change = 0;
+    p->running = 0;
     if (p->fence >= 0) close(p->fence);
     p->fence = fence >= 0 ? dup(fence) : -1;
     p->waited = 0;

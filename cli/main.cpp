@@ -179,6 +179,8 @@ int main(int argc, char** argv) {
     bool opens = args[0] == "open" && (args.size() == 2 || args.size() == 3);  // run with a host file as the intent's data (cli/open.cpp)
     if ((opens || (args[0] == "run" && args.size() == 2)) && !inDaemon) startLomiriAppShell(layout, id, args[0] == "run" ? args[1] : "");  // in the drawer launch's unit, before it is left
     bool local = kLocal.count(args[0]) && !(inFlatpak() && args[0] == "setup");  // the Flatpak's setup starts a stack: the daemon's, as every command's
+    // an install is apklayerd's work and needs the instance's hub: with the screen off both stay frozen unless someone outside them thaws them (cli/unit.h)
+    if (!inDaemon && (args[0] == "install" || args[0] == "reconvert")) { enterOwnUnit("apklayer-" + id + "-" + args[0]); keepThawed(id); }
     if (int status = 0; !inDaemon && !autostart && !local && forwardToDaemon(layout, full, &status)) return status;
     if (args[0] == "config") return configCommand(std::vector<std::string>(args.begin() + 1, args.end()));
     if (args[0] == "keymap") return keymapCommand(std::vector<std::string>(args.begin() + 1, args.end()));
@@ -188,7 +190,7 @@ int main(int argc, char** argv) {
     if (opens || ((what == "run" || what == "component-host") && args.size() == 2)) enterOwnUnit("apklayer-" + id + "-app-" + args[1]);
     else if (what == "app-spare" && args.size() == 3) enterOwnUnit("apklayer-" + id + "-spare");
     else if (what == "hub" || what == "stack-daemon") enterOwnUnit("apklayer-" + id + (what == "hub" ? "-hub" : "-stack"), true);
-    else if (what == "setup" && std::find(args.begin(), args.end(), "--check") == args.end()) enterOwnUnit("apklayer-setup");
+    else if (what == "setup" && std::find(args.begin(), args.end(), "--check") == args.end()) { enterOwnUnit("apklayer-setup"); keepThawed(id); }
     keepLomiriAppShellRunning();  // the drawer launch's shell, if this is its parent
     migrateData(layout);
     if (hasUtData(layout.dataHome)) retireUtInstance(layout);
@@ -235,7 +237,13 @@ int main(int argc, char** argv) {
     if (cmd == "sandbox-exec") return sandboxExec(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "home-access" && n == 3) return homeAccessCommand(layout, inst, args[1], args[2]);
     if (cmd == "portal") return portalCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
-    if (cmd == "hub") return runHub(layout, inst);
+    if (cmd == "hub") {
+        // the always-on unit starts at login, before the compositor listens: wait for its socket instead of failing and being restarted
+        std::string name = getenvOr("WAYLAND_DISPLAY", "wayland-0"), socket = name[0] == '/' ? name : join(layout.runtimeHome, name);
+        if (currentUnit().rfind("apklayer-instance@", 0) == 0 && getenvOr("XDG_SESSION_TYPE", "") != "x11")
+            for (int i = 0; i < 150 && !exists(socket); i++) usleep(100000);
+        return runHub(layout, inst);
+    }
     if (cmd == "wait" && n == 2 && args[1] == "hub") return waitHub(layout, inst);
     if (cmd == "list") { writeMenu(layout); markSystemApps(layout); }  // installs staged before the menu or the system mark
     if (cmd == "list" && n == 2 && args[1] == "--tsv") { listAppsTsv(layout, inst); return 0; }

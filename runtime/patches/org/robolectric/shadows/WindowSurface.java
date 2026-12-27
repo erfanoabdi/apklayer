@@ -13,6 +13,11 @@ final class WindowSurface {
   void place(SurfaceControl child, ShadowWindowManagerGlobal.WindowInfo window, Map<IWindow, ShadowWindowManagerGlobal.WindowInfo> windows,
       boolean visible) {
     if (child == null || !child.isValid()) {
+      if (parent != null && hidesKeyboard(window, visible)) {
+        try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
+          t.hide(parent).apply();
+        }
+      }
       showDim(false, window);
       return;
     }
@@ -48,10 +53,16 @@ final class WindowSurface {
       }
       t.setLayer(child, 0)
           .show(parent)
-          .show(child)
-          .apply();
+          .show(child);
+      if (hidesKeyboard(window, visible)) t.hide(parent);
+      t.apply();
     }
     showDim(visible && (window.attrs.flags & android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0, window);
+  }
+
+  /** A hidden Android keyboard keeps its window: WMS takes it off the screen. */
+  private static boolean hidesKeyboard(ShadowWindowManagerGlobal.WindowInfo window, boolean visible) {
+    return !visible && window.attrs.type == android.view.WindowManager.LayoutParams.TYPE_INPUT_METHOD;
   }
 
   /**

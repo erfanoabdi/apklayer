@@ -200,6 +200,7 @@ struct window {
     int constrained;            /* maximized, fullscreen or tiled: the compositor decides the size */
     int resized, state_changed; /* what the toplevel configure changed, applied at the xdg_surface configure (geometry.c) */
     int framed;                 /* the app has presented a frame (the splash is gone) */
+    long long nudge_ms;         /* wlegl.c: the second commit of the last gralloc frame is due, 0: none */
     struct wp_viewport *viewport;            /* buffer -> logical size (any scale, fractional included) */
     struct wp_fractional_scale_v1 *fscale;
     int text_input_enabled;
@@ -312,6 +313,7 @@ void send_bytes(struct client *c, uint32_t type, const char *data, size_t len); 
 void text_input_enable(struct window *w, int enable);  /* enable 2: show the keyboard again, 4: hide it (the field keeps it) */
 void text_input_kind(const struct window *w, uint32_t *hint, uint32_t *purpose);  /* the field's text-input-v3 content type */
 void text_input_forget_window(struct window *w);  /* textinput.c */
+int text_input_back(struct window *w);             /* textinput.c: Back closed the host keyboard (1: the app gets none) */
 void clipboard_init(void);
 extern const struct wl_touch_listener touch_listener;  /* touch.c */  /* clipboard.c */
 void clipboard_push(struct window *w);  /* clipboard.c */
@@ -441,6 +443,8 @@ static inline void surface_damage(struct wl_surface *s, int32_t x, int32_t y, in
 }
 void wlegl_bind(struct wl_registry *r, uint32_t name, uint32_t ver);  /* wlegl.c: libhybris's android_wlegl (Halium compositors) */
 void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, const int *fds, int nfds);  /* wlegl.c */
+int wlegl_nudge_timeout(void);  /* wlegl.c: ms until a still window's last frame is committed again, -1: none */
+void wlegl_nudge_due(void);
 void window_dmabuf_destroy(struct window *w);  /* dmabuf.c */
 void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *fds, int nfds);  /* sharpen_win.c */
 int sharpen_win_show(struct window *w, int buf);

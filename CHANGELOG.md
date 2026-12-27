@@ -1,3 +1,22 @@
+## 2026-12-27: Droidian checks: caller's window, WhatsApp install, first touch
+Volla Quintus, 0.5.27.10, a separate instance and data home; input from a uinput touch screen.
+- Back on a screen hello.actcaller opened in hello.acttarget: the target is destroyed and the caller's window is in front.
+- WhatsApp 2.27.1.71 (177 MB) installs with the converter capped at 1 GB: peak 1.2 GB resident, no uncapped second run, 411 s; it starts to "Welcome to WhatsApp" (not tapped).
+- First response to a touch, a button of a small test app at rest, 11 taps, medians, approximate (a tap was paired with the next frame, which can be another one): touch to shell 7 ms, shell to app 4, wait for the frame 11, draw to frame committed 20, to SurfaceFlinger's output 14, shell to compositor frame done 6; about 58 ms to the commit plus the screen's refresh. Over half is in draw and the SurfaceFlinger hand-off, cause not looked into; nothing changed. A fresh runtime directory (the learned 60 Hz cap not there at start), WAYLAND_DEBUG and the frame timing log on. Not the F-Droid drag behind the 85 ms figure. First tap after a start: 190-340 ms in four runs.
+
+## 2026-12-27: release 0.5.28
+- Runtime 0.5.28 (prebuilts `48590d32`). Dry run 52034072496 green. Droidian with the dry-run packages of 52029289315: install with the screen locked, hardware video decode, front camera preview, WebView pass (back camera black, not explained).
+- Sailfish build: `close_range` and `linux/sync_file.h` missing in its headers.
+
+## 2026-12-27: Droidian: an install no longer waits for the screen
+mobile-power-saver (on logind's idle hint, some 30 s after the screen goes off) writes cgroup.freeze of every user service and app-*.scope; other scopes run on. It reads no inhibitor, and its blacklist is the user's setting. `apklayer install` and `reconvert` now leave the caller's unit for a scope of their own, and they and `setup` thaw apklayerd and the instance unit (systemd ThawUnit) every 2 s while they run. Volla Quintus, screen locked, services frozen: an install did not finish within 150 s before, 31 s after. Not covered: a terminal or manager window frozen with the screen off reads no output until it wakes.
+
+## 2026-12-27: runtime 0.5.28 and its prebuilts pin
+- `runtime=0.5.28`, `nix/prebuilts.nix` on prebuilts `48590d32`. Both hashes computed locally (NAR of the sparse checkout); the same script reproduces the two previous ones. `check-runtime.py` ok; no Nix build run, nothing released.
+
+## 2026-12-27: server frameworks/av back to clean
+- Reversed apklayer's av 0001-0009 in `~/los24/frameworks/av` (re-applied for the codec builds; the owner had them stashed for a haydn ROM). `git status` clean, both stashes untouched. `binary_translation` and `native_bridge_support` still carry their patches (reversing would delete files). Apply `patches/aosp/frameworks/av` again before the next build of those libraries.
+
 ## 2026-12-26: MJLauncher's clean install and Minecraft in it; Fold Craft Launcher's crash
 - MJLauncher (owner: its Java does not unpack on a clean install): `<application android:process=":launcher">`, but its service got a second process, whose Application unpacked the JRE into the same directory at the same time. Services follow HostProcessName.of now, as activities did: the application's process is the main one.
 - Then Minecraft 1.12.2 missed java.awt.Font.initIDs: RTLD_NOLOAD loaded the app's stub libawt_headless.so (bionic_translation 0103).
@@ -14,10 +33,50 @@
 - RTX 5060 Ti, ANGLE off, runtime 0.5.26's libraries, offline account: 1.20.4 with MobileGlues and with Krypton Wrapper, 1.12.2 with Krypton Wrapper reach their menus and draw; a world of 1.12.2 was played with ANGLE on. MobileGlues does not support 1.17 and below (white). Not run: arm64, AMD, Intel, the sandbox.
 - New native tests `gl-tls-slot`, `langinfo`.
 
+## 2026-12-26: Droidian: a still page stayed blank
+A WAYLAND_DEBUG shell during blank starts of hello.wvprobe: the last buffer was committed about 0.1 s after "page finished" with full damage, the frame callback answered, and the screen still showed the previous picture 10 s later; a later grim showed the page with no new commit. So phoc (hwcomposer, android_wlegl) had the frame and did not show it. The shell now commits a gralloc window's last frame once more after 100 ms without a new one. Volla Quintus: blank in 4 of 7 starts before, 0 of 6 with the new shell (grim).
+
+## 2026-12-26: x86_64 and x86_64_v3 codec libraries
+- Build log (server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, `APKLAYER_NATIVE_BRIDGE=arm64`, `flock -n ~/los24-build.lock m libsfplugin_ccodec libcodec2_client libapklayer_codec2`, incremental, nothing removed, logs `~/los24-build-x86codec*.log`; v3 with `bash ~/los24-build-x86v3.sh ~/x86v3-codec1226.txt`): `aosp/hals/media` (without `services/`) added to the partial copy `vendor/apklayer-wgpu`. Result: both built (`BUILDEXIT=0`).
+- Local prebuilts commit (branch `x86-codec-prebuilts`, not pushed): x86_64 and x86_64_v3 libapklayer_codec2 (output crop rect, from the `-wgpu` copy, hence the lock rows' new origin), libsfplugin_ccodec (av 0007), libcodec2_client (av 0008). av 0009 is in the camera service and only concerns Halium HIDL cameras: the x86 cameraserver is not rebuilt. Against the old libraries the dynamic symbols differ only by what the changes add.
+- Checked on the MacBook (x86_64, no sound), baseline (`APKLAYER_X86_64_V3=0`) and v3: `tests/vm/codec2.sh` and `tests/vm/native-media.py` pass. One earlier codec2.sh run with the old v3 libraries ended with servicemanager aborting (status 134); two more runs with them passed, as did three with the new ones.
+
+## 2026-12-26: processinfo in the sandbox too
+- Without lazy services (the sandbox) and with no camera, cameraserver now runs from the start for `processinfo`; the stack does not wait for it (it registers only once the hub answers). UTM sandbox: `check processinfo` found (not found before); `sandbox`, `camera`, `codec2` pass.
+
+## 2026-12-26: Godot shader crash: the lite tier's memory elimination
+- Build log (server, `gsi_x86_64 userdebug`, `APKLAYER_NATIVE_BRIDGE=arm64`, `flock -n ~/los24-build.lock m libberberis_arm64`, incremental, nothing removed, logs `~/los24-build-bt-*.log`, script `~/los24-build-btdiag.sh`): lite 0342-0428 and native_bridge_support 0001-0004 applied first (the stash of 2026-12-20 is exactly lite 0342-0428). Why: find and fix the miscompile behind `BERBERIS_LITE_MEM_ELIM`. Targets: `libberberis_arm64`, `berberis_arm64_host_tests`; the v3 variant with `bash ~/los24-build-x86v3.sh ~/x86v3-berberis0428.txt` (log `~/los24-build-bt-v3.log`). Result: built (lib sha256 1e4f2df0..., v3 9d6bb426...).
+- Cause: `ldp x9, x10, [x10]` left the fact "[x10] == x9" for the new x10, so `ldr w9, [x10]` got the old pointer: Godot's glslang rejected its own shaders, then SIGSEGV. Fix: binary_translation_lite 0429, in the local prebuilts commit (`av-prebuilts`).
+- How it was found (MacBook, no build): all `BERBERIS_LITE_*=off` draws the app; halving gives `LITE_MEM_ELIM=off` alone (`nodse` still fails, so not the dead stores; other switches off one at a time do not help); a temporary build that loaded beside every forwarded value named the one instruction.
+- Checked on the MacBook (i9, Intel GPU, private kwin, no sound): Pomodorot draws its screen with no shader error (baseline and v3 libs); `tests/vm/native-bridge.sh` passes with both. Host tests: 43 `Arm64*` fail with the fix, 46 without (`HltDeliversSigtrap` left out: it aborts the run either way); the other two differences are RecoveryStubKeepsTheFullPcAboveFourGb and MirrorIsOneSubroutineAndStillReportsExceptions, which failed only without it.
+
+## 2026-12-26: av 0001-0009 into the prebuilts
+- Build log (server `aer_erfan_ubuntu`, `gsi_arm64 userdebug`, `flock -n ~/los24-build.lock m libsfplugin_ccodec libcodec2_client`, incremental, nothing removed, log `~/los24-build-av07-1.log`): patches/aosp/frameworks/av 0001-0009 applied to the server's frameworks/av (they were in its stash only). Why: the prebuilt libsfplugin_ccodec was never built with 0007. Result: built (4:35, `BUILDEXIT=0`). libcodec2_client is bit-identical to the 2026-12-21 haydn-checked build, libcodec2_vndk to the prebuilt.
+- Local prebuilts commit (branch `av-prebuilts`, not pushed): arm64 libsfplugin_ccodec (new, same exported and imported symbols), libcodec2_client (0008), libapklayer_cameraserver (0009; the 2026-12-21 haydn-checked bytes). Lock rows updated. Not run anywhere: Parallels was unreachable, no haydn any more. The codec2 crop patch is already in `aosp/` (0ef0a75c); its arm64 build of 2026-12-15 (194eccc9, UTM codec2 groups passed then) had never reached the prebuilts and is added. The cameraserver was built from the copy `vendor/apklayer-wgpu`, so its lock row names another path than it came from.
+
+## 2026-12-26: Droidian: blank WebView reproduced, AOT=off not
+Volla Quintus, apklayer 0.5.27.8. hello.wvprobe (static page with a field): the screen (grim) stayed blank 10 s after "page finished" in 2 of 3 starts while SurfaceFlinger's screenshot had the text, and showed it after that screenshot; not fixed. APKLAYER_AOT=off with its own cache directory: 30 starts with the archive and at least 8 that wrote it (hello.input), no SIGSEGV, no hs_err.
+
 ## 2026-12-26: The shared storage before the app's first code (Pojav Glow·Worm)
 - Pojav Glow·Worm crashed at its start (`String.equals` on null in checkStorageRoot): it reads Environment.getExternalStorageDirectory in attachBaseContext and keeps it, and got Robolectric's temp directory, of no volume. The directory and its state are set before the Application is created now.
 - Environment.getExternalStorageState(path) says "unknown" for a path on no volume, as Android, not null.
 - New test group `earlystorage`; `nsc` and `density` pass. Pojav reaches its launcher and unpacks its Java runtimes; no Minecraft version was started.
+
+## 2026-12-26: the always-on unit waits for the compositor
+- The unit's hub waits up to 15 s for the Wayland socket before it starts the stack (not on an X11 session). UTM, a unit with a made-up socket name: nothing started for 6 s, the stack started once the file appeared. Droidian, two reboots: one start of the unit each, no restart, no display error.
+
+## 2026-12-26: X11 at a real 150 %, and dialog parenting (MacBook, KDE X11, KWin 5.27)
+- At 150 % apps were drawn at 100 %: Plasma writes only `Gdk/UnscaledDPI` and the window scale, not `Xft/DPI` (cli/nested.cpp reads both). The hub's dialogs stayed at 100 % too: they now grow by the density over the window scale (HubInstallDialog; a new window, a rebuffer keeps the old size).
+- Checked at 150 %: apps at 240 dpi, a permission question 660x300, group x11 all PASS at 150 % and 200 % (it now sets window-open normal and places clicks by the DPI); `permissions` PASS on the Wayland session after. Dialog parenting with two apps, 200 % and 150 %: `WM_TRANSIENT_FOR` is the asking app's window while the other has focus.
+
+## 2026-12-26: checks on the Droidian phone
+media = device: the container serves android.hidl.allocator but no OMX, so #26's OMX decoders cannot be checked there; c2 device codecs decode (hello.nativecodec -Dhello.device=true). hello.ndkcodec fails there because c2.mtk.avc.decoder starts at 64x64 and the fixture is 64x48. A RECORD_AUDIO answer is stored and the AudioRecord starts, but the phone's PipeWire has no capture source, so no data was seen. APKLAYER_AOT=off: three starts, no crash. "cannot open the display": the always-on unit starts at login before the compositor answers; it restarts and recovers. Sensors: sensorfwd there does not answer D-Bus.
+
+## 2026-12-26: an Android keyboard on a phone
+On the Droidian phone an enabled Android IME (hello.system's) was covered twice: the phone's own keyboard opened over it, and it sat under the navigation bar; Back took the inset away but left it drawn. In mobile style the field is no longer handed to the host's text input, the keyboard's window goes above the bar, and a hidden input-method window is hidden (InputMethodService leaves that to system_server; a GONE relayout brings no surface). Checked with real touches: show, type, Back, again, Back twice.
+
+## 2026-12-26: Back closes the phone's keyboard first
+With the on-screen keyboard up, the navigation bar's Back went to the app (hello.input's only activity ended). The shell now takes the keyboard down and stops there, as Android does: Maliit's reported area, else `sm.puri.OSK0` `Visible` (phosh-osk-stub, Squeekboard). Checked on the Droidian phone with real touches (uinput) and grim; Lomiri and Lipstick not run.
 
 ## 2026-12-26: frame generation, third round, merged (RTX 5060 Ti PC, hidden KWin; no real game, real monitor, AMD, Intel or phone)
 The four entries below and the menus together: 93 unit tests pass, 3 skipped; `framegen-window.py` passes all 9 cases; old against new under load (60 Hz x2, 144 Hz x4; spare, half, full-long, bound-long, game25, game40; one run each) no difference over 2.2 ms or 1 % of the pictures. All 162 GL shaders compile on Mesa (llvmpipe).
@@ -25,8 +84,25 @@ The four entries below and the menus together: 93 unit tests pass, 3 skipped; `f
 - Large menus: one is known by four straight sides that only one of the two frames has, and is shown whole. `fgmoving`, seeds not used for tuning, share torn: opening 13.5 -> 3.7 %, closing 13.8 -> 7.6 %, in fast motion 14.3 -> 3.7 and 14.9 -> 8.2 %. 648 fast turns: no picture changed (the dropped rule got 7 of 144 wrong). 0.02 ms a picture at 1080p. Without a border about a third of the menus is missed; menus at the picture's edge and small dialogues as before.
 - The rebuilt x86_64 ANGLE in Android apps: hello-gles1 passes; hello-glformats gives the same verdict on all 404 checks with the old library, the new one and a split at every draw (168 fail with each); hello-glbench fill 1805 fps with and without, draws 2559 -> 2510 fps. The 32-bit library has not run.
 
+## 2026-12-26: a game that fills an AMD GPU kept its own app from drawing (libapklayer_egl: one lock for every window)
+- Build log (server `aer_erfan_ubuntu`, `gsi_x86_64 userdebug`, `APKLAYER_X86_64_V3=1`, `bash ~/los24-build-x86v3.sh ~/x86v3-egllock-targets.txt`, flock, incremental, nothing removed, logs `~/los24-build-egllock-v3.log` (a type error, BUILDEXIT 1) and `~/los24-build-egllock2-v3.log`): libapklayer_egl from `vendor/apklayer-wgpu` with a lock for each window.
+- Build log (the same, log `~/los24-build-egllock3-v3.log`): the frame pace looks at the last frame before the host's swap, too.
+- Build log (the same sources, `flock -n ~/los24-build.lock m libapklayer_egl vulkan.apklayer` for `gsi_x86_64 userdebug`, then `gsi_arm64 userdebug`; logs `~/los24-build-egllock-x86_64.log`, `~/los24-build-egllock-arm64.log`). All `BUILDEXIT=0`. Both libraries are on `prebuilts` for arm64, x86_64 and x86_64_v3, with the video fix (YUV as external formats); lock rows updated.
+- What: on mp100 (Vega 8, KWin 6.8, hidden session) an Android app whose game fills the GPU (hello-glbench `fill<n>` on a SurfaceView, GLES without ANGLE) showed nothing: 1 to 16 frames came to the shell, then none until the game stopped. 12 of 12 runs with a 40 ms frame, about half of those with a light one; the released libraries of 0.5.20 too.
+- Why: libapklayer_egl held one lock for all windows through eglSwapBuffers, in which Mesa waits for the frame before (`dri_flush`). The game took it again at once, so HWUI's eglMakeCurrent (RenderThread) waited for seconds, and the SurfaceView's layer is shown only with HWUI's frame. Not with ANGLE (NVIDIA's default), which does not swap there.
+- Now each window has a lock of its own, and the common one is held only to look a window up. 8 of 8 runs show every frame (light 162 to 163, 40 ms: 91 in 2 s). Window kinds (vsync, novsync, msaa, 10 bit, fp16) made and destroyed in turn: no error on Vega 8, and on an RTX 5060 Ti without ANGLE the same rates as before. Not run: a real game, Intel, arm64.
+- The frame pace (`APKLAYER_FRAME_PACE=1`) in that app: it never began, as after Mesa's swap the last frame always looks done; now looked at before the swap, it begins, and gains nothing: 40 ms frames at 1080p, 60 Hz x2, two runs a side, 18.9 and 18.6 -> 18.9 and 18.9 pictures/s, 145 and 147 -> 146 and 146 ms old. The app's frame goes through SurfaceFlinger's copy first (likely: that misses the 2 ms gap and waits behind the game's next frame); the test client has no such step, so its figures below do not hold for apps. It stays off.
+- hello-glbench: scene `fill<n>` (n times round the loop; an app does not see `GLBENCH_ITER`).
+
 ## 2026-12-26: turn an instance off when no app is open (#25)
 - `apklayer instance idle-stop <id> on|off`, a switch on the manager's instance page with a warning. The hub then ignores background component hosts and started services, and runs `apklayer stop` when the last app closes; it turns always-on off, and setup and a microG install leave it off. UTM: `push` (new phase idle-stop) passes; the page was looked at at 700 px, not on a phone.
+
+## 2026-12-26: Godot 4 shader crash on x86_64: the arm64 build only, translator bug suspected (MacBook; no fix)
+- Pomodorot 0.13.3 (F-Droid, arm64 through berberis): Godot's built-in glslang rejects its own shaders ('max' ambiguous, 'return' type does not match, double to float) with null shaders, then SIGSEGV. The same with `translation-mode lite` and the default two gears; the x86_64 build of the same release: none. `interpret` showed none in 30 s, but whether it got as far as compiling shaders was not checked. The Godot 4.3 editor's Mobile and Compatibility scenes pass translated (group `godot` needs Vulkan's "Using Device" line, which did not reach the log there; checked by the magenta screenshot).
+- Also: the native `fault-chain` test passes on this host; its Debian 13 failure was already gone on 2026-12-26.
+
+## 2026-12-26: ARM bridge: an app's data folder is allowed by full path, not searched by name (PR #27 follow-up)
+- The bridge namespace got the data folder as search path and permitted path; now only as permitted path, as Android's (`native_bridge.c`, NativeLoader). hello-arm64 asserts it: a copy of its library in the data folder is not found by name and loads by path. MacBook x86_64 (berberis arm64), PASS.
 
 ## 2026-12-26: the desktop drag has an icon
 - The app's drag shadow is the icon of the desktop drag it turns into (MSG_DRAG_ICON 62, bridge/shell/dragicon.c). UTM: `dnd-wayland` checks the shell made a 48x48 icon; how it looks was not captured.
@@ -57,7 +133,7 @@ With an empty shader cache (first start on a PC, or after a driver update) NVIDI
 - fgsim (`SIM_GPACE=2`, 4 seeds, `overload.py`): overload figure 16.93 -> 10.66 (-37 %), other GPUs -48 %, full at the start -57 %, free GPU the same. A 40 ms game of one job a frame at 60 Hz x2 on AMD's ring: 16 -> 60 pictures/s, 197 -> 146 ms, the game 24.7 -> 22.2 fps (the GPU time of the pictures that now get drawn); with SurfaceFlinger in between (`SIM_GVIA=1`): 30 -> 60/s, 268 -> 197 ms. The simulator, not a GPU (real AMD: below).
 - `APKLAYER_FRAMEGEN_NEWEST=2` in the same table: no difference in 40 of 42 cases, more uneven in one.
 - RTX 5060 Ti, the real shell, the test game with the same code (`FG_PACE=auto`), one run each, 10 s: one submission a frame (bound-long) 60 Hz x2 24.7 -> 49.1 pictures/s, unsteady 12.6 -> 9.2 ms, but 41 -> 68 ms old, the game 24.7 -> 23.5 fps; 144 Hz x4 23.5 -> 48.5/s, 17.6 -> 8.4 ms, 59 -> 58 ms old. A game of many passes (game40): the same pictures (60.0 and 59.9; 79.4 and 79.6), 1.5 ms older, 3 to 5 % fewer game frames. So it is off unless `APKLAYER_FRAME_PACE=1`.
-- On a real AMD GPU (mp100, Vega 8, Mesa, kernel 7.5-rc0; `tests/vm/frame-pace-amd.sh`, 1080p 60 Hz x2, 4 s measured a run, the test game with the same code, hidden KWin), off -> on. One submission a frame (bound-long), two runs a side: 23.2 and 25.4 -> 41.9 and 48.9 pictures/s, 145 and 146 -> 107 and 64 ms old, unsteady 26 and 29 -> 12 and 10 ms, the game 25.7 and 24.9 -> 23.7 and 23.5 fps. Many passes (game40), one run a side: 22.9 -> 49.1/s, 145 -> 70 ms, 44 -> 11 ms, worst gap 372 -> 46 ms, the game 23.4 -> 22.2 fps. No ring reset in the six runs. Not run: an Android app with the built libraries. Still off by default.
+- On a real AMD GPU (mp100, Vega 8, Mesa, kernel 7.5-rc0; `tests/vm/frame-pace-amd.sh`, 1080p 60 Hz x2, 4 s measured a run, the test game with the same code, hidden KWin), off -> on. One submission a frame (bound-long), two runs a side: 23.2 and 25.4 -> 41.9 and 48.9 pictures/s, 145 and 146 -> 107 and 64 ms old, unsteady 26 and 29 -> 12 and 10 ms, the game 25.7 and 24.9 -> 23.7 and 23.5 fps. Many passes (game40), one run a side: 22.9 -> 49.1/s, 145 -> 70 ms, 44 -> 11 ms, worst gap 372 -> 46 ms, the game 23.4 -> 22.2 fps. No ring reset in the six runs. Not so in an Android app (above). Still off by default.
 - `tests/vm/frame-pace-amd.sh`: a full load, only with the owner's OK; stops at the first ring reset. New unit test `frame-pace`.
 
 ## 2026-12-26: Halium `media = device`: the HIDL allocator from the device (#26, not checked on a phone)

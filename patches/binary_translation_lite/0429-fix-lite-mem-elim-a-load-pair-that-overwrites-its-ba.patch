@@ -1,0 +1,62 @@
+From 80e17f3a8dd6b942c53f494ced2ca662a3a9d5d8 Mon Sep 17 00:00:00 2001
+From: Erfan Abdi <erfangplus@gmail.com>
+Date: Sat, 26 Dec 2026 23:13:46 +0100
+Subject: [PATCH] fix: lite mem-elim: a load pair that overwrites its base
+ leaves no fact
+
+ldp x9, x10, [x10] recorded [x10 + 0] == x9 against the new x10, and a following ldr from [x10] got x9 (the old pointer).
+Godot's glslang (Pomodorot) rejected its own shaders and crashed. MemNoteLoadStore, lite_translator_memelim.inc.
+---
+ .../lite_translate_region_mem_elim_tests.cc         | 13 +++++++++++++
+ .../arm64_to_x86_64/lite_translator_memelim.inc     |  9 +++++----
+ 2 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc
+index 3854acc..786ed0b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_mem_elim_tests.cc
+@@ -244,6 +244,19 @@ TEST_F(Arm64LiteMemElimTest, LoadPairReuse) {
+   EXPECT_LT(on, off);
+ }
+ 
++// apklayer patch (0429): `ldp x9, x10, [x10]` must not leave "[x10] == x9": x10 is another address after it (Godot's glslang misread its types).
++TEST_F(Arm64LiteMemElimTest, LoadPairOverItsBaseLeavesNoFact) {
++  size_t off, on;
++  // [x0] and [x0 + 8] hold a pointer (x20), x10 = x0; the barrier forgets the stores, so the pair is a real load. The pointers are zeroed at the
++  // end: they differ between the runs, whose buffers differ.
++  const std::vector<uint32_t> setup = {StrX(20, 0, 0), StrX(20, 0, 8), MovReg(10, 0), kDmbIsh};
++  std::vector<uint32_t> second = setup, first = setup;
++  second.insert(second.end(), {LdpX(9, 10, 10, 0), LdrX(2, 10, 0), kDmbIsh, StrX(31, 0, 0), StrX(31, 0, 8)});
++  first.insert(first.end(), {LdpX(10, 9, 10, 0), LdrX(2, 10, 8), kDmbIsh, StrX(31, 0, 0), StrX(31, 0, 8)});
++  Compare(second, "base is the second register", &off, &on);
++  Compare(first, "base is the first register", &off, &on);
++}
++
+ TEST_F(Arm64LiteMemElimTest, DeadStores) {
+   // The third store overwrites the second; the first one proves the page writable. Nothing between but integer data processing.
+   std::vector<uint32_t> code = {StrX(9, 0, 8), AddImm(3, 3, 1), StrX(1, 0, 8), AddImm(3, 3, 1), StrX(2, 0, 8), LdrX(6, 0, 8)};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_memelim.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_memelim.inc
+index 690e828..752f84d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_memelim.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_memelim.inc
+@@ -299,12 +299,13 @@
+       return;
+     }
+     if (!gpr_word) return;
+-    // A load into the base register (or of the same register twice) leaves no usable fact.
+-    const bool base_is_gpr = rn != 31;
+-    if (rt != 31 && !(base_is_gpr && rt == rn) && !(pair && rt == rt2)) {
++    // A load that writes its own base leaves no fact, not even for the other register of a pair: it would name the new base value.
++    // The same register twice leaves none either.
++    if (rn != 31 && (rt == rn || (pair && rt2 == rn))) return;
++    if (rt != 31 && !(pair && rt == rt2)) {
+       MemQueue(kMemOpAdd, static_cast<int>(base), disp, elem_bytes, static_cast<int>(rt), false);
+     }
+-    if (pair && rt2 != 31 && !(base_is_gpr && rt2 == rn) && rt != rt2) {
++    if (pair && rt2 != 31 && rt != rt2) {
+       MemQueue(kMemOpAdd, static_cast<int>(base), disp + elem_bytes, elem_bytes, static_cast<int>(rt2), false);
+     }
+   }
+-- 
+2.55.0
+

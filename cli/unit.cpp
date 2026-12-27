@@ -1,10 +1,12 @@
 #include "unit.h"
+#include "halium.h"
 
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <unistd.h>
 
 namespace apklayer {
@@ -64,6 +66,17 @@ void enterOwnUnit(std::string unit, bool alwaysOnToo) {
     argv.push_back(nullptr);
     execvpe(argv[0], argv.data(), toEnvp(self.env, storage, envp));
     fprintf(stderr, "apklayer: cannot run systemd-run: %s\n", strerror(errno));  // stays in the caller's unit
+}
+
+void keepThawed(const std::string& instance) {
+    if (!isHalium() || !exists(managerDir() + "/systemd/private") || fork() != 0) return;  // only a phone has such a power saver
+    setenv("XDG_RUNTIME_DIR", managerDir().c_str(), 1);
+    int null = open("/dev/null", O_RDWR);  // a caller reading our output to its end does not wait for this loop
+    for (int fd = 0; fd < 3; fd++) dup2(null, fd);
+    std::string parent = std::to_string(getppid());
+    execlp("sh", "sh", "-c", "while kill -0 $0 2>/dev/null; do for u in apklayerd.service apklayer-instance@$1.service; do systemctl --user thaw $u; done; sleep 2; done",
+           parent.c_str(), instance.c_str(), nullptr);
+    _exit(1);
 }
 
 }  // namespace apklayer

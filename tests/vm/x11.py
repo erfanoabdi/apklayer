@@ -34,13 +34,16 @@ if not EXT: instance.ENV.setdefault('RENDERER', 'picture')  # 12to11 without DRI
 XENV = dict(os.environ, DISPLAY=DISP)
 
 
-def desktop_scale():
-    """The window scale of the X server as KDE publishes it: Xft.dpi / 96 (192 = 200 %), whole numbers (12to11 scales by whole factors); 1 on a private Xvfb."""
+def desktop_dpi():
+    """The X server's Xft.dpi (192 = 200 %, 144 = 150 %), 96 on a private Xvfb."""
     m = re.search(r'Xft\.dpi:\s*(\d+)', subprocess.run(['xprop', '-root', 'RESOURCE_MANAGER'], env=XENV, capture_output=True, text=True).stdout.replace('\\n', '\n').replace('\\t', '\t'))
-    return max(1, round(int(m.group(1)) / 96)) if m else 1
+    return int(m.group(1)) if m else 96
 
 
-S = int(os.environ.get('APKLAYER_X11_SCALE') or desktop_scale())  # X coordinates and captures are physical pixels: logical sizes times S
+# X coordinates and captures are physical pixels: window sizes times S (12to11 scales by whole numbers only), places in the app times D (its density)
+S = int(os.environ.get('APKLAYER_X11_SCALE') or max(1, desktop_dpi() // 96))
+D = desktop_dpi() / 96
+
 ENV = dict(instance.ENV, APKLAYER_RUNTIME_DEBUG='1', APKLAYER_DEBUG_INPUT='1', APKLAYER_DISPLAY_WIDTH='480', APKLAYER_DISPLAY_HEIGHT='600',
            APKLAYER_JOPTS='-Dhello.backlog=1 -Dapklayer.runms=90000 -Dapklayer.debugkeys=true')
 procs = []
@@ -86,6 +89,7 @@ def reader(proc):
 
 try:
     instance.stop()
+    subprocess.run(['bin/apklayer', 'settings', 'set', 'window-open', 'normal'], env=ENV, check=True)  # the window sizes below: not the PC's maximized default
     if not EXT:
         procs.append(subprocess.Popen(['Xvfb', DISP, '-screen', '0', '1600x1000x24', '-nolisten', 'tcp'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         until('Xvfb', lambda: subprocess.run(['xwininfo', '-root'], env=XENV, capture_output=True).returncode == 0)
@@ -141,7 +145,7 @@ try:
         return [l[l.index('text=') + 5:] for l in seen if '[hello-input] text=' in l]
 
     def click(px, py, *extra):
-        x('xdotool', *MV, str(cx + px * S), str(cy + py * S), 'click', *extra, '1')
+        x('xdotool', *MV, str(cx + round(px * D)), str(cy + round(py * D)), 'click', *extra, '1')
 
     x('xdotool', 'windowfocus', '--sync', win)
     MV = ('mousemove', '--window', win) if XWL else ('mousemove',)  # rootless Xwayland: root coordinates are not the window's; the capture's are
@@ -161,9 +165,9 @@ try:
     x('xdotool', *KEY, 'ctrl+a', 'a', 'b', 'c', 'd', 'e', 'f')
     until('typed abcdef', lambda: text()[-1] == 'abcdef', 20)
     before = len(seen)
-    x('xdotool', *MV, str(cx + 6 * S), str(cy + 82 * S), 'mousedown', '1')
+    x('xdotool', *MV, str(cx + round(6 * D)), str(cy + round(82 * D)), 'mousedown', '1')
     time.sleep(1.2)  # a long press selects the word (as tests/vm/input-inject.py)
-    x('xdotool', 'mousemove_relative', str(40 * S), '0', 'mousemove_relative', str(40 * S), '0', 'mouseup', '1')  # the drag part: motion with the button down, then release
+    x('xdotool', 'mousemove_relative', str(round(40 * D)), '0', 'mousemove_relative', str(round(40 * D)), '0', 'mouseup', '1')  # the drag part: motion with the button down, then release
     x('xdotool', *KEY, 'Q')
     time.sleep(2)
     until('a long press and drag selected the word, Q replaced it', lambda: text()[-1] == 'Q', 20)
@@ -259,6 +263,7 @@ try:
         print('PASS clipboard app PNG -> X (%d bytes)' % len(got), flush=True)
 finally:
     unclean = instance.stop()
+    subprocess.run(['bin/apklayer', 'settings', 'unset', 'window-open'], env=ENV)
     for p in reversed(procs):
         p.terminate()
     for p in procs:

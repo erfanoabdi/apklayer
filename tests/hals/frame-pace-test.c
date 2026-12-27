@@ -6,7 +6,7 @@
 
 static int64_t gpu_end;
 static struct frame_pace p = FRAME_PACE_INIT;
-static int failed;
+static int failed, in_swap;  /* in_swap: the swap waits for the last frame, as Mesa's does */
 
 static void until(int64_t t) { struct timespec s = { t / 1000000000LL, t % 1000000000LL }; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &s, NULL) == EINTR) {} }
 
@@ -23,6 +23,7 @@ static int frames(int n, double cpu, double gpu, double lone, int *at)
         int fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
         struct itimerspec t = { { 0, 0 }, { gpu_end / 1000000000LL, gpu_end % 1000000000LL } };
         timerfd_settime(fd, TFD_TIMER_ABSTIME, &t, NULL);
+        if (in_swap) { frame_pace_swapping(&p); if (last > frame_pace_now()) until(last + 200000); }
         int c = frame_pace_presented(&p, fd);
         close(fd);
         if (c) { change = c; if (at) *at = i; }
@@ -47,6 +48,11 @@ int main(void)
     p = (struct frame_pace)FRAME_PACE_INIT; gpu_end = 0;
     frames(30, 1, 6, 0, NULL);
     check("a heavier scene is not taken for that", frames(120, 1, 12, 0, NULL) == 1 && p.on);
+    frame_pace_end_all(&p);
+    p = (struct frame_pace)FRAME_PACE_INIT; gpu_end = 0; in_swap = 1;
+    check("a swap that waits, a free GPU: never", frames(60, 6, 2, 0, NULL) == 0 && !p.on);
+    check("a swap that waits, a full one: begins", frames(60, 1, 6, 0, NULL) == 1 && p.on);
+    check("... and ends", frames(60, 9, 2, 0, NULL) == -1 && !p.on);
     frame_pace_end_all(&p);
     return failed;
 }
