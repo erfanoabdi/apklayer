@@ -4,6 +4,10 @@ Volla Quintus, 0.5.27.10, a separate instance and data home; input from a uinput
 - WhatsApp 2.27.1.71 (177 MB) installs with the converter capped at 1 GB: peak 1.2 GB resident, no uncapped second run, 411 s; it starts to "Welcome to WhatsApp" (not tapped).
 - First response to a touch, a button of a small test app at rest, 11 taps, medians, approximate (a tap was paired with the next frame, which can be another one): touch to shell 7 ms, shell to app 4, wait for the frame 11, draw to frame committed 20, to SurfaceFlinger's output 14, shell to compositor frame done 6; about 58 ms to the commit plus the screen's refresh. Over half is in draw and the SurfaceFlinger hand-off, cause not looked into; nothing changed. A fresh runtime directory (the learned 60 Hz cap not there at start), WAYLAND_DEBUG and the frame timing log on. Not the F-Droid drag behind the 85 ms figure. First tap after a start: 190-340 ms in four runs.
 
+## 2026-12-27: release 0.5.28
+- Runtime 0.5.28 (prebuilts `48590d32`). Dry run 52034072496 green. Droidian with the dry-run packages of 52029289315: install with the screen locked, hardware video decode, front camera preview, WebView pass (back camera black, not explained).
+- Sailfish build: `close_range` and `linux/sync_file.h` missing in its headers.
+
 ## 2026-12-27: Droidian: an install no longer waits for the screen
 mobile-power-saver (on logind's idle hint, some 30 s after the screen goes off) writes cgroup.freeze of every user service and app-*.scope; other scopes run on. It reads no inhibitor, and its blacklist is the user's setting. `apklayer install` and `reconvert` now leave the caller's unit for a scope of their own, and they and `setup` thaw apklayerd and the instance unit (systemd ThawUnit) every 2 s while they run. Volla Quintus, screen locked, services frozen: an install did not finish within 150 s before, 31 s after. Not covered: a terminal or manager window frozen with the screen off reads no output until it wakes.
 

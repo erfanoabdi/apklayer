@@ -3,9 +3,9 @@
 Read first: `CLAUDE.md` (rules), `goal.md`, this file. Open work: `docs/PLAN.md`. History: `CHANGELOG.md`.
 
 ## Next task (2026-12-25)
-- Released v0.5.27 (2026-12-25, runtime 0.5.26): Lomiri keyboard in the manager and on the first tap in apps (#24; checked on haydn), sensors fallback, Sailfish packages. Open: #18 (not reproduced), #25 (owner's call), #14 (reporter).
+- Released v0.5.28 (2026-12-27, runtime 0.5.28): instance idle-stop (#25), no app-specific dex rewriting, Godot shader crash (x86), Droidian keyboard/WebView/screen-off install, X11 fixes. Open: #18 (not reproduced), #26, #14 (reporter).
 - Droidian lag: frames mostly in step now (CHANGELOG 2026-12-24); left: about 85 ms from a touch to the first frame, no single cause in the profile.
-- No builds on the server for now (owner is using it).
+- Server builds are allowed again (owner, 2026-12-26).
 - Owner's goal, still open: Halium apps as fast and smooth as they should be (cold start, stalls on screen changes; docs/PLAN.md).
 
 ## Build tree (2026-12-06)
