@@ -11,7 +11,13 @@
 #pragma once
 
 #include <errno.h>
+#if __has_include(<linux/sync_file.h>)
 #include <linux/sync_file.h>
+#else  /* not in Sailfish's headers: the kernel's interface, as bridge/shell/framegen_clock.c */
+struct sync_fence_info { char obj_name[32], driver_name[32]; int32_t status; uint32_t flags; uint64_t timestamp_ns; };
+struct sync_file_info { char name[32]; int32_t status; uint32_t flags, num_fences, pad; uint64_t sync_fence_info; };
+#define SYNC_IOC_FILE_INFO _IOWR('>', 4, struct sync_file_info)
+#endif
 #include <poll.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
