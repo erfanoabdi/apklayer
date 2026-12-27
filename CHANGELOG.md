@@ -4,6 +4,9 @@ Volla Quintus, 0.5.27.10, a separate instance and data home; input from a uinput
 - WhatsApp 2.27.1.71 (177 MB) installs with the converter capped at 1 GB: peak 1.2 GB resident, no uncapped second run, 411 s; it starts to "Welcome to WhatsApp" (not tapped).
 - First response to a touch, a button of a small test app at rest, 11 taps, medians, approximate (a tap was paired with the next frame, which can be another one): touch to shell 7 ms, shell to app 4, wait for the frame 11, draw to frame committed 20, to SurfaceFlinger's output 14, shell to compositor frame done 6; about 58 ms to the commit plus the screen's refresh. Over half is in draw and the SurfaceFlinger hand-off, cause not looked into; nothing changed. A fresh runtime directory (the learned 60 Hz cap not there at start), WAYLAND_DEBUG and the frame timing log on. Not the F-Droid drag behind the 85 ms figure. First tap after a start: 190-340 ms in four runs.
 
+## 2026-12-27: "UTF_8" as a charset name
+- Android reads `UTF_8` as `UTF-8`, the JDK threw `UnsupportedEncodingException` (WhatsApp on Droidian could not save its share shortcuts, `KXmlSerializer.setOutput`). `apklayer.host.AndroidCharsets` maps `_` to `-` for names the JDK does not know. `sysprov` checks it. After 0.5.28.
+
 ## 2026-12-27: release 0.5.28
 - Runtime 0.5.28 (prebuilts `48590d32`). Dry run 52034072496 green. Droidian with the dry-run packages of 52029289315: install with the screen locked, hardware video decode, front camera preview, WebView pass (back camera black, not explained).
 - Sailfish build: `close_range` and `linux/sync_file.h` missing in its headers.

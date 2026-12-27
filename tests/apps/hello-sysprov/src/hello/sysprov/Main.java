@@ -29,6 +29,7 @@ public final class Main extends Activity {
                 switch (what) {
                     case "settings" -> {
                         // as an app without system privileges: a public System key written (WRITE_SETTINGS), Global and Secure read only
+                        new java.io.OutputStreamWriter(new java.io.ByteArrayOutputStream(), "UTF_8");  // Android's spelling too (apklayer.host.AndroidCharsets)
                         require(Settings.System.canWrite(this), "WRITE_SETTINGS not granted");
                         int timeout = Settings.System.getInt(cr, Settings.System.SCREEN_OFF_TIMEOUT, 60000);
                         require(Settings.System.putInt(cr, Settings.System.SCREEN_OFF_TIMEOUT, timeout + 1000), "Settings.System put refused");
