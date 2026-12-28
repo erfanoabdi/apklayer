@@ -1,5 +1,6 @@
 #include "desktop.h"
 
+#include <sstream>
 #include <unistd.h>
 
 #include "apps.h"
@@ -9,7 +10,12 @@
 namespace apklayer {
 
 namespace {
+// A tool the desktop does not ship (Ubuntu Touch has no update-desktop-database or xdg-mime) is left out without a word: nothing there needs it.
 int sh(std::vector<std::string> argv) {
+    std::stringstream path(getenvOr("PATH", "/usr/local/bin:/usr/bin:/bin"));
+    bool found = false;
+    for (std::string dir; !found && std::getline(path, dir, ':');) found = !dir.empty() && isExecutable(join(dir, argv[0]));
+    if (!found) return 127;
     Spawn s;
     s.argv = std::move(argv);
     s.env = currentEnv();
