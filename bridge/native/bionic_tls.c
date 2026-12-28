@@ -12,7 +12,7 @@
 #define POISON ((uintptr_t)0x5555555555555555ull)
 _Thread_local uintptr_t apklayer_bionic_tls[] = {
     0,                  /* tp+2  TLS_SLOT_APP: free for apps; Go's runtime keeps its g here and takes any other value for a goroutine (a Go signal handler on a JVM thread then crashed on 0x5555...) */
-    POISON,             /* tp+3  TLS_SLOT_OPENGL */
+    0,                  /* tp+3  TLS_SLOT_OPENGL: a GL driver reads its context here before it wrote one; MediaTek's (libGLES_meow, loaded by libhybris's EGL in btload on Sailfish 5.2) crashed on the poison */
     0,                  /* tp+4  TLS_SLOT_OPENGL_API: Android's GLES 1 trampolines return on null (no context yet); our libEGL stores the hook table here */
     POISON,             /* tp+5  TLS_SLOT_STACK_GUARD (constant, as on ATL) */
     POISON,             /* tp+6  TLS_SLOT_SANITIZER */
