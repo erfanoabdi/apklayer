@@ -22,6 +22,7 @@ def t(line): return int(re.search(r' t=(\d+)', line).group(1))
 
 
 try:
+    subprocess.run(['bin/apklayer', 'settings', 'set', 'window-open.' + PKG, 'normal'], env=instance.ENV, check=True, stdout=subprocess.DEVNULL)  # pinch and look assume the 480 px window (x86 opens maximized)
     cli('clear')
     cli('set', 'look', 'mouse', '0.5', '0.4', '0.1', '1.0')
     cli('set', 'swipe', 'e', '0.2', '0.2', '0.8', '0.2', '600')
