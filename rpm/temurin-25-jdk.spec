@@ -19,7 +19,7 @@ Provides:       java-25-headless
 OpenJDK 25 as Eclipse Temurin builds it, for apklayer on Sailfish OS.
 
 %prep
-%setup -q -n jdk-%{version}+%{release}
+%setup -q -n jdk-%{version}+8
 
 %install
 mkdir -p %{buildroot}/usr/lib/jvm/temurin-25-jdk
