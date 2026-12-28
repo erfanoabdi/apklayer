@@ -632,3 +632,4 @@ Numbers 0211-0225 are PROPOSED here (the round-4 diffs label themselves differen
 
 ## WebView switch file (cli/run.cpp)
 - `--disable-features=PartitionAllocAndroidFastTls` always written (merged into a user's `--disable-features=`): Chromium 162 reads PartitionAlloc's thread cache from bionic TLS_SLOT_APP (fs:0x10); on the x86_64 host that is glibc's `self`, the renderer initialised the TCB as a cache (SIGSEGV, exit 139, found by a gdb watchpoint on the thread pointer).
+- apklayer patch in `bridge/native/paths.c` (2026-12-28, `keep_scoped_link`, `load_scoped_links`): a link in the app's own data to a parent of the scoped directories is noted in `<app data root>/app-scoped-links` and resolved by later processes too.

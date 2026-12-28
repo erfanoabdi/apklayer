@@ -40,7 +40,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Minecraft: crashes in PairIP check.
 - Bamboo Launcher on x86_64: Minecraft's own ARM Java crashes in the translator as it starts; arm64 not run.
 - Bilibili: MediaFormat crash (needs a real key).
-- Scoped storage: a later run follows a link to `Android/data` itself made in the app's own data.
 - Frame generation: about 3 ms of latency at 60 Hz on top of the one frame it holds (12 ms on a shared GPU).
 - Frame generation: with an empty shader cache, a new window has none for its first 3 s or more (the render filter alone works; that part is NVIDIA only).
 - Frame generation: fast-turning swords, thin and small things still double or vanish at times; a menu without a border can tear.

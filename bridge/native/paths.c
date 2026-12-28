@@ -152,6 +152,7 @@ static bool data_path(char **path)
  * the real ids are the app's and nothing changes. */
 struct own_data { char *env, *pkg, *dir, *device, *apps; const char *libabi; long uid; int ngroups; gid_t groups[16]; };
 static struct own_data *own_data;
+static void load_scoped_links(const struct own_data *o);
 
 /* the app uid bionic code sees, or -1 (none known, or the real uid is the app's: the sandbox) */
 long apklayer_app_uid(void)
@@ -248,6 +249,7 @@ void apklayer_map_own_data(const char *pkg, long uid, const char *groups, const 
     }
     __atomic_store_n(&own_data, o, __ATOMIC_RELEASE);  /* every thread's file calls read it: published whole, an earlier one stays allocated (a reader may hold it) */
     push_app_uid();
+    load_scoped_links(o);
     {   /* ActivityThread's Os.setenv("TMPDIR", cache dir): the app's own, not a host tool's (this runs only once the process knows its package) */
         int (*set)(const char *, const char *, int) = dlsym(RTLD_DEFAULT, "bionic_setenv");
         char *cache = NULL, *tmp = NULL;
@@ -687,7 +689,7 @@ static int other_package_path(const char *path)
 
 /* apklayer patch (scoped storage, Android 11+): <external>/Android/data/<other> and Android/obb/<other> are the owning package's alone (the FUSE daemon answers
  * ENOENT for the others), also for an app with MANAGE_EXTERNAL_STORAGE. The system's (no own package), MediaProvider, the storage provider and DownloadProvider (it writes a download into the requesting app's
- * Android/data/<pkg>/files) see them. The spellings listed (/storage/emulated/0, /storage/self/primary, /sdcard, /data/media/0 and Android's /mnt/user, /mnt/runtime, /mnt/pass_through forms; ".." and "." are collapsed first) are judged textually, any other path by other_scoped_resolved (relative paths against the cwd, symlinks). A link an earlier process made is found under the external-storage spellings (may_cross_made_link); a name relative to a directory fd by the fd's real path (other_scoped_at). A link into another package's directory is made with a dead target (apklayer_link_target): the next process follows it from anywhere, as the app's own data. shortcut: a link to a parent (Android/data itself) outside external storage is followed by a later process. */
+ * Android/data/<pkg>/files) see them. The spellings listed (/storage/emulated/0, /storage/self/primary, /sdcard, /data/media/0 and Android's /mnt/user, /mnt/runtime, /mnt/pass_through forms; ".." and "." are collapsed first) are judged textually, any other path by other_scoped_resolved (relative paths against the cwd, symlinks). A link an earlier process made is found under the external-storage spellings (may_cross_made_link); a name relative to a directory fd by the fd's real path (other_scoped_at). A link into another package's directory is made with a dead target (apklayer_link_target): the next process follows it from anywhere, as the app's own data. A link to a parent (Android/data itself) in the app's own data is remembered beside it (keep_scoped_link). */
 static bool mapped_path(char **path);
 static int symlinks_made;
 /* apklayer patch: the links this process made, by their absolute path, so that only a path through one of them is resolved (every process makes a symlink at start-up,
@@ -706,6 +708,62 @@ void apklayer_note_symlink(const char *linkpath)  /* paths_preload.c: the proces
     else __atomic_store_n(&links_unknown, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&links_lock);
 }
+/* apklayer patch: a link in the app's own data that leads to a parent of another package's scoped directory (Android/data itself, the storage root) is followed by
+ * a later process too, and nothing about a path under it says so. Its path is kept beside the app's data (<root>/scoped-links, outside the app's /data), and a
+ * process that learns its package reads them back (apklayer_map_own_data). */
+static void note_own_link(const char *linkpath, const struct own_data *o)
+{
+    static const char *const spellings[] = { "/data/data/", "/data/user/0/" };
+    char other[512];
+    apklayer_note_symlink(linkpath);
+    size_t k = strlen(o->pkg);
+    for (int i = 0; i < 2; i++) {  /* the app's other names for the same place */
+        size_t n = strlen(spellings[i]);
+        if (strncmp(linkpath, spellings[i], n) || strncmp(linkpath + n, o->pkg, k) || linkpath[n + k] != '/') continue;
+        if ((size_t)snprintf(other, sizeof other, "%s%s%s", spellings[1 - i], o->pkg, linkpath + n + k) < sizeof other) apklayer_note_symlink(other);
+    }
+}
+static void load_scoped_links(const struct own_data *o)
+{
+    char file[PATH_MAX], line[512];
+    snprintf(file, sizeof file, "%s-scoped-links", o->dir);
+    FILE *f = fopen(file, "re");
+    if (!f) return;
+    __atomic_store_n(&symlinks_made, 1, __ATOMIC_RELEASE);
+    while (fgets(line, sizeof line, f)) { line[strcspn(line, "\n")] = 0; if (line[0] == '/') note_own_link(line, o); }
+    fclose(f);
+}
+static void keep_scoped_link(const char *linkpath, const char *host)
+{
+    const struct own_data *o = __atomic_load_n(&own_data, __ATOMIC_ACQUIRE);
+    char parent[PATH_MAX], file[PATH_MAX], primary[PATH_MAX];
+    if (!o || !linkpath || linkpath[0] != '/' || !storage_env[0] || strlen(linkpath) >= 512) return;
+    size_t s = strlen(storage_env);
+    static const char *const aliases[] = { "/self/.sdcard", "/self/primary" };  /* storage_path's names of emulated/0 */
+    for (int i = 0; i < 2 && !strncmp(host, storage_env, s); i++) {
+        size_t a = strlen(aliases[i]);
+        if (!strncmp(host + s, aliases[i], a) && (!host[s + a] || host[s + a] == '/')
+            && (size_t)snprintf(primary, sizeof primary, "%s/emulated/0%s", storage_env, host + s + a) < sizeof primary) { host = primary; break; }
+    }
+    size_t n = strlen(host);
+    while (n > 1 && host[n - 1] == '/') n--;
+    int above = 0;
+    static const char *const scoped[] = { "data", "obb" };
+    for (int i = 0; i < 2 && !above; i++) {
+        snprintf(parent, sizeof parent, "%s/emulated/0/Android/%s", storage_env, scoped[i]);
+        above = !strncmp(parent, host, n) && (!parent[n] || parent[n] == '/' || n == 1);
+    }
+    if (!above) return;
+    note_own_link(linkpath, o);
+    snprintf(file, sizeof file, "%s-scoped-links", o->dir);
+    long fd = syscall(SYS_openat, AT_FDCWD, file, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    char entry[514];
+    int len = snprintf(entry, sizeof entry, "%s\n", linkpath);
+    if (syscall(SYS_write, fd, entry, len) != len) { /* a full disk: the link is only known to this process */ }
+    syscall(SYS_close, fd);
+}
+
 static int may_cross_made_link(const char *path)
 {
     if (__atomic_load_n(&links_unknown, __ATOMIC_ACQUIRE)) return 1;
@@ -1090,7 +1148,7 @@ static int proc_net_unix_denied(const char *path)
 /* apklayer patch: the target to store for a new symlink. Another package's scoped directory becomes a dead one, so that following the link finds nothing, as on Android, in
  * any later process too. The app's own data, its installed code and the shared storage are stored by their host path (`buf`, PATH_MAX bytes): the kernel follows a link past the
  * path layer, and /data/user/0/<pkg>/... named nothing there (Starling's merged game files were 51 dead links). apklayer_link_spelling gives the app its own text back. */
-const char *apklayer_link_target(const char *target, char *buf)
+const char *apklayer_link_target(const char *linkpath, const char *target, char *buf)
 {
     if (!target || target[0] != '/') return target;
     char *flat = collapsed(target), *host = flat ? flat : (char *)target;
@@ -1099,6 +1157,7 @@ const char *apklayer_link_target(const char *target, char *buf)
     else if (__atomic_load_n(&own_data, __ATOMIC_ACQUIRE)) {
         bool storage = storage_path(&host);  /* a removable drive's path has no way back to its Android name: that link keeps its text */
         if ((storage ? !strncmp(host, storage_env, strlen(storage_env)) : own_data_path(&host) || own_apk_path(&host)) && strlen(host) < PATH_MAX) stored = strcpy(buf, host);
+        if (storage) keep_scoped_link(linkpath, stored);
         if (host != flat && host != target) free(host);
     }
     free(flat);

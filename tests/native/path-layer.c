@@ -35,6 +35,14 @@ int main(int argc, char **argv) {
         return 1;
     }
     strcpy(tmpl, getenv("APKLAYER_STORAGE"));
+    if (argc > 1 && !strcmp(argv[1], "scoped-later")) {  /* a later run of the app: the links its earlier run made to Android/data still hide the others */
+        char own[512];
+        snprintf(own, sizeof own, "%s/own", tmpl);
+        ((void (*)(const char *, long, const char *, const char *))dlsym(RTLD_DEFAULT, "apklayer_map_own_data"))("p.kg", 12345, "3003,9997", own);
+        assert(access("/data/data/p.kg/files/lnk/p.kg", F_OK) == 0 && access("/data/user/0/p.kg/files/lnk/p.kg", F_OK) == 0);
+        assert(access("/data/user/0/p.kg/files/lnk/other/secret", F_OK) != 0 && access("/data/data/p.kg/files/up/Android/data/other/secret", F_OK) != 0);
+        return 0;
+    }
     assert(mkdir("/storage/t", 0700) == 0 && access(in("t"), F_OK) == 0);
     int fd = creat("/storage/t/a", 0600);
     assert(fd >= 0 && access(in("t/a"), F_OK) == 0);
@@ -94,6 +102,13 @@ int main(int argc, char **argv) {
         assert(getxattr("/storage/t/b", "user.apklayer", buf, sizeof buf) == 1 && removexattr("/storage/t/b", "user.apklayer") == 0);
     else
         assert(errno != ENOENT);
+    /* another package's Android/data, made before the process knows its own package */
+    assert((mkdir("/storage/emulated", 0700) == 0 || errno == EEXIST) && (mkdir("/storage/emulated/0", 0700) == 0 || errno == EEXIST));
+    assert(mkdir("/storage/emulated/0/Android", 0700) == 0 && mkdir("/storage/emulated/0/Android/data", 0700) == 0 && mkdir("/storage/emulated/0/Android/data/p.kg", 0700) == 0);
+    assert(mkdir("/storage/emulated/0/Android/data/other", 0700) == 0);
+    fd = creat("/storage/emulated/0/Android/data/other/secret", 0600);
+    assert(fd >= 0);
+    close(fd);
     /* the app's own /data/data/<pkg>, /data/user/0/<pkg> and /data/user_de/0/<pkg> (paths.c apklayer_map_own_data), not other packages' */
     void (*map_own)(const char *, long, const char *, const char *) = (void (*)(const char *, long, const char *, const char *))dlsym(RTLD_DEFAULT, "apklayer_map_own_data");
     assert(map_own);
@@ -113,6 +128,11 @@ int main(int argc, char **argv) {
     close(walk);
     assert(mkdir("/data/user_de/0/p.kg/d", 0700) == 0 && access(in("own/device/d"), F_OK) == 0);
     assert(access("/data/data/p.kgx/files/x", F_OK) != 0 && access("/data/data/other/files/x", F_OK) != 0 && access("/data/user/0/other/files/x", F_OK) != 0);
+    assert(symlink("/storage/emulated/0/Android/data", "/data/data/p.kg/files/lnk") == 0 && symlink("/sdcard", "/data/user/0/p.kg/files/up") == 0);
+    pid_t later = fork();
+    if (later == 0) { execv("/proc/self/exe", (char *[]){argv[0], "scoped-later", NULL}); _exit(127); }
+    int ended;
+    assert(waitpid(later, &ended, 0) == later && WIFEXITED(ended) && WEXITSTATUS(ended) == 0);
     /* a program the app runs from its data dir maps them too (exec_preload.c: the path, and APKLAYER_OWN_DATA in its environment) */
     assert(symlink("/bin/sh", "/data/data/p.kg/files/sh") == 0);
     pid_t child = fork();
@@ -150,7 +170,7 @@ int main(int argc, char **argv) {
         CK(lstat("/data/user/0", &l) == 0 && S_ISDIR(l.st_mode) && lstat("/data/user_de/0", &l) == 0 && S_ISDIR(l.st_mode));
         CK(lstat("/data/user", &l) == 0 && S_ISDIR(l.st_mode) && stat("/data/data", &l) == 0 && S_ISDIR(l.st_mode));
         /* /sdcard -> /storage/self/primary -> /storage/emulated/0 */
-        assert(mkdir(in("emulated"), 0700) == 0 && mkdir(in("emulated/0"), 0700) == 0);
+        assert(access(in("emulated/0"), F_OK) == 0);  /* made above */
         CK(lstat("/sdcard", &l) == 0 && S_ISLNK(l.st_mode) && readlink("/sdcard", got, sizeof got) == 21 && !memcmp(got, "/storage/self/primary", 21));
         CK(lstat("/storage/self/primary", &l) == 0 && S_ISLNK(l.st_mode) && readlink("/storage/self/primary", got, sizeof got) == 19 && !memcmp(got, "/storage/emulated/0", 19));
         CK(stat("/sdcard", &l) == 0 && S_ISDIR(l.st_mode) && stat("/storage/emulated/0", &a) == 0 && l.st_ino == a.st_ino && l.st_dev == a.st_dev);
