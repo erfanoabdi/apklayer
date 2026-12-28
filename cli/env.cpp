@@ -533,10 +533,6 @@ std::vector<std::string> hostJvmArgs(const Layout& l, const Instance& inst, Nati
                                   // idle wakeups: HotSpot's monitor deflation thread checks every 250 ms in every JVM (4 wakeups/s each, ~10 JVMs in an always-on
                                   // instance with Play services); once a second is enough for its threshold check (the 60 s guaranteed pass is unchanged)
                                   "-XX:+UnlockDiagnosticVMOptions", "-XX:AsyncDeflationInterval=1000",
-                                  // HotSpot's type check of every class outside the JDK: the framework's and the app's converted ones (whose stack maps are
-                                  // ours, not the app's). Off: a phone's start 7.5 -> 6.8 s with a spare, 13.8 -> 13.2 s cold (X23, F-Droid). The install checks
-                                  // the classes' structure (VerifyInstall); the app's native code runs as the same user anyway
-                                  "-XX:-BytecodeVerificationRemote",
                                   "@" + join(l.root, "runtime/host/jvm.args"), "-Drobolectric.offline=true",
                                   "-Drobolectric.dependency.dir=" + frameworkDependencyDir(l), "-Dapklayer.native=" + n, "-Dapklayer.androidlibs=" + l.androidLibs,
                                   "-Drobolectric.windowManager.useRequestedSize=true",
