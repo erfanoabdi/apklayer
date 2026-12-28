@@ -9,6 +9,12 @@
 ## 2026-12-28: the 0.5.28 Sailfish RPM does not install
 - `pkcon install-local` on a Volla Phone 22 (5.2.0.22): nothing provides libX11; `rpm --test` also names libXext, libxcb, libgbm, libnativewindow and Android's libc. All from `usr/lib/apklayer/angle`, which the Sailfish spec now leaves out. Not built yet: the next release's job is the check.
 
+## 2026-12-28: Ubuntu Touch X23 round: frozen manager (#18), Android's clock, smaller new-user fixes
+- #18, the window frozen after switching away during setup: reproduced and fixed. Commands the manager started carried its Lomiri app name (`DESKTOP_FILE_HINT`); a Wayland client of theirs that connected while the manager was suspended (the stack's start at the end of setup) was added to the app by qtmir, which then never resumed it (process state T). The CLI now drops `APP_ID`/`DESKTOP_FILE_HINT`/`APP_DESKTOP_FILE_PATH` after the drawer launch's shell started. Checked on the X23 (cross-built CLI beside the click's files): 0.5.28 stays stopped after switching back, the fixed one resumes.
+- Framework code saw the wall clock as the uptime (Robolectric's `ShadowSystem.currentTimeMillis`): Fossify Clock showed 2:02 AM, 1 January. Fixed; checked on the X23 by replacing the class in the installed `native-runtime.jar`.
+- Manager: the user's apps first in the Apps list. `ui wait` waits through a busy main thread. `install` no longer says "cannot run update-desktop-database/xdg-mime". Manager built on x86_64; these three not run on the phone.
+- Measured on the X23: F-Droid from a stopped instance 15.5 s to its first frame (stack ready 2.2 s, app loader 4.1 s, hub registered 6.9 s, `onCreate` done 10.2 s, activity 12.7 s); with the instance up 8-12 s. Not changed.
+
 ## 2026-12-28: "Remove account" in Android's Settings crashed it
 - Report (owner, NVIDIA PC): Google refuses the saved login ("User needs to (re)enter credentials"); the account could not be removed: the hub let only the account type's authenticator do it (SecurityException in Settings). A system app with the system uid may remove any account now, as on Android; the authenticator is still asked. In package 0.5.28+git20261228.5034.96027dcd on that PC; the button itself was not pressed again (the account was removed with the instance stopped).
 

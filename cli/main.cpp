@@ -178,6 +178,10 @@ int main(int argc, char** argv) {
         die("instance " + id + " is locked (encrypted data): `apklayer --instance " + id + " encrypt unlock`");
     bool opens = args[0] == "open" && (args.size() == 2 || args.size() == 3);  // run with a host file as the intent's data (cli/open.cpp)
     if ((opens || (args[0] == "run" && args.size() == 2)) && !inDaemon) startLomiriAppShell(layout, id, args[0] == "run" ? args[1] : "");  // in the drawer launch's unit, before it is left
+    // Lomiri's name for the app that started this command (from the manager: Apklayer's). No other process may carry it: qtmir gives a Wayland
+    // client that does to that app, and one that came while the app was suspended (the stack's start during a setup left in the background)
+    // left the app stopped for good (issue #18)
+    for (const char* k : {"APP_ID", "DESKTOP_FILE_HINT", "APP_DESKTOP_FILE_PATH"}) unsetenv(k);
     bool local = kLocal.count(args[0]) && !(inFlatpak() && args[0] == "setup");  // the Flatpak's setup starts a stack: the daemon's, as every command's
     // an install is apklayerd's work and needs the instance's hub: with the screen off both stay frozen unless someone outside them thaws them (cli/unit.h)
     if (!inDaemon && (args[0] == "install" || args[0] == "reconvert")) { enterOwnUnit("apklayer-" + id + "-" + args[0]); keepThawed(id); }

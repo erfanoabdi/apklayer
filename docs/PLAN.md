@@ -20,7 +20,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 ## Bugs
 - `apklayer setup --bundle <file>` without `--update` silently keeps the installed runtime.
 - Ubuntu Touch WhatsApp (#26): media download, logged-out screen and first-sync hang not explained; OMX allocator and microphone grant fixes not checked on a phone.
-- Ubuntu Touch: apklayer's window can stay frozen after switching away during setup, until Lomiri restarts (#18).
 - Ubuntu Touch: Lomiri has no window raise; Back to the caller's window is untested there.
 - Droidian: apps get no sensors when sensorfwd does not answer (Quintus: it cannot drive the vendor's AIDL sensors HAL; no device provider for that).
 - X11: PRIMARY not bridged (no middle-click paste into or out of apps).
