@@ -10,6 +10,7 @@
 #include "logs.h"
 #include "manage.h"
 #include "nested.h"
+#include "providers.h"
 #include "sandbox.h"
 #include "jit.h"
 #include "spare.h"
@@ -339,6 +340,9 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
         }
         sink.argv = {l.btload(), l.androidLibs, "libapklayer_vdisplay.so", "--main", title, std::to_string(self), getenvOr("APKLAYER_DISPLAY_WIDTH", "720"), getenvOr("APKLAYER_DISPLAY_HEIGHT", "1280")};
         sink.env = ne.env;
+        // graphics = device: the composer's copy cannot read the device gralloc's buffers, so a HAL virtual display only adds composer round trips
+        // before SurfaceFlinger composes with RenderEngine anyway (about 3 ms a frame on a Volla Quintus)
+        if (deviceGraphics(l, inst) && !getenv("APKLAYER_VDS_DEVICE")) sink.env["APKLAYER_VDS_DEVICE"] = "0";
         if (!appShell.empty()) sink.env["APKLAYER_SHELL"] = appShell;
         sink.env["APKLAYER_CLOSE_ENDS"] = std::to_string(self);  // the window closed before the app took it ends this launch (bridge/hals/graphics/display.c)
         sink.logFile = join(inst.logs(), "vdisplay-" + package + "-" + std::to_string(self) + ".log");

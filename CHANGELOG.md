@@ -6,6 +6,11 @@
 - Sensors: Droidian's sensorfwd uses libhardware's legacy sensors module; this vendor has only the AIDL `ISensors` multihal, so it waits for ever and nothing is its client.
 - `APKLAYER_AOT=off`: six apps started twice each, no crash.
 
+## 2026-12-28: Droidian touch to frame: no HAL virtual displays on a device gralloc
+- Traced on the Volla Quintus (uprobes: phoc, shell, libwayland, libhwui, libgui, SurfaceFlinger; one mono clock; uinput touches). The composer's copy cannot read the device gralloc's buffers, so every window frame was composed by RenderEngine after several composer round trips for nothing. With `graphics = device` the CLI now starts the window sinks with `APKLAYER_VDS_DEVICE=0`.
+- F-Droid, 24 scripted drags, two runs each: SurfaceFlinger composite to the sink's buffer 7.5 ms median (p90 10) -> 4.7 (6.4); app swap to phoc commit 11-12 -> 9.6-10. First move to the first phoc commit stays about 60 ms plus scan-out (58-63 both ways; the vsync phase moves it more than the change).
+- Rest of that time: shell 0.5 ms after phoc's send; about 25 ms until the RenderThread starts (frame wait and the app's own work); 10 ms draw; SurfaceFlinger's latch 0-16 ms; 5 ms GPU composition. phoc itself takes 6 ms from the kernel event to the shell. A tap on a button in a scrollable view shows its ripple 100 ms late by Android's own tap timeout.
+
 ## 2026-12-28: the 0.5.28 Sailfish RPM does not install
 - `pkcon install-local` on a Volla Phone 22 (5.2.0.22): nothing provides libX11; `rpm --test` also names libXext, libxcb, libgbm, libnativewindow and Android's libc. All from `usr/lib/apklayer/angle`, which the Sailfish spec now leaves out. Not built yet: the next release's job is the check.
 

@@ -15,7 +15,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - WhatsApp calls: not checked with a working sound server (this phone's PulseAudio segfaults).
 - Vendor codec service can deadlock and needs a reboot.
 - `APKLAYER_AOT=off` crashed in libjvm once; not reproduced since.
-- First response to a touch is about 85 ms (UBports 31 ms).
+- First response to a touch is about 60-85 ms (UBports 31 ms): every frame is GPU-composed (the composer cannot copy device gralloc buffers).
 
 ## Bugs
 - Resizing a desktop window never recreates activities, so apps that lay out once keep the old layout (NewPipe after unmaximize).
