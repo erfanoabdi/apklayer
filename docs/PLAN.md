@@ -31,6 +31,9 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Camera1 front preview in a portrait window once not mirrored (1 of 6 runs).
 - UT: slow start (F-Droid 6.7 s with a spare, 13 s cold), F-Droid stalls, a few late scroll frames.
 - UT: the first starts after an update are slower until an idle instance has made the AOT cache (about 2 min).
+
+- Camera1 front preview in a portrait window is wrong in about 1 run of 10 under CPU load (not mirrored, a quarter black); the frames the app gets are right.
+- UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
 - Video encoding is software only (needs an Android-side build; the server is in the owner's use).
 - AIDA64 aborts at render scale 200 (NVIDIA PC).

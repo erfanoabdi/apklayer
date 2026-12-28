@@ -16,6 +16,9 @@ Ubuntu Touch X23, the 0.5.29 click of the release dry run, F-Droid, medians of 4
 - A runtime jar replaced in place left every start instrumenting the framework (silently, F-Droid 13.7 -> 24 s): the CLI now sets the runtime up again and says why. Checked with the instrumented jars dated back.
 - The 0.5.29 click installs over 0.5.28 and sets up (65 s). `com.lomiri.click.Install` registered it for all users and left the phone user's own 0.5.28 registration (`click list`); `click register --user` fixed that (a phone-side state, not looked into).
 
+## 2026-12-28: Camera1 front preview, reproduced, not fixed
+- `CAMERA1=1 tests/vm/camera-portrait.py` on the x86_64 MacBook (private virtual KWin): 21 of 21 pass idle; with busy loops on the cores 3 of 22 failed, all at the front camera's portrait preview: a quarter of the window black and the bars not mirrored; a second picture 1.5 s later mirrored but still a quarter black. The app's NV21 frames are right in the same runs and five new TextureView frames had arrived, so it is the preview window's transform (cameraserver's side or the camera HAL, both Android-side).
+
 ## 2026-12-28: `ui wait` with a busy main thread, checked
 - The fix of 31384d3b: an app that blocks its main thread for 8 s, `apklayer ui wait text=ready` (default 10 s) finds the text after 7.9 s (x86_64 MacBook).
 
