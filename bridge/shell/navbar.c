@@ -2,6 +2,7 @@
  * bar with Back only (a triangle, left of the centre; no Home or Recents: the compositor has its own, owner 2026-11-09); light or dark like the instance. */
 #define _GNU_SOURCE
 #include "navbar.h"
+#include "damage.h"
 
 #include <cairo.h>
 #include <math.h>
@@ -145,7 +146,7 @@ void navbar_update(struct navbar *n, int y, int lw, int lh, int scale, int dark,
     n->shown = 1;
     if (n->remote) { n->send(n->ctx, n->fd, pw, ph); return; }
     wl_surface_attach(n->surface, n->buffer, 0, 0);
-    wl_surface_damage_buffer(n->surface, 0, 0, pw, ph);
+    surface_damage(n->surface, 0, 0, pw, ph);
     wl_surface_commit(n->surface);
 }
 

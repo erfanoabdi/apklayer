@@ -60,7 +60,7 @@ void keymap_overlay_draw(struct window *w, void (*draw)(cairo_t *, int, int, voi
     munmap(map, len);
     wp_viewport_set_destination(vp, lw, lh);
     wl_surface_attach(surf, nb, 0, 0);
-    wl_surface_damage_buffer(surf, 0, 0, pw, ph);
+    surface_damage(surf, 0, 0, pw, ph);
     wl_surface_commit(surf);
     if (buf) wl_buffer_destroy(buf);
     buf = nb;

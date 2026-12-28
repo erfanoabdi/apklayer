@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "decor.h"
+#include "damage.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -86,7 +87,7 @@ void decor_update(struct decor *d, int logical_w, int scale, int maximized, int 
     d->focused = focused;
     decor_draw(d->map, pw, ph, logical_w, maximized, hover, focused, d->title, d->dark, button_x);
     wl_surface_attach(d->surface, d->buffer, 0, 0);
-    wl_surface_damage_buffer(d->surface, 0, 0, pw, ph);
+    surface_damage(d->surface, 0, 0, pw, ph);
     wl_surface_commit(d->surface);
 }
 
