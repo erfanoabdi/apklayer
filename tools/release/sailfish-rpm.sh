@@ -2,9 +2,24 @@
 # sailfish-rpm.sh <version> <prebuilts dir> <out dir>: the Sailfish OS RPMs (aarch64) of this tree's HEAD, built in the Sailfish OS build root
 # (rpm/Dockerfile: the Platform SDK's SailfishOS-5.0.0.62 aarch64 target as a native aarch64 container; docs/HALIUM.md "Building for Sailfish OS")
 # the way .github/workflows/release.yml builds them: apklayer and apklayer-devel (rpm/apklayer.spec), and what Sailfish's repositories lack:
-# temurin-25-jdk, libmd, libbsd, libunwind (rpm/*.spec, sources in rpm/sources); apklayer-manager's Slint (sailfish-slint.sh). Needs docker on an aarch64 host (the Mac's OrbStack, GitHub's
+# temurin-25-jdk, libmd, libbsd, libunwind (rpm/*.spec, sources in rpm/sources); apklayer-manager's Slint (sailfish-slint.sh). Fails when the
+# RPMs do not install in a fresh build root (--check). Needs docker on an aarch64 host (the Mac's OrbStack, GitHub's
 # ubuntu-24.04-arm), 7z (or 7zz), curl; downloads go to $APKLAYER_SAILFISH_CACHE (default ~/.cache/apklayer/sailfish) once. The RPMs land in <out dir>.
 set -eu
+if [ "${1:-}" = --check ]; then  # in a fresh build root (no build dependencies): <version>; the RPMs install and every program of theirs finds its libraries
+    # as `pkcon install-local` on the phone resolves them, from Sailfish's repositories: 0.5.28 could not be installed and nothing tried it
+    zypper -n --no-gpg-checks in --no-recommends --allow-unsigned-rpm /out/apklayer-"$2"-*.rpm /out/temurin-25-jdk-*.rpm /out/libmd-*.rpm \
+        /out/libbsd-*.rpm /out/libunwind-*.rpm || [ $? -eq 106 ] || { echo "sailfish-rpm: the RPMs do not install" >&2; exit 1; }
+    rpm -q apklayer >/dev/null || { echo "sailfish-rpm: the RPMs do not install" >&2; exit 1; }
+    # bionic_translation's own libraries (*_bio.so) are on apklayer's own search path
+    missing="$(rpm -ql apklayer | while read -r f; do
+        [ -f "$f" ] && [ ! -L "$f" ] && [ "$(head -c4 "$f" | tail -c3)" = ELF ] || continue
+        ldd "$f" 2>/dev/null | awk -v f="$f" '/not found/ && $1 !~ /_bio\.so/ { print f ": " $1 }'
+    done)"
+    [ -z "$missing" ] || { printf 'sailfish-rpm: libraries no requirement brings:\n%s\n' "$missing" >&2; exit 1; }
+    echo "sailfish-rpm: the RPMs install"
+    exit 0
+fi
 if [ "${1:-}" = --in-root ]; then  # inside the build root: <version>; /work the tree, /cache the sources and prebuilts, /out the RPMs
     version="$2" top=/root/rpmbuild
     zyp() { zypper "$@" || [ $? -eq 106 ]; }  # 106: a repository could not be refreshed (releases.jolla.com drops connections); the install went on
@@ -62,6 +77,8 @@ git archive --prefix="apklayer-$version/" -o "$cache/apklayer-$version.tar.gz" H
 # the Java libraries this machine already fetched (fetch-dep.py looks in ~/.cache/apklayer/deps): no second download from Maven
 deps="$HOME/.cache/apklayer/deps"; mkdir -p "$deps"
 bt=""; [ -z "${APKLAYER_BIONIC_TRANSLATION:-}" ] || bt="-v $APKLAYER_BIONIC_TRANSLATION:/bt:ro -e APKLAYER_BIONIC_TRANSLATION=/bt"  # a local checkout: no network
+rm -f "$out"/apklayer-"$version"-*.rpm "$out"/apklayer-devel-"$version"-*.rpm
 docker run --rm --platform linux/arm64 $bt -v "$src:/work:ro" -v "$deps:/root/.cache/apklayer/deps:ro" -v "$cache:/cache" -v "$out:/out" "$image" sh /work/tools/release/sailfish-rpm.sh --in-root "$version"
 rm -f "$cache/apklayer-$version.tar.gz"
+docker run --rm --platform linux/arm64 -v "$src:/work:ro" -v "$out:/out:ro" "$image" sh /work/tools/release/sailfish-rpm.sh --check "$version"
 ls -l "$out"/*.rpm

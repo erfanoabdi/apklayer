@@ -416,7 +416,7 @@ come from Sailfish's own repositories (zypper in the container). Toolchain: gcc 
 `docker rmi apklayer-sailfish-build:5.0.0.62` frees the image. CI: job `sailfish` in `.github/workflows/release.yml` (the `*.aarch64.rpm` release assets).
 
 RPMs (`rpm/*.spec`): `apklayer` (meson `--prefix=/usr -Dandroid_runtime=false`, like debian/rules, and apklayer-manager, below) and `apklayer-devel`, plus what Sailfish 5.0's repositories and Chum lack: `temurin-25-jdk` (Adoptium's aarch64 JDK 25.0.5+8, runs on the Quintus' glibc 2.30 (checked),
-repackaged unchanged at `/usr/lib/jvm/temurin-25-jdk`; the apklayer RPM requires it: building OpenJDK from source in the target is hours of work for the same bits),
+repackaged without `lib/src.zip` at `/usr/lib/jvm/temurin-25-jdk`; the apklayer RPM requires it: building OpenJDK from source in the target is hours of work for the same bits),
 `libmd`, `libbsd`, `libunwind` (built from source). Sailfish-specific changes the tree needed: libdl linked explicitly (glibc < 2.34), linux_compat.h
 for the new mount API and pidfd_open, SYS_statx, bionic_translation compat patches (no `Elf64_Relr`, gcc 10's `-std=c++20`), and the runtime
 bundle unpacked as `zstd -dc | tar -x` (BusyBox tar has no `--zstd`; gnu-tar conflicts with busybox-symlinks-tar).
@@ -438,9 +438,9 @@ through invoker, it shows the Apps list of the `ut` instance with the installed 
 reach it (an app's page, the Instances page). No keyboard input in it (Lipstick has no text-input protocol), no clipboard. The RPM grows from
 ~2.5 to 9.0 MB (libslint_cpp 13 MB unpacked).
 
-Install (root): `pkcon install-local apklayer-*.aarch64.rpm temurin-25-jdk-*.rpm libbsd-*.rpm libmd-*.rpm libunwind-*.rpm` (unsigned local RPMs; zstd and
-elfutils-libelf come from Jolla's repositories); `apklayer-binder.service` starts. As defaultuser: `apklayer setup` (no wget on Sailfish: `--bundle
-<apklayer-runtime-arm64-*.tar.zst>`). Space (2026-11-09): the Quintus' home is on the 6.8 GB system partition (`/dev/mapper/system_a`), `/userdata`
+Install (root): `pkcon install-local apklayer-*.aarch64.rpm temurin-25-jdk-*.rpm libbsd-*.rpm libmd-*.rpm libunwind-*.rpm` (unsigned local RPMs; zstd,
+elfutils-libelf and libgbm (mesa-llvmpipe-libgbm) come from Jolla's repositories; never `rpm -i --nodeps`); `apklayer-binder.service` starts. As defaultuser: `apklayer setup` (downloads with curl;
+`--bundle <apklayer-runtime-arm64-*.tar.zst>` for a local file). Space (2026-11-09): the Quintus' home is on the 6.8 GB system partition (`/dev/mapper/system_a`), `/userdata`
 (ext4, exec allowed, 225 GB) is separate, and a runtime takes ~1.6 GB per version (an update holds two plus the bundle). The RPM's `%post`
 makes `/userdata/apklayer` (mode 1777, kept when it exists); the first `apklayer setup` on a home file system below 16 GB, with that directory
 writable on another file system, moves `~/.local/share/apklayer` to `/userdata/apklayer/<user>/share` and leaves a symlink (cli/datamove.cpp).

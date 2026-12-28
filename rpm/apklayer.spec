@@ -45,8 +45,8 @@ Requires:       python3-gobject
 Requires:       zip
 Requires:       unzip
 Requires:       zstd
-# the runtime bundle's download (common/fetch.cpp); Sailfish has wget in Chum only: `apklayer setup --bundle <file>` works without
-Recommends:     wget
+# the runtime bundle's and F-Droid's downloads (common/fetch.cpp): Sailfish has curl, wget in Chum only
+Requires:       curl
 %{?systemd_requires}
 
 # Android's libraries (the runtime bundle brings them) have unversioned sonames, the host's are versioned: no requirement on any unversioned one,

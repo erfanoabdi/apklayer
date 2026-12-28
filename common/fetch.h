@@ -13,7 +13,7 @@ using Progress = std::function<void(double)>;  // 0..1, or -1 while the size is 
 // $XDG_CACHE_HOME/apklayer/downloads; $XDG_DATA_HOME/apklayer/runtime (<version>/ per runtime, current -> the one in use)
 std::string downloadsDir();
 std::string runtimeRoot();
-// url (http(s) through wget, file:// copied) to dest, written as dest.part and renamed when complete, then checked against sha256 (a mismatch
+// url (http(s) through wget, else curl; file:// copied) to dest, written as dest.part and renamed when complete, then checked against sha256 (a mismatch
 // removes it). Empty when it worked, else what failed.
 std::string fetch(const std::string& url, const std::string& sha256, const std::string& dest, const Progress& progress);
 // the same without a checksum: an index (releases.json, a repository's), whose own entries carry the checksums

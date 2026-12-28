@@ -33,8 +33,9 @@ bool safeName(const std::string& v) {
     return true;
 }
 
-// wget with its progress bar on stderr ("  45%[=====>   ]"): the last percentage seen goes to progress
-std::string wget(const std::string& url, const std::string& out, const Progress& progress) {
+// wget with its progress bar on stderr ("  45%[=====>   ]"), curl's ("####   45.0%") where there is no wget (Sailfish OS has it in Chum only):
+// the last percentage seen goes to progress
+std::string httpGet(const std::string& url, const std::string& out, const Progress& progress) {
     int err[2];
     if (pipe2(err, O_CLOEXEC) != 0) return "no pipe";
     pid_t pid = fork();
@@ -45,10 +46,12 @@ std::string wget(const std::string& url, const std::string& out, const Progress&
         dup2(devnull, 1);
         // a stalled server fails in minutes, not wget's default of 20 tries of 15 minutes each
         execlp("wget", "wget", "-q", "--tries=3", "--timeout=30", "--show-progress", "--progress=bar:force:noscroll", "-O", out.c_str(), "--", url.c_str(), nullptr);
+        if (errno == ENOENT)
+            execlp("curl", "curl", "-fL", "--progress-bar", "--retry", "2", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "30", "-o", out.c_str(), "--", url.c_str(), nullptr);
         _exit(127);
     }
     close(err[1]);
-    if (pid < 0) { close(err[0]); return "cannot start wget"; }
+    if (pid < 0) { close(err[0]); return "cannot start the download"; }
     std::string tail;
     char buf[4096];
     for (ssize_t got; (got = read(err[0], buf, sizeof buf)) != 0;) {
@@ -57,8 +60,8 @@ std::string wget(const std::string& url, const std::string& out, const Progress&
         size_t pct = tail.rfind('%');
         if (pct != std::string::npos && progress) {
             size_t start = pct;
-            while (start > 0 && isdigit(static_cast<unsigned char>(tail[start - 1]))) start--;
-            progress(start < pct ? atoi(tail.substr(start, pct - start).c_str()) / 100.0 : -1);
+            while (start > 0 && (isdigit(static_cast<unsigned char>(tail[start - 1])) || tail[start - 1] == '.')) start--;
+            progress(start < pct ? atof(tail.substr(start, pct - start).c_str()) / 100.0 : -1);
         } else if (progress) progress(-1);
         if (tail.size() > 8192) tail.erase(0, tail.size() - 512);
     }
@@ -66,8 +69,8 @@ std::string wget(const std::string& url, const std::string& out, const Progress&
     int st = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return "";
-    if (WIFEXITED(st) && WEXITSTATUS(st) == 127) return "wget is not installed";
-    return "download failed (wget status " + std::to_string(WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st)) + "): " + url;
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 127) return "neither wget nor curl is installed";
+    return "download failed (status " + std::to_string(WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st)) + "): " + url;
 }
 
 std::string copyFile(const std::string& from, const std::string& to, const Progress& progress) {
@@ -100,7 +103,7 @@ namespace {
 std::string get(const std::string& url, const std::string& part, const Progress& progress) {
     if (std::string e = mkdirs(part.substr(0, part.rfind('/'))); !e.empty()) return e;
     return url.rfind("file://", 0) == 0 ? copyFile(fileUriPath(url), part, progress)
-         : url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0 ? wget(url, part, progress) : "not a download URL: " + url;
+         : url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0 ? httpGet(url, part, progress) : "not a download URL: " + url;
 }
 }  // namespace
 
