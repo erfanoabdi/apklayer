@@ -62,7 +62,7 @@ Consequences:
   Waydroid's libhidl 0001-0005, 0007 (they switch one ProcessState between drivers and wait for/re-new the service manager; apklayer runs
   no hwservicemanager, so a listed HAL goes to the host first) and 0008 (their `/system/etc/hosthals.xml`). Not ported: 0006 (vendor
   passthrough paths; ours will be bionic_translation's sphal namespace). The HIDL interface library ABI is unchanged.
-- **Allow-list generation** (done 2026-11-05): `apklayer providers set <domain> device` (vibrator, camera, sensors by hand; refused for gnss)
+- **Allow-list generation** (done 2026-11-05): `apklayer providers set <domain> device` (vibrator, camera; refused for sensors and gnss)
   records `provider = "device"`; the CLI (at once) and the stack (at start and reload) write `<instance data>/apklayer/host_hals.conf`
   with that domain's AIDL interfaces and HIDL packages and start no apklayer front for it; with that file present the CLI's
   environment points the host contexts at `/dev/binderfs/binder` and `/dev/binderfs/hwbinder` unless `APKLAYER_HOST_BINDER` /
@@ -122,10 +122,6 @@ GPU (Mali-G57 through Android's libEGL) in apklayer's processes; the vendor libr
   Lomiri needs a human check.
 
 ## Location on the phones (2026-11-05)
-Sensors = device (by hand only: `apklayer providers set sensors device`): for a vendor with an AIDL `ISensors` HAL that the OS's sensorfw
-cannot drive (Volla Quintus). SensorService talks to the vendor HAL through the host binder; the HAL has one client, so never beside a working
-sensorfw.
-
 Never the GNSS HAL (its one client is the OS's location service): a GNSS backend over that service (bridge/hals/gnss, `providers set gnss <backend>`).
 - Ubuntu Touch: no GeoClue (`org.freedesktop.GeoClue2` is not activatable; the geoclue backend's probe() is -1); `com.lomiri.location.Service`
   on the system bus (lomiri-location-serviced, dbus-cpp). The `lomiri` backend (probe 10) gets real fixes there as an unconfined client:

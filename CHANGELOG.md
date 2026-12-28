@@ -6,10 +6,6 @@
 - Sensors: Droidian's sensorfwd uses libhardware's legacy sensors module; this vendor has only the AIDL `ISensors` multihal, so it waits for ever and nothing is its client.
 - `APKLAYER_AOT=off`: six apps started twice each, no crash.
 
-## 2026-12-28: Halium sensors = device (a vendor's AIDL ISensors)
-- Volla Quintus: sensorfwd cannot drive the vendor's AIDL sensors HAL, so apps had none. `apklayer providers set sensors device` routes `android.hardware.sensors.ISensors` to the device (the host binder, as vibrator and camera), declares the device's HAL block in the instance's VINTF and its sensor features from `/vendor/etc/permissions`; SensorService is the HAL's client, no front of ours. By hand only: the HAL takes one client, which is sensorfw's where that works.
-- Checked on the phone (cross-built CLI, the one class replaced in host-classes.jar): the NDK probe lists 22 real sensors and reads 50 accelerometer events in 1 s (gravity 9.69); Trail Sense's compass shows a heading. The fake backend's probe still passes. Not checked: auto-rotate in a game, sensors left on if the stack is killed while an app reads them.
-
 ## 2026-12-28: Droidian touch to frame: no HAL virtual displays on a device gralloc
 - Traced on the Volla Quintus (uprobes: phoc, shell, libwayland, libhwui, libgui, SurfaceFlinger; one mono clock; uinput touches). The composer's copy cannot read the device gralloc's buffers, so every window frame was composed by RenderEngine after several composer round trips for nothing. With `graphics = device` the CLI now starts the window sinks with `APKLAYER_VDS_DEVICE=0`.
 - F-Droid, 24 scripted drags, two runs each: SurfaceFlinger composite to the sink's buffer 7.5 ms median (p90 10) -> 4.7 (6.4); app swap to phoc commit 11-12 -> 9.6-10. First move to the first phoc commit stays about 60 ms plus scan-out (58-63 both ways; the vsync phase moves it more than the change).

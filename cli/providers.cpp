@@ -19,12 +19,11 @@ namespace apklayer {
 namespace {
 // The hardware domains: the Android-side front (library, vintf fragment: repo path) when backends run in one; for the "device" provider the
 // device's HAL names reached through the host binder contexts (AIDL interfaces, HIDL packages: docs/HALIUM.md); for the domains the stack
-// serves itself, what that is (offered as the choice "apklayer"). GNSS has no device provider: that HAL takes one client, which on a Halium
-// device is the OS's own location service; audio neither (the OS's PulseAudio holds the device's audio HAL). Sensors have one for a vendor's
-// AIDL HAL that the OS's sensorfw cannot drive: chosen by hand only, as it takes the HAL from any client it has (docs/HALIUM.md).
+// serves itself, what that is (offered as the choice "apklayer"). Sensors and GNSS have no device provider: those HALs take one client, which
+// on a Halium device is the OS's own (sensorfw, its location service); audio neither (the OS's PulseAudio holds the device's audio HAL).
 struct Domain { const char* name; const char* front; const char* manifest; const char* device; const char* own; };
 const Domain kDomains[] = {
-    {"sensors", "libapklayer_sensors.so", "aosp/hals/sensors/manifest.xml", "android.hardware.sensors.ISensors", nullptr},
+    {"sensors", "libapklayer_sensors.so", "aosp/hals/sensors/manifest.xml", nullptr, nullptr},
     {"gnss", "libapklayer_gnss.so", "aosp/hals/gnss/manifest.xml", nullptr, nullptr},
     {"vibrator", "libapklayer_vibrator.so", "aosp/hals/vibrator/manifest.xml",
      "android.hardware.vibrator.IVibrator android.hardware.vibrator.IVibratorManager android.hardware.vibrator", nullptr},
@@ -170,7 +169,7 @@ struct Candidate {
 };
 
 // the device's HAL works for this domain (cli/device_hals.cpp): then it is the domain's default, before every backend
-bool deviceWorks(const Layout& l, const Domain& d) { return d.device && probeDeviceHal(l, d.name).quality > 0; }  // quality 0: by hand only
+bool deviceWorks(const Layout& l, const Domain& d) { return d.device && probeDeviceHal(l, d.name).quality > 0; }
 
 // every choice of a domain with its probe answer: the plugin backends, then the device's HAL and the stack's own where the domain has them
 std::vector<Candidate> candidates(const Layout& l, const Domain& d) {
