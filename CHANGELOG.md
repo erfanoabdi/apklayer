@@ -6,6 +6,9 @@
 - Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
 - The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
 
+## 2026-12-28: no runtime setup under 2 GB behind a sparse /home
+- `Layout::setUpBundle` refuses there with the reason. Syntax-checked; not run on a phone.
+
 ## 2026-12-28: Phone 22's system partition filled again (package update)
 - The first launch after upgrading the package set the runtime up again (instrumented framework, JDK image) and took the last 570 MB: rewritten files take new blocks in the sparse /home image, deleted ones are not given back. Writes to /home failed (I/O errors on dm-1) until `apklayer` and `temurin-25-jdk` were removed (148 MB free after). Not rebooted.
 - Files app before that: opens, lists Download, opens a folder; no reboot. The Settings free-space figure of the new build was not checked.

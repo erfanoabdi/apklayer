@@ -1,3 +1,4 @@
+#include "backing.h"
 #include "layout.h"
 
 #include "halium.h"
@@ -106,6 +107,15 @@ bool Layout::setUpBundle(bool fatal) const {
         const std::string newer = staleInstrumented(*this);
         if (newer.empty() || unlink(mark.c_str()) != 0) return true;
         fprintf(stderr, "apklayer: %s changed since the framework was instrumented: setting up again\n", newer.c_str());
+    }
+    // behind a sparse /home (Sailfish) a setup's rewritten files take new room on the small partition under it and deleted ones give none back:
+    // a full one stops the phone booting (Phone 22, 570 MB left, an update's setup)
+    if (const long long behind = backingFree(native); behind >= 0 && behind < 2048ll << 20) {
+        const std::string why = "not setting up the Android runtime: only " + std::to_string(behind >> 20) +
+                                " MB are free on the partition that holds your home directory, and 2048 are needed (docs/HALIUM.md)";
+        if (fatal) die(why);
+        fprintf(stderr, "apklayer: %s\n", why.c_str());
+        return false;
     }
     Spawn setup;
     setup.argv = {"sh", join(root, "tools/setup-runtime.sh"), native, join(build, "native")};
