@@ -6,6 +6,8 @@
 : "${APKLY_STATE:=${XDG_STATE_HOME:-$HOME/.local/state}/apklayer/${APKLAYER_INSTANCE:-default}}"
 mkdir -p $APKLY_STATE
 status=0
+# the dangerous permissions the app asks for, granted beforehand: on a fresh data home the question would wait on the screen for a person
+for p in READ_CONTACTS WRITE_CONTACTS READ_USER_DICTIONARY WRITE_USER_DICTIONARY; do bin/apklayer permissions grant hello.sysprov android.permission.$p >/dev/null; done
 launch() {  # launch <scenario> <out>: hello.sysprov until it reports, then the instance stopped at once (androidid: right after the first read)
     grep -aq -m1 '^\[sys\] \(PASS\|FAIL\)' < <(APKLAYER_JOPTS="-Dhello.sys=$1 -Dapklayer.runms=40000" bin/apklayer run hello.sysprov 2>&1 | tee $2)
     if [ $1 = androidid ]; then  # the settings host ended first, within its 0.2 s save delay (`stop` may end it in any order)

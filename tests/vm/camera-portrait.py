@@ -108,6 +108,7 @@ else:
     subprocess.run(['bin/apklayer', 'providers', 'set', 'camera', 'fake', 'cameras=back,front', 'sizes=640x480,1280x720'], env=instance.ENV,
                    check=True, stdout=subprocess.DEVNULL)
 ENV = dict(instance.ENV, APKLAYER_JOPTS=jopts)
+subprocess.run(['bin/apklayer', 'settings', 'set', 'window-open', 'normal'], env=ENV, check=True, stdout=subprocess.DEVNULL)  # the app's own window size: a PC opens it maximized by default
 subprocess.run(['bin/apklayer', 'permissions', 'grant', PKG, 'android.permission.CAMERA'], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 app = subprocess.Popen(['bin/apklayer', 'run', PKG], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 shots, result = {}, None
@@ -143,6 +144,7 @@ try:
     print('PASS %s-portrait: rotate-and-crop for the %s, upright on screen, following the window while open'
           % (TAG, 'real camera "%s"' % REAL if REAL else 'back and front cameras'), flush=True)
 finally:
+    subprocess.run(['bin/apklayer', 'settings', 'unset', 'window-open'], env=ENV, stdout=subprocess.DEVNULL)
     instance.stop()
     if app.poll() is None: os.killpg(app.pid, signal.SIGKILL)
     app.wait()
