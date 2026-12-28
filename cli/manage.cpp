@@ -409,8 +409,23 @@ int status(const Layout& l, const Instance& inst) {
     printf("display\t%s\n", displayBackendInfo(l).c_str());
     printf("gpu node\t%s\n", ne.env.count("APKLAYER_RENDER_NODE") ? ne.env["APKLAYER_RENDER_NODE"].c_str() : "none");
     Spawn egl;
-    egl.argv = {"eglinfo", "-B", "-p", "gbm"};
+    egl.argv = {"sh", "-c", "exec eglinfo -B -p \"$0\" 2>/dev/null", "gbm"};
     egl.env = currentEnv();  // the host driver as it is, without the version claim nativeEnv adds
+    // gbm takes eglinfo's own device (llvmpipe on an Intel+AMD laptop): ask Mesa for the instance's GPU by its PCI slot (NVIDIA's driver ignores DRI_PRIME)
+    if (ne.env.count("APKLAYER_RENDER_NODE")) {
+        const std::string node = ne.env["APKLAYER_RENDER_NODE"];
+        if (char* real = realpath(("/sys/class/drm/" + node.substr(node.rfind('/') + 1) + "/device").c_str(), nullptr)) {
+            std::string slot = real;
+            free(real);
+            slot = slot.substr(slot.rfind('/') + 1);
+            if (slot.find(':') != std::string::npos && readFile("/sys/bus/pci/devices/" + slot + "/vendor").value_or("").rfind("0x10de", 0) != 0) {
+                std::replace(slot.begin(), slot.end(), ':', '_');
+                std::replace(slot.begin(), slot.end(), '.', '_');
+                egl.env["DRI_PRIME"] = "pci-" + slot;
+                egl.argv.back() = "surfaceless";
+            }
+        }
+    }
     for (const std::string& line : split(runCapture(egl), '\n')) {
         if (line.rfind("OpenGL ES profile renderer: ", 0) == 0) printf("gpu\t%s\n", clean(line.substr(28)).c_str());
         if (line.rfind("OpenGL ES profile version: ", 0) == 0) printf("gles\t%s%s\n", clean(line.substr(27)).c_str(), ne.env.count("MESA_GLES_VERSION_OVERRIDE") ? " (apps see 3.2)" : "");

@@ -55,7 +55,7 @@ std::string hostGles(const Layout& layout, const Env& env) {
     if (auto cached = freshCache(cache); cached && !trim(*cached).empty()) return trim(*cached);
     if (!exists("/usr/bin/eglinfo")) return "";  // mesa-utils is only recommended (a Halium phone has none, and its GLES is the device's)
     Spawn probe;
-    probe.argv = {"eglinfo", "-p", "gbm"};
+    probe.argv = {"sh", "-c", "exec eglinfo -p gbm 2>/dev/null"};  // a card it may not open makes Mesa print errors (amdgpu beside Intel)
     probe.env = env;
     int status = 0;
     std::string out = runCapture(probe, &status);
@@ -130,7 +130,7 @@ std::string hostVulkan(const Layout& layout, const Env& env, bool* venus) {
         if (version.size() > tag.size() && version.compare(version.size() - tag.size(), tag.size(), tag) == 0) *venus = true, version.resize(version.size() - tag.size());
         return st == 0 ? version : "";
     }
-    probe.argv = {"vulkaninfo", "--summary"};
+    probe.argv = {"sh", "-c", "exec vulkaninfo --summary 2>/dev/null"};
     probe.env = env;
     int status = 0;
     std::string out = runCapture(probe, &status), version;
@@ -152,7 +152,7 @@ std::string hostVulkan(const Layout& layout, const Env& env, bool* venus) {
         if ((major << 16 | minor) > best) best = major << 16 | minor, version = std::to_string(major) + "." + std::to_string(minor), label = gpu.substr(1, gpu.find(':') - 1), *venus = driver == "DRIVER_ID_MESA_VENUS";
     }
     if (!version.empty()) {  // hardware level 1: the features of CTS's VulkanFeaturesTest.determineHardwareLevel, all set on the best device ("<major>.<minor> 1")
-        probe.argv = {"vulkaninfo", "--text"};
+        probe.argv = {"sh", "-c", "exec vulkaninfo --text 2>/dev/null"};
         std::string text = runCapture(probe, &status);
         size_t at = text.find("\n" + label + ":\n"), next = text.find("\nGPU", at + 1);
         std::string gpu = at == std::string::npos ? "" : text.substr(at, next == std::string::npos ? std::string::npos : next - at);
