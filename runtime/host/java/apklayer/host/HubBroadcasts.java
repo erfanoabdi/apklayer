@@ -281,7 +281,14 @@ final class HubBroadcasts {
         peer = directory.peer(name);
         if (peer != null) { synchronized (this) { starting.remove(name, waiting); } return peer; }
         directory.launch(name);
-        try { return waiting.get(START_TIMEOUT_MS, TimeUnit.MILLISECONDS); }
-        catch (Exception timeout) { synchronized (this) { starting.remove(name, waiting); } return directory.peer(name); }
+        // a process that is still starting after Android's 20 s is a slow phone's (a cold JVM beside others), not a dead one: its caller would fail
+        // with "Cannot start ... for provider", so wait on while its launcher lives
+        for (int turn = 0; turn < 3; turn++) {
+            try { return waiting.get(START_TIMEOUT_MS, TimeUnit.MILLISECONDS); }
+            catch (java.util.concurrent.TimeoutException late) { if (!directory.launching(name)) break; }
+            catch (Exception failed) { break; }
+        }
+        synchronized (this) { starting.remove(name, waiting); }
+        return directory.peer(name);
     }
 }

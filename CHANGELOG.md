@@ -6,6 +6,16 @@
 - Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
 - The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
 
+## 2026-12-28: X23 starts 0.7 s sooner; a slow provider start is waited for; a stale instrumented framework is remade
+Ubuntu Touch X23, the 0.5.29 click of the release dry run, F-Droid, medians of 4-6 starts, to the first frame (`-Dapklayer.perf=true`).
+- Bytecode verification off (`-XX:-BytecodeVerificationRemote`, HotSpot's type check of the framework's and the converted app's classes): with a spare 7.46 -> 6.72 s, cold on demand 13.76 -> 13.09 s. Cold with the always-on unit stopped was 15.8 s before; not remeasured after. A class dex2jvm got wrong is no longer refused with VerifyError by HotSpot (the stubs' own VerifyError stays).
+- Without the AOT cache (the first starts after an update, before an idle spare has trained it: about 2 min of an idle instance) cold on demand is 15.2 s instead of 13.8.
+- No gain, dropped: earlier C1 thresholds, `CICompilerCount=4`, pinning the start to the big cores. Not taken: app `classes.jar` stored uncompressed gains 0.2 s (6.77 -> 6.53) and doubles the jar on disk (F-Droid 35 -> 72 MB).
+- Where the time goes now: the app's own code (interpreter, C1, class loading) in `Application.onCreate`, the activity and the first frame; the main thread is busy, the RenderThread is not.
+- "Cannot start ... for provider": the hub gave a starting process 20 s; it now waits up to 60 s while the launcher lives. With the launcher held stopped for 30 s as Files started: before, the provider failed at 20 s; after, it registered at 31 s with no error.
+- A runtime jar replaced in place left every start instrumenting the framework (silently, F-Droid 13.7 -> 24 s): the CLI now sets the runtime up again and says why. Checked with the instrumented jars dated back.
+- The 0.5.29 click installs over 0.5.28 and sets up (65 s). `com.lomiri.click.Install` registered it for all users and left the phone user's own 0.5.28 registration (`click list`); `click register --user` fixed that (a phone-side state, not looked into).
+
 ## 2026-12-28: a sparse /home on a small partition is counted
 - The Phone 22 (Sailfish 5.2) stopped booting: /home is a sparse image on the 7.6 GB system partition, `df /home` said 57 GB, and our RPMs plus about 2 GB of apklayer data filled the partition. Recovered from recovery by removing the packages.
 - The runtime's room check now also asks the file system holding the sparse image (common/backing.cpp). Checked with a 2 GB image in 300 MB, on a loop device and under device-mapper; not on the phone. Package installs themselves are not covered.

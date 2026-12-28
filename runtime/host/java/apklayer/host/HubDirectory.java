@@ -289,6 +289,11 @@ final class HubDirectory extends Binder {
     /** A new host for `name` when a binding waits for one and none is registered. A host's end shows three ways in any order (its process exits,
      * its binder dies, a bind delivery to it fails): each asks, and the last finds the old host gone (launch skips one still running). */
     void ensureHost(String name) { if (!stopping && peer(name) == null && bindings.needsHost(name)) launch(name); }
+    /** A process launch(name) started has not ended: still on its way to register. */
+    boolean launching(String name) {
+        synchronized (hosts) { Process host = hosts.get(name); if (host != null && host.isAlive()) return true; }
+        synchronized (appProcesses) { Process app = appProcesses.get(name); return app != null && app.isAlive(); }
+    }
     void launch(String name) {
         if (stopping || peer(name) != null) return;
         int hash = name.indexOf('#');

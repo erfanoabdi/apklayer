@@ -29,4 +29,6 @@ std::string deviceProperty(const std::string& key);
 // LD_PRELOAD and LD_LIBRARY_PATH; on Sailfish OS they need a newer glibc than the system's programs have).
 Env hostToolEnv();
 
+// an input of the instrumented framework (runtime/android-all-instrumented) that is newer than it, "" when it is current or there is none
+std::string staleInstrumented(const Layout& l);
 }  // namespace apklayer

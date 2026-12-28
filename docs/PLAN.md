@@ -27,8 +27,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Ubuntu Touch: Lomiri has no window raise; Back to the caller's window is untested there.
 - Droidian (Quintus): no sensors: its sensorfwd speaks only HIDL, the vendor has only an AIDL sensors HAL (a Droidian gap, not apklayer's).
 - Camera1 front preview in a portrait window once not mirrored (1 of 6 runs).
-- UT: slow cold start, F-Droid stalls, a few late scroll frames.
-- A query fails ("Cannot start … for provider") when the provider's process takes over 20 s to start (X23, while slowed).
+- UT: slow start (F-Droid 6.7 s with a spare, 13 s cold), F-Droid stalls, a few late scroll frames.
+- UT: the first starts after an update are slower until an idle instance has made the AOT cache (about 2 min).
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
 - Video encoding is software only (needs an Android-side build; the server is in the owner's use).
 - AIDA64 aborts at render scale 200 (NVIDIA PC).

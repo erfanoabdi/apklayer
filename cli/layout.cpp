@@ -101,7 +101,12 @@ bool Layout::setUpBundle(bool fatal) const {
     const std::string half = join(build, "native/native-runtime.jar"), mark = join(native, ".setup");
     // the mark carries the jar's time; Flatpak and Nix date every file 0 or 1: there also its checksum, else no update would be seen (setup-runtime.sh)
     if (stat(half.c_str(), &jar) == 0 && stat(mark.c_str(), &made) == 0 && made.st_mtime == jar.st_mtime &&
-        (jar.st_mtime > 1 || readFile(mark).value_or("") == sha256File(half))) return true;
+        (jar.st_mtime > 1 || readFile(mark).value_or("") == sha256File(half))) {
+        // a jar replaced in place (the mark is of the package's, not the runtime's): every start would instrument the framework again, silently
+        const std::string newer = staleInstrumented(*this);
+        if (newer.empty() || unlink(mark.c_str()) != 0) return true;
+        fprintf(stderr, "apklayer: %s changed since the framework was instrumented: setting up again\n", newer.c_str());
+    }
     Spawn setup;
     setup.argv = {"sh", join(root, "tools/setup-runtime.sh"), native, join(build, "native")};
     setup.env = currentEnv();

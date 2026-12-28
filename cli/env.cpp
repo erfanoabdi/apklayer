@@ -13,6 +13,7 @@
 #include "vkprobe.h"
 
 #include <algorithm>
+#include <ctime>
 #include <glob.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -20,25 +21,38 @@
 namespace apklayer {
 
 namespace {
+std::vector<std::string> frameworkJars(const Layout& l) {
+    std::vector<std::string> jars;
+    for (const std::string& name : listDir(l.frameworkDir()))
+        if (name.size() > 4 && name.substr(name.size() - 4) == ".jar") jars.push_back(name);
+    return jars;
+}
+}  // namespace
+
+std::string staleInstrumented(const Layout& l) {
+    const time_t now = time(nullptr);
+    for (const std::string& jar : frameworkJars(l)) {
+        struct stat made{};
+        if (stat(join(l.native, "aosp/android-all-instrumented/" + jar).c_str(), &made) != 0) continue;
+        for (const std::string& input : {join(l.frameworkDir(), jar), join(l.native, "native-runtime.jar"), join(l.native, "aosp/Robolectric_all.jar")}) {
+            struct stat st{};
+            // one dated in the future (a clock set back since) would stay newer however often it is instrumented
+            if (stat(input.c_str(), &st) == 0 && st.st_mtime > made.st_mtime && st.st_mtime <= now) return input;
+        }
+    }
+    return "";
+}
+
+namespace {
 // The framework jars as the build instrumented them (runtime/android-all-instrumented) (apklayer.tools.PreInstrument: the sandbox loader's own instrumentation, done once) while each is
 // at least as new as what it was made from; else the plain jars, which the sandbox loader instruments class by class on every start.
 std::string frameworkDependencyDir(const Layout& l) {
     std::string dir = join(l.native, "aosp/android-all-instrumented");
-    std::vector<std::string> jars;
-    for (const std::string& name : listDir(l.frameworkDir()))
-        if (name.size() > 4 && name.substr(name.size() - 4) == ".jar") jars.push_back(name);
-    if (jars.empty()) return l.frameworkDir();
-    for (const std::string& jar : jars) {
-        struct stat made{};
-        if (stat(join(dir, jar).c_str(), &made) != 0) return l.frameworkDir();
-        for (const std::string& input : {join(l.frameworkDir(), jar), join(l.native, "native-runtime.jar"), join(l.native, "aosp/Robolectric_all.jar")}) {
-            struct stat st{};
-            if (stat(input.c_str(), &st) == 0 && st.st_mtime > made.st_mtime) return l.frameworkDir();
-        }
-    }
-    return dir;
+    std::vector<std::string> jars = frameworkJars(l);
+    for (const std::string& jar : jars)
+        if (!exists(join(dir, jar))) return l.frameworkDir();
+    return jars.empty() || !staleInstrumented(l).empty() ? l.frameworkDir() : dir;
 }
-
 
 // A probe's cached answer (until the next login) is dropped once the CLI is newer than it: a package update may change what the probe finds.
 std::optional<std::string> freshCache(const std::string& path) {
@@ -519,6 +533,10 @@ std::vector<std::string> hostJvmArgs(const Layout& l, const Instance& inst, Nati
                                   // idle wakeups: HotSpot's monitor deflation thread checks every 250 ms in every JVM (4 wakeups/s each, ~10 JVMs in an always-on
                                   // instance with Play services); once a second is enough for its threshold check (the 60 s guaranteed pass is unchanged)
                                   "-XX:+UnlockDiagnosticVMOptions", "-XX:AsyncDeflationInterval=1000",
+                                  // HotSpot's type check of every class outside the JDK: the framework's and the app's converted ones (whose stack maps are
+                                  // ours, not the app's). Off: a phone's start 7.5 -> 6.8 s with a spare, 13.8 -> 13.2 s cold (X23, F-Droid). The install checks
+                                  // the classes' structure (VerifyInstall); the app's native code runs as the same user anyway
+                                  "-XX:-BytecodeVerificationRemote",
                                   "@" + join(l.root, "runtime/host/jvm.args"), "-Drobolectric.offline=true",
                                   "-Drobolectric.dependency.dir=" + frameworkDependencyDir(l), "-Dapklayer.native=" + n, "-Dapklayer.androidlibs=" + l.androidLibs,
                                   "-Drobolectric.windowManager.useRequestedSize=true",
