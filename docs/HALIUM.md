@@ -438,6 +438,12 @@ through invoker, it shows the Apps list of the `ut` instance with the installed 
 reach it (an app's page, the Instances page). No keyboard input in it (Lipstick has no text-input protocol), no clipboard. The RPM grows from
 ~2.5 to 9.0 MB (libslint_cpp 13 MB unpacked).
 
+**A small system partition** (a Sailfish installed beside another system by Android Boot Manager: 8 GB holding root and `/home`, a sparse image on
+it; `ABM.bootloader` on the kernel command line). The big userdata partition is the other system's: never mount or format it. The packages take
+about 400 MB of the root file system and the runtime with a few apps several GB of `/home`, so check `df /` (not `df /home`, which shows the
+image's nominal size) before installing; with too little there, reinstall the guest with more space, or keep apklayer's data on an SD card
+(`apklayer setup --move-data <directory>`). `apklayer setup` refuses a runtime that the space behind `/home` cannot hold.
+
 Install (root): `pkcon install-local apklayer-*.aarch64.rpm temurin-25-jdk-*.rpm libbsd-*.rpm libmd-*.rpm libunwind-*.rpm` (unsigned local RPMs; zstd,
 elfutils-libelf and libgbm (mesa-llvmpipe-libgbm) come from Jolla's repositories; never `rpm -i --nodeps`); `apklayer-binder.service` starts. As defaultuser: `apklayer setup` (downloads with curl;
 `--bundle <apklayer-runtime-arm64-*.tar.zst>` for a local file). Space (2026-11-09): the Quintus' home is on the 6.8 GB system partition (`/dev/mapper/system_a`), `/userdata`
