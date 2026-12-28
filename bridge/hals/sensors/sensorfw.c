@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -53,13 +54,18 @@ static struct sensor {
     float values[3];
 } sensors[N_PLUGINS];
 static int n_sensors;
+static gboolean stuck;  /* a call ran into its timeout: no further sensor is asked for (each would wait as long again) */
 
 static GVariant *call(const char *path, const char *iface, const char *method, GVariant *args, const char *reply)
 {
     GError *error = NULL;
     GVariant *r = g_dbus_connection_call_sync(bus, BUS, path, iface, method, args, reply ? G_VARIANT_TYPE(reply) : NULL, G_DBUS_CALL_FLAGS_NONE,
                                               2000, NULL, &error);
-    if (!r) { fprintf(stderr, "sensors sensorfw: %s %s: %s\n", path, method, error->message); g_error_free(error); }
+    if (!r) {
+        fprintf(stderr, "sensors sensorfw: %s %s: %s\n", path, method, error->message);
+        stuck |= g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) || g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY);
+        g_error_free(error);
+    }
     return r;
 }
 
@@ -115,6 +121,11 @@ static int connect_session(int session)
     snprintf(addr.sun_path, sizeof addr.sun_path, "%s/var/run/sensord.sock", getenv("SENSORFW_SOCKET_PATH") ? getenv("SENSORFW_SOCKET_PATH") : "");
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     char tag;
+    struct timeval limit = {.tv_sec = 2};  /* a daemon that hangs must not hang us: the tag byte, and the rest of a frame */
+    if (fd >= 0) {
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit);
+    }
     if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof addr) || write(fd, &session, sizeof session) != sizeof session || readn(fd, &tag, 1)) {
         fprintf(stderr, "sensors sensorfw: %s: %s\n", addr.sun_path, strerror(errno));
         if (fd >= 0) close(fd);
@@ -191,7 +202,7 @@ int apklayer_sensors_init(int count, const char *const *options)
     if (count) { fprintf(stderr, "sensors sensorfw: no options (%s)\n", options[0]); return -EINVAL; }
     GError *error = NULL;
     if (!(bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error))) { fprintf(stderr, "sensors sensorfw: %s\n", error->message); return -ENOTCONN; }
-    for (int p = 0; p < N_PLUGINS; p++) add(&plugins[p]);
+    for (int p = 0; p < N_PLUGINS && !stuck; p++) add(&plugins[p]);
     if (!n_sensors) { fprintf(stderr, "sensors sensorfw: no sensor could be started\n"); return -ENODEV; }
     g_thread_new("sensorfw", reader, NULL);
     return 0;

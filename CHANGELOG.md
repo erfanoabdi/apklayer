@@ -1,3 +1,6 @@
+## 2026-12-28: a hung sensorfwd costs 2 s, not 12
+- Quintus (Droidian): sensorfwd lists its plugins after a restart, then never answers loadPlugin (it speaks HIDL only, the vendor's sensors HAL is AIDL). The backend now stops at the first call that times out, and its data socket has a 2 s limit (before: none). Built on the phone and run against the hung daemon: init failed in 12.0 s before, 2.0 s after; the fake sensors take over as before. The socket limit itself was not exercised.
+
 ## 2026-12-28: released 0.5.28 on the Droidian phone from nothing
 - Volla Quintus (Droidian 101): the trixie deb, `apklayer setup` (5 min), `setup --fdroid`, ten F-Droid APKs, one more through F-Droid itself. Runs: files, camera (front; back black with the phone lying on its back, photo saved), Fennec typing with the on-screen keyboard, rotation, back, home, lock/unlock, permission prompts.
 - cameraserver's calls to the app (camera and torch availability) ended in a ClassCastException: `CameraManagerGlobal`'s empty shadow hid Binder's. It extends `ShadowHostRealBinder` now.
