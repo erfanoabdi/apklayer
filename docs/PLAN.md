@@ -22,7 +22,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Ubuntu Touch WhatsApp (#26): media download, logged-out screen and first-sync hang not explained; OMX allocator and microphone grant fixes not checked on a phone.
 - Ubuntu Touch: Lomiri has no window raise; Back to the caller's window is untested there.
 - Droidian (Quintus): no sensors: its sensorfwd speaks only HIDL, the vendor has only an AIDL sensors HAL (a Droidian gap, not apklayer's).
-- Droidian: apps get no sensors when sensorfwd does not answer (Quintus: it cannot drive the vendor's AIDL sensors HAL; no device provider for that).
 - Camera1 front preview in a portrait window once not mirrored (1 of 6 runs).
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - A query fails ("Cannot start … for provider") when the provider's process takes over 20 s to start (X23, while slowed).
