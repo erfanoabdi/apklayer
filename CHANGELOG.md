@@ -1,3 +1,6 @@
+## 2026-12-28: the 0.5.28 Sailfish RPM does not install
+- `pkcon install-local` on a Volla Phone 22 (5.2.0.22): nothing provides libX11; `rpm --test` also names libXext, libxcb, libgbm, libnativewindow and Android's libc. All from `usr/lib/apklayer/angle`, which the Sailfish spec now leaves out. Not built yet: the next release's job is the check.
+
 ## 2026-12-28: "Remove account" in Android's Settings crashed it
 - Report (owner, NVIDIA PC): Google refuses the saved login ("User needs to (re)enter credentials"); the account could not be removed: the hub let only the account type's authenticator do it (SecurityException in Settings). A system app with the system uid may remove any account now, as on Android; the authenticator is still asked. In package 0.5.28+git20261228.5034.96027dcd on that PC; the button itself was not pressed again (the account was removed with the instance stopped).
 
