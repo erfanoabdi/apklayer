@@ -30,6 +30,7 @@
  *                                   when absent; the last two may be missing): a copy with HTML, an image, a text over 50 KB (file) and/or files (a
  *                                   files-* directory of them, offered as text/uri-list). The bodies travel as files in $XDG_RUNTIME_DIR (or /tmp)/apklayer-clip-<uid>/ (0700), which
  *                                   the shell reads and unlinks; a path outside that directory is refused (clipboard_rich.c)
+ *                 63 PRIMARY_SET    utf8 text: the app's text selection; the shell owns the primary selection (primary.c)
  *                 11 TEST_INPUT     {i32 kind, a, b, c} utf8 window "\0" utf8 text: test input into a window (testinput.c, only with
  *                                   APKLAYER_TEST_INPUT=1); answered with 115 TEST_DONE {i32 result}
  *   shell -> app 101 INPUT          {i32 id, i32 type, i32 a, i32 b}
@@ -49,6 +50,7 @@
  *                130 CLIPBOARD_RICH the same for a selection with HTML and/or an image: the body of 60; the shell wrote the files into the
  *                                   directory above, the app reads and unlinks them (HTML <= 4 MB, image <= 16 MB)
  *                131 DROP           {i32 id, i32 x, i32 y} (pixels) + the body of 130: a drag from the desktop was dropped here
+ *                133 PRIMARY_PASTE  {i32 id, i32 x, i32 y} (pixels) utf8 text: a middle click here; the primary selection's text
  *                108 STATE          {i32 id, i32 flags}  bit0 = window active (focused), bit1 = minimized
  *                                    (apps pause on !active, stop on minimized, resume on active)
  *                114 DMABUF_RELEASE {i32 id, buf}: the compositor is done with that dmabuf buffer (it may be drawn into again)
@@ -147,6 +149,8 @@ enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, T
 #define MSG_DRAG_OUT 61         /* app -> shell: the body of 60: the app's own drag left its window with the button held, it goes on as a desktop drag */
 #define MSG_DRAG_ICON 62        /* app -> shell, before 61: {i32 w, h, hot x, hot y} + path of premultiplied RGBA pixels (dragicon.c) */
 #define MSG_CLIPBOARD_RICH 130     /* shell -> app: the same for the system selection */
+#define MSG_PRIMARY_SET 63        /* app -> shell: utf8 text (primary.c) */
+#define MSG_PRIMARY_PASTE 133     /* shell -> app: {i32 id, x, y px} utf8 text: paste it at (x, y) */
 enum { EV_DOWN = 0, EV_UP = 1, EV_MOVE = 2, EV_HOVER = 3, EV_SECONDARY = 4, EV_KEY = 100 };
 #define MAX_CLIENTS 32
 #define MAX_WINDOWS 64
@@ -354,6 +358,18 @@ void pointer_drag_taken(void);  /* pointer.c: the compositor has the button from
 void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, size_t hlen, char *img, size_t ilen, const char *img_mime, char *uris, size_t ulen, const char *files_dir);
 void clipboard_pollfds(struct pollfd *p);
 void clipboard_dispatch(struct pollfd *p);  /* clipboard.c */
+struct source_clip;                                                     /* clipboard.c: what a selection of ours holds */
+struct source_clip *clipboard_source_text(const char *text, size_t len); /* one of text alone (copied), for the primary selection */
+void clipboard_source_send(struct source_clip *s, const char *mime, int32_t fd);
+void clipboard_source_drop(struct source_clip *s);
+/* primary.c */
+extern struct zwp_primary_selection_device_manager_v1 *primary_mgr;
+void primary_init(void);
+void primary_set(struct client *c, const char *text, size_t len);
+void primary_paste(struct window *w, int x, int y);
+void primary_client_drop(struct client *c);
+void primary_pollfd(struct pollfd *p);
+void primary_dispatch(struct pollfd *p);
 #define MALIIT_FDS 4 /* maliit.c: its GMainContext's descriptors */
 int maliit_pollfds(struct pollfd *p);
 void maliit_dispatch(struct pollfd *p);

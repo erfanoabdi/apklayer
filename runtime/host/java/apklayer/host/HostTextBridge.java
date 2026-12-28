@@ -12,6 +12,7 @@ import org.robolectric.util.ReflectionHelpers;
 final class HostTextBridge {
     ShellClient shell;
     final HostClipboard clipboard = new HostClipboard();  // HTML and images; the text path below
+    final HostPrimary primary = new HostPrimary();  // the text selection, and middle-click paste
     private View imeField;             // the focused field the shell's input method serves (null: none)
     private boolean androidKeyboard;   // an Android keyboard serves it instead of the host's
     private String surrounding = "";   // its cursor, anchor and text as last sent (followSurrounding)
@@ -47,6 +48,7 @@ final class HostTextBridge {
         }
         followSurrounding();
         followCursor();
+        primary.follow();
     }
 
     private String cursor = "";   // the cursor rectangle as last sent (sendCursor)
@@ -125,6 +127,7 @@ final class HostTextBridge {
                 if (before == null || after == null || field != imeField) return;
                 int s = before.length(), e = s + (selected == null ? 0 : selected.length());
                 String state = s + "," + e + "," + before + (selected == null ? "" : selected) + after;
+                primary.selected(selected == null ? "" : selected.toString());
                 if (state.equals(surrounding)) return;
                 surrounding = state;
                 shell.sendSurrounding(e, s, before.toString() + (selected == null ? "" : selected) + after);

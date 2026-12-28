@@ -115,6 +115,7 @@ static void client_drop(struct client *c)
 {
     client_vsync_forget(c);
     clipboard_client_drop(c);
+    primary_client_drop(c);
     window_drop_proxy(c);
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client == c) window_destroy(&windows[i]);
@@ -273,6 +274,9 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
         break;
     case MSG_CLIPBOARD_SET_RICH:
         clipboard_set_rich(c, p, len);
+        break;
+    case MSG_PRIMARY_SET:
+        primary_set(c, (const char *)p, len);
         break;
     case MSG_DRAG_ICON:
         dragicon_set(p, len);

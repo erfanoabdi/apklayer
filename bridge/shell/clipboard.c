@@ -458,6 +458,15 @@ static void src_send(void *d, struct wl_data_source *s, const char *mime, int32_
     }
     close(fd);
 }
+struct source_clip *clipboard_source_text(const char *text, size_t len)
+{
+    struct source_clip *s = calloc(1, sizeof *s);
+    if (!s || !(s->text = strndup(text, len))) { free(s); return NULL; }
+    s->refs = 1; s->tlen = strlen(s->text);
+    return s;
+}
+void clipboard_source_send(struct source_clip *s, const char *mime, int32_t fd) { src_send(s, NULL, mime, fd); }
+void clipboard_source_drop(struct source_clip *s) { source_unref(s); }
 static void source_destroy(struct wl_data_source *s)
 {
     source_unref(wl_data_source_get_user_data(s));

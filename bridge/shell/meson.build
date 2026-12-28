@@ -12,6 +12,7 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
   protocols = {
     'xdg-shell': protodir / 'stable/xdg-shell/xdg-shell.xml',
     'cursor-shape-v1': protodir / 'staging/cursor-shape/cursor-shape-v1.xml',
+    'primary-selection-unstable-v1': protodir / 'unstable/primary-selection/primary-selection-unstable-v1.xml',  # primary.c
     'text-input-v3': protodir / 'unstable/text-input/text-input-unstable-v3.xml',
     'tablet-v2': protodir / 'unstable/tablet/tablet-unstable-v2.xml',
     'pointer-constraints-v1': protodir / 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml',  # mouse capture (pointerlock.c)
@@ -98,7 +99,7 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
       dependencies: [cairo_dep, gio_shell_dep, wl_client_dep, wl_cursor_dep, xkb_dep, meson.get_compiler('c').find_library('m')], pie: false, link_args: ['-no-pie', '-Wl,--unresolved-symbols=ignore-all']),  # in a PIE ld makes R_*_NONE PLT relocations of them, which ld.so refuses
     suite: 'shell', timeout: 30)  # WM_AUTO by session and panel (issue #8), meson test -C b --suite shell
   executable('apklayer-shell',
-    ['main.c', 'client.c', 'window.c', 'taskwindow.c', 'geometry.c', 'pointer.c', 'pointerlock.c', 'keyboard.c', 'registry.c', 'clipboard.c', 'clipboard_rich.c', 'dragicon.c', 'lomiri_clip.c', 'textinput.c', 'touch.c', 'decor.c', 'decor_draw.c', 'navbar.c', 'mobile.c', 'appinfo.c', 'dmabuf.c', 'dmabuf_shm.c', 'feedback.c', 'splash.c', 'vsync.c', 'testinput.c', 'activation.c', 'decoration.c', 'wlegl.c', 'wlshell.c', 'maliit.c', 'tablet.c', 'gamepad.c', 'keymap.c', 'keymap_edit.c', 'keymap_overlay.c', 'perf.c', 'sharpen_win.c', 'framegen.c', 'framegen_clock.c', sharpen_src, generated],
+    ['main.c', 'client.c', 'window.c', 'taskwindow.c', 'geometry.c', 'pointer.c', 'pointerlock.c', 'keyboard.c', 'registry.c', 'clipboard.c', 'clipboard_rich.c', 'primary.c', 'dragicon.c', 'lomiri_clip.c', 'textinput.c', 'touch.c', 'decor.c', 'decor_draw.c', 'navbar.c', 'mobile.c', 'appinfo.c', 'dmabuf.c', 'dmabuf_shm.c', 'feedback.c', 'splash.c', 'vsync.c', 'testinput.c', 'activation.c', 'decoration.c', 'wlegl.c', 'wlshell.c', 'maliit.c', 'tablet.c', 'gamepad.c', 'keymap.c', 'keymap_edit.c', 'keymap_overlay.c', 'perf.c', 'sharpen_win.c', 'framegen.c', 'framegen_clock.c', sharpen_src, generated],
     dependencies: [dependency('threads'), cairo_dep, gio_shell_dep, wl_client_dep, wl_cursor_dep, xkb_dep, sharpen_deps, meson.get_compiler('c').find_library('m')],  # hypot (splash.c): glibc 2.39 (Ubuntu 24.04) does not pull libm in by itself
     c_args: ['-Werror=incompatible-pointer-types', '-Werror=implicit-function-declaration', sharpen_args],
     override_options: ['cpp_std=c++20'],

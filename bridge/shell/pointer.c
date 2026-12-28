@@ -314,6 +314,7 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
         uint32_t edge = b == 0x110 ? resize_edge(pointer_focus, ptr_x, ptr_y + W_BAR(pointer_focus)) : 0;
         if (edge) { xdg_toplevel_resize(pointer_focus->toplevel, seat, s, edge); return; }
     }
+    if (pressed && b == 0x112 && pointer_focus) primary_paste(pointer_focus, ptr_x, ptr_y);  /* BTN_MIDDLE: the app gets the button too */
     if (b >= 0x111 && b <= 0x115) { /* right, middle, extra, forward: mouse buttons (an unhandled right click is a long press) */
         if (pointer_focus) pointer_send_button(pointer_focus, b, pressed, ptr_x, ptr_y);
         return;

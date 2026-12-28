@@ -77,6 +77,7 @@ int main(int argc, char **argv)
     if (!compositor || !shm || (!wm_base && !wl_shell_global)) { fprintf(stderr, "[shell] missing Wayland globals\n"); return 1; }
 
     clipboard_init();
+    primary_init();
     gamepad_init();
     int lfd = listen_socket(path);
     fprintf(stderr, "[shell] listening on %s\n", path);
@@ -89,8 +90,8 @@ int main(int argc, char **argv)
     }
 
     for (;;) {
-        struct pollfd pfd[4 + CLIPBOARD_FDS + MALIIT_FDS + GAMEPAD_FDS + MAX_CLIENTS];
-        struct client *who[4 + CLIPBOARD_FDS + MALIIT_FDS + GAMEPAD_FDS + MAX_CLIENTS];
+        struct pollfd pfd[5 + CLIPBOARD_FDS + MALIIT_FDS + GAMEPAD_FDS + MAX_CLIENTS];
+        struct client *who[5 + CLIPBOARD_FDS + MALIIT_FDS + GAMEPAD_FDS + MAX_CLIENTS];
         int n = 0;
         while (wl_display_prepare_read(display) != 0) wl_display_dispatch_pending(display);
         wl_display_flush(display);
@@ -98,6 +99,7 @@ int main(int argc, char **argv)
         pfd[n++] = (struct pollfd){ .fd = lfd, .events = POLLIN };
         clipboard_pollfds(pfd + n);
         n += CLIPBOARD_FDS;
+        primary_pollfd(pfd + n++);
         int timeout = maliit_pollfds(pfd + n);
         n += MALIIT_FDS;
         gamepad_pollfds(pfd + n);
@@ -134,8 +136,9 @@ int main(int argc, char **argv)
         vsync_due();
         wlegl_nudge_due();
         clipboard_dispatch(pfd + 2);
-        maliit_dispatch(pfd + 2 + CLIPBOARD_FDS);
-        gamepad_dispatch(pfd + 2 + CLIPBOARD_FDS + MALIIT_FDS);
+        primary_dispatch(pfd + 2 + CLIPBOARD_FDS);
+        maliit_dispatch(pfd + 3 + CLIPBOARD_FDS);
+        gamepad_dispatch(pfd + 3 + CLIPBOARD_FDS + MALIIT_FDS);
         if (repeat_key >= 0 && now_ms() >= repeat_next_ms) {
             key_event((uint32_t)repeat_key, 1);
             repeat_next_ms += 1000 / repeat_rate;

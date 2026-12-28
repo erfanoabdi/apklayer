@@ -195,6 +195,30 @@ try:
         x('xdotool', *KEY, 'ctrl+v')
         until('Ctrl+V pasting the X text', lambda: text()[-1] == 'from-x11', 20)
         print('PASS clipboard X -> app: xclip -i, Ctrl+V pasted %r' % text()[-1], flush=True)
+        # PRIMARY (bridge/shell/primary.c): the app's selection is X's, a middle click pastes X's into the field under the pointer; CLIPBOARD stays
+        def primary(*args, data=None):
+            quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if '-i' in args else dict(capture_output=True)
+            return subprocess.run(['xclip', '-selection', 'primary', *args], input=data, env=XENV, timeout=10, **quiet)
+        click(240, 82)
+        x('xdotool', *KEY, 'ctrl+a', 'p', 'r', 'i', 'm')
+        until('typed prim', lambda: text()[-1] == 'prim', 20)
+        x('xdotool', *KEY, 'ctrl+a')
+        got = None
+        for _ in range(20):
+            got = primary('-o').stdout
+            if got == b'prim': break
+            time.sleep(0.3)
+        assert got == b'prim', 'xclip -selection primary -o after the app selected: %r' % got
+        assert xclip('-o').stdout == b'from-x11', 'selecting text changed CLIPBOARD'
+        print('PASS primary app -> X: xclip -selection primary -o returned %r' % got.decode(), flush=True)
+        x('xdotool', *KEY, 'BackSpace')
+        until('an empty field', lambda: text()[-1] == '', 20)
+        primary('-i', data=b'from-primary')
+        x('xdotool', *MV, str(cx + round(240 * D)), str(cy + round(82 * D)), 'click', '2')
+        until('a middle click pasting the X primary selection', lambda: text()[-1] == 'from-primary', 20)
+        time.sleep(1)
+        assert text()[-1] == 'from-primary', 'pasted twice: %r' % text()[-1]
+        print('PASS primary X -> app: middle click pasted %r' % text()[-1], flush=True)
         # HTML and PNG both ways with the clip-logging app (the same rules as group clipboard-rich, through xclip instead of wl-copy)
         import hashlib, tempfile
         seen_clip = []

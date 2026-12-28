@@ -251,6 +251,25 @@ final class HostWindows {
         if (Boolean.getBoolean("apklayer.debugwheel")) System.out.println("[apklayer] right click at " + x + "," + y + ": no long-clickable view");
     }
 
+    /** The text field at screen point (x, y) of the topmost window there, else null. */
+    static View editorAt(int x, int y) {
+        Object wmg = android.view.WindowManagerGlobal.getInstance();
+        List<View> views = org.robolectric.util.ReflectionHelpers.getField(wmg, "mViews");
+        View root = topWindow(views, x, y);
+        if (root == null) return null;
+        for (View v = viewAt(root, x, y); v != null; v = v.getParent() instanceof View ? (View) v.getParent() : null)
+            if (v.onCheckIsTextEditor()) return v;
+        return null;
+    }
+
+    /** The focused view of the topmost window, or null. */
+    static View focusedView() {
+        Object wmg = android.view.WindowManagerGlobal.getInstance();
+        List<View> views = org.robolectric.util.ReflectionHelpers.getField(wmg, "mViews");
+        View root = topWindow(views, -1, -1);
+        return root == null ? null : root.findFocus();
+    }
+
     /** The focused view of the topmost window if it takes text input, else null. */
     static View focusedEditor() {
         Object wmg = android.view.WindowManagerGlobal.getInstance();

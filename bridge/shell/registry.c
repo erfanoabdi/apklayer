@@ -1,5 +1,6 @@
 /* Wayland globals: seat, output (HiDPI scale), registry binding. */
 #include "shell.h"
+#include "primary-selection-unstable-v1-client-protocol.h"
 #include "text-input-v3-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
 #include "surface-extension-client-protocol.h"
@@ -162,6 +163,8 @@ static void registry(void *d, struct wl_registry *r, uint32_t name, const char *
         cursor_mgr = wl_registry_bind(r, name, &wp_cursor_shape_manager_v1_interface, 1);
     else if (!strcmp(iface, wl_data_device_manager_interface.name))
         data_mgr = wl_registry_bind(r, name, &wl_data_device_manager_interface, ver < 3 ? ver : 3);
+    else if (!strcmp(iface, zwp_primary_selection_device_manager_v1_interface.name))
+        primary_mgr = wl_registry_bind(r, name, &zwp_primary_selection_device_manager_v1_interface, 1);
     else if (!strcmp(iface, zwp_text_input_manager_v3_interface.name))
         text_mgr = wl_registry_bind(r, name, &zwp_text_input_manager_v3_interface, 1);
     else if (!strcmp(iface, zwp_linux_dmabuf_v1_interface.name))

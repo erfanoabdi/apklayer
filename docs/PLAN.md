@@ -23,6 +23,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Ubuntu Touch: Lomiri has no window raise; Back to the caller's window is untested there.
 - Droidian (Quintus): no sensors: its sensorfwd speaks only HIDL, the vendor has only an AIDL sensors HAL (a Droidian gap, not apklayer's).
 - X11: PRIMARY not bridged (no middle-click paste into or out of apps).
+
+- Droidian: apps get no sensors when sensorfwd does not answer (Quintus: it cannot drive the vendor's AIDL sensors HAL; no device provider for that).
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - A query fails ("Cannot start … for provider") when the provider's process takes over 20 s to start (X23, while slowed).
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
