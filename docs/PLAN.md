@@ -24,6 +24,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Droidian (Quintus): no sensors: its sensorfwd speaks only HIDL, the vendor has only an AIDL sensors HAL (a Droidian gap, not apklayer's).
 - X11: PRIMARY not bridged (no middle-click paste into or out of apps).
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
+- A query fails ("Cannot start … for provider") when the provider's process takes over 20 s to start (X23, while slowed).
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
 - Video encoding is software only (needs an Android-side build; the server is in the owner's use).
 - AIDA64 aborts at render scale 200 (NVIDIA PC).
