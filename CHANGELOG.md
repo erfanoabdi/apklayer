@@ -1,3 +1,7 @@
+## 2026-12-28: a sparse /home on a small partition is counted
+- The Phone 22 (Sailfish 5.2) stopped booting: /home is a sparse image on the 7.6 GB system partition, `df /home` said 57 GB, and our RPMs plus about 2 GB of apklayer data filled the partition. Recovered from recovery by removing the packages.
+- The runtime's room check now also asks the file system holding the sparse image (common/backing.cpp). Checked with a 2 GB image in 300 MB, on a loop device and under device-mapper; not on the phone. Package installs themselves are not covered.
+
 ## 2026-12-28: a hung sensorfwd costs 2 s, not 12
 - Quintus (Droidian): sensorfwd lists its plugins after a restart, then never answers loadPlugin (it speaks HIDL only, the vendor's sensors HAL is AIDL). The backend now stops at the first call that times out, and its data socket has a 2 s limit (before: none). Built on the phone and run against the hung daemon: init failed in 12.0 s before, 2.0 s after; the fake sensors take over as before. The socket limit itself was not exercised.
 

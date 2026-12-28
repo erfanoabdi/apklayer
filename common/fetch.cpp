@@ -1,5 +1,7 @@
 #include "fetch.h"
 
+#include "backing.h"
+
 #include <cctype>
 #include <cerrno>
 #include <climits>
@@ -148,7 +150,9 @@ std::string installedRuntime(const std::string& root) {
 
 static long long statvfsFree(const std::string& path) {
     struct statvfs st{};
-    return statvfs(path.c_str(), &st) == 0 ? static_cast<long long>(st.f_bavail) * static_cast<long long>(st.f_frsize) : -1;
+    if (statvfs(path.c_str(), &st) != 0) return -1;
+    long long free = static_cast<long long>(st.f_bavail) * static_cast<long long>(st.f_frsize), behind = backingFree(path);
+    return behind >= 0 && behind < free ? behind : free;
 }
 long long (*freeBytes)(const std::string& path) = statvfsFree;
 

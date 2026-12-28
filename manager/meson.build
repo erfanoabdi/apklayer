@@ -37,7 +37,7 @@ if host_machine.cpu_family() == 'x86_64' and get_option('x86_64_level') != 'base
     add_project_link_arguments('-flto=auto', '-Wl,-O1', '-Wl,--sort-common', language: 'cpp')
   endif
 endif
-backend = static_library('backend', 'src/backend.cpp', common / 'proc.cpp', common / 'json.cpp', common / 'releases.cpp', common / 'fetch.cpp', common / 'downloads.cpp',
+backend = static_library('backend', 'src/backend.cpp', common / 'proc.cpp', common / 'json.cpp', common / 'releases.cpp', common / 'fetch.cpp', common / 'backing.cpp', common / 'downloads.cpp',
   include_directories: include_directories(common))
 manager_src = ['src/main.cpp', 'src/setup.cpp', 'src/hardware.cpp', 'src/addons.cpp', 'src/settings.cpp', 'src/padnav.cpp', 'src/osk.cpp', ui]
 manager_deps = [slint_dep, dependency('libpng'), dependency('threads'), dependency('gio-2.0')]

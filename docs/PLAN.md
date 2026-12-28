@@ -20,7 +20,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 ## Bugs
 - Resizing a desktop window never recreates activities, so apps that lay out once keep the old layout (NewPipe after unmaximize).
 - Sailfish 5.2 (Phone 22): the RPM fix, the TLS and damage fixes are not yet installed from a built package on the phone; manager, launcher entries, the Lipstick screen, rotation, notifications untested there.
-- Sailfish 5.2 (Phone 22): /home is a sparse file on a full system partition: writes fail and /home turns read-only; apklayer's space checks cannot see it.
+- Sailfish: on a small system partition the packages alone can fill it; only the runtime's room check counts the space behind /home (not run on a phone).
 - Sailfish 5.2 (Phone 22): the phone rebooted while Android's Files was starting; cause unknown.
 - `apklayer ui wait` gives up when the app's main thread is busy for 5 s (a first start on a phone).
 - Ubuntu Touch WhatsApp (#26): media download, logged-out screen and first-sync hang not explained; OMX allocator and microphone grant fixes not checked on a phone.
