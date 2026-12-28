@@ -1,7 +1,7 @@
 #!/bin/sh
 # runtime-bundle.sh <prebuilts dir> <cpu> <out dir>: the Android runtime bundle of one CPU (arm64, x86_64) from a checkout of the prebuilts branch,
 # as <out>/apklayer-runtime-<cpu>-<version>.tar.zst and its .sha256 (docs/RELEASES.md). The version is `runtime` of tools/release/versions.
-# Files sit at the top of the tarball: unpack with `tar --zstd -xf <bundle> -C ~/.local/share/apklayer/runtime/<version>`; the CLI does the rest.
+# Needs an Android SDK (ANDROID_HOME: platforms;android-36.1, build-tools), a JDK and zip, for the TTS engine. Files sit at the top of the tarball: unpack with `tar --zstd -xf <bundle> -C ~/.local/share/apklayer/runtime/<version>`; the CLI does the rest.
 set -eu
 [ $# -eq 3 ] || { sed -n '2,4p' "$0" >&2; exit 2; }
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -11,6 +11,10 @@ version="$(sed -n 's/^runtime=//p' "$repo/tools/release/versions")"
 [ -z "$(find "$P" -name '*.part000' | head -1)" ] || sh "$P/join-parts.sh" "$P"  # files GitHub made us split
 main="$(sed -n '1s/^prebuilts for apklayer main \([0-9a-f]*\).*/\1/p' "$P/MANIFEST")"
 name="apklayer-runtime-$cpu-$version"
+# the bundle holds the TTS engine, built here (tests/apps/build.sh, docs/TTS.md): say what is missing before the copying, not after it
+sdk="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+[ -f "$sdk/platforms/android-36.1/android.jar" ] && [ -d "$sdk/build-tools" ] || {
+    echo "runtime-bundle: needs an Android SDK with platforms;android-36.1 and build-tools to build the TTS engine; none at $sdk (set ANDROID_HOME; no NDK needed)" >&2; exit 1; }
 mkdir -p "$out"
 stage="$(mktemp -d "$out/.stage.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT

@@ -7,12 +7,16 @@
 set -euo pipefail
 NAME="$1"; SELF="$(cd "$(dirname "$0")" && pwd)/build.sh"; cd "$(dirname "$0")/$NAME"
 SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
-NDK=$(ls -d "$SDK"/ndk/* | tail -1); BT=$(ls -d "$SDK"/build-tools/* | tail -1); AJ="$SDK/platforms/android-36.1/android.jar"
+AJ="$SDK/platforms/android-36.1/android.jar"
+BT=$(ls -d "$SDK"/build-tools/* 2>/dev/null | tail -1)
+[ -f "$AJ" ] && [ -n "$BT" ] || { echo "build.sh: no Android SDK with platforms;android-36.1 and build-tools at $SDK (set ANDROID_HOME)" >&2; exit 1; }
 OUT="${2:-$PWD/../../../build/$NAME.apk}"; W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 mkdir -p "$W/cls" "$W/aidl" "$(dirname "$OUT")"
 LIBS=""
 if ls *.c >/dev/null 2>&1; then
+  NDK=$(ls -d "$SDK"/ndk/* 2>/dev/null | tail -1)
+  [ -n "$NDK" ] || { echo "build.sh: $NAME has C code and needs the Android NDK in $SDK/ndk" >&2; exit 1; }
   API=26; [ ! -f lib.api ] || read -r API < lib.api  # lib.api: the NDK API level of the library (default 26)
   ABIS=x86_64; [ ! -f lib.abi ] || read -r ABIS < lib.abi; ABIS=${APP_ABI:-$ABIS}  # APP_ABI overrides (hello-identity: x86_64 for Waydroid); lib.abi: the ABI(s) of the library, space separated (arm64-v8a: an app only a native bridge runs on x86_64; armeabi-v7a: only the 32-bit app process)
   for ABI in $ABIS; do

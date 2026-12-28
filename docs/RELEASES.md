@@ -180,6 +180,9 @@ tools/release/build-deb.sh noble 0.1.0 <joined prebuilts checkout> out/
 tools/release/runtime-bundle.sh <prebuilts> arm64 out/
 ```
 
+`runtime-bundle.sh` also builds the TTS engine into the bundle (docs/TTS.md), so it needs an Android SDK (`ANDROID_HOME` with `platforms;android-36.1` and
+`build-tools`, from `sdkmanager`), a JDK and `zip`; it stops at once, saying so, without one.
+
 ## First run: `apklayer setup`
 
 One command does the per-user first run and the runtime updates; apklayer-manager runs it and shows its lines (`manager/src/setup.cpp`), the deb's postinst
