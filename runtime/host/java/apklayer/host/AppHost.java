@@ -481,15 +481,21 @@ public final class AppHost implements Runnable {
 
     /** The application's new configuration to the activities: those that do not handle the changes themselves are recreated (HostConfiguration.dispatch). */
     private void dispatchConfiguration(int changes) {
-        AppHost host = this;
+        HostConfiguration.dispatch(new ArrayList<>(stack), this::asleep, changes, this::relaunched);
+        if (changes != 0) ResizeRelaunch.forget();
+    }
+
+    private boolean asleep(Activity a) {
         ActivityController<? extends Activity> top = stack.peek();
-        HostConfiguration.dispatch(new ArrayList<>(stack), a -> host.task.stopped.contains(a) || (host.stoppedByMinimize && top != null && a == top.get()), changes,
-                (c, old) -> {
-                    c.get().setRequestedOrientation(old.getRequestedOrientation());  // kept across a relaunch, as Android's ActivityRecord keeps it
-                    host.task.recreated(old, c.get());
-                    setVisible(c.visible(), true);  // ActivityController's recreation leaves the new window unattached
-                    HostWindows.focus(c, c == top && host.windowActive);  // Robolectric's recreation focuses it: only the top window has focus
-                });
+        return task.stopped.contains(a) || (stoppedByMinimize && top != null && a == top.get());
+    }
+
+    /** A configuration change (settings, rotation, a settled resize) replaced old with the controller's activity. */
+    private void relaunched(ActivityController<? extends Activity> c, Activity old) {
+        c.get().setRequestedOrientation(old.getRequestedOrientation());  // kept across a relaunch, as Android's ActivityRecord keeps it
+        task.recreated(old, c.get());
+        setVisible(c.visible(), true);  // ActivityController's recreation leaves the new window unattached
+        HostWindows.focus(c, c == stack.peek() && windowActive);  // Robolectric's recreation focuses it: only the top window has focus
     }
 
     /** Activity.recreate() from the app (NewPipe's onResume): the configuration-change relaunch with every change unhandled; Robolectric's own leaves the new window unattached and NPEs in windowFocusChanged. */
@@ -591,6 +597,7 @@ public final class AppHost implements Runnable {
     }
 
     private void fullscreen(ShellClient shell, boolean on) {
+        ResizeRelaunch.immersive(on);
         shell.sendFullscreen(on);
         if (!on || Looper.myLooper() != Looper.getMainLooper() || input == null) return;
         long deadline = System.nanoTime() + 300_000_000L;  // shortcut: bounded wait, a slow compositor falls back to the later resize
@@ -632,7 +639,7 @@ public final class AppHost implements Runnable {
         int wdp = dp(pw, dpi), hdp = dp(ph, dpi);
         HostInputDevices.install(pw, ph);  // its motion ranges are the window's pixels
         // a rotation: the window turned as the app asked (setRequestedOrientation) or the phone turned (mobile style); other shape changes
-        // (a drag, fullscreen) are resizes in place
+        // (a drag, maximize) are resizes in place, with a relaunch after (ResizeRelaunch)
         boolean turned = (turnRequested || mobile) && !stack.isEmpty() && logicalW > 0 && (w > h) != (logicalW > logicalH);
         if (turned) turnRequested = false;
         logicalW = w;
@@ -654,7 +661,11 @@ public final class AppHost implements Runnable {
         // as a rotation on Android: activities that do not handle orientation|screenSize relaunch, so they take their -land/-port layouts
         // (NewPipe's player goes fullscreen from its recreated VideoDetailFragment)
         if (turned) configurationChanged(HostConfiguration.turn(qualifiers));
-        else HostConfiguration.resize(qualifiers, new ArrayList<>(stack));
+        else {
+            ResizeRelaunch.resizing(stack);
+            HostConfiguration.resize(qualifiers, new ArrayList<>(stack));
+            ResizeRelaunch.settle(stack, this::asleep, this::relaunched);
+        }
         Object wmg = android.view.WindowManagerGlobal.getInstance();
         List<View> views = org.robolectric.util.ReflectionHelpers.getField(wmg, "mViews");
         for (View v : views) { // force a fresh frame at the new size

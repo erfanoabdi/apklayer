@@ -17,7 +17,8 @@ import java.util.WeakHashMap;
  * GameActivity forwards a size change of its SurfaceView as APP_CMD_WINDOW_RESIZED, which games may ignore: OTR2 reads the window
  * size only at INIT_WINDOW and maps every touch by it, so after a maximize its picture (scaled by SurfaceFlinger) filled the window
  * while a touch at x landed at x x old/new. On Android such a resize crosses the app's size buckets (OTR2: sw600dp, large; not in
- * its configChanges) and relaunches the activity, which gives it a new window; the host resizes in place (HostConfiguration.resize),
+ * its configChanges) and relaunches the activity, which gives it a new window (ResizeRelaunch). One that declares the change keeps its
+ * window here as there, but the host resizes in place (HostConfiguration.resize),
  * so it hands GameActivity its own surface again once the size has settled (a drag resize re-announces once, at its end).
  */
 final class NativeWindowResize {

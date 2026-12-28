@@ -439,6 +439,7 @@ final class ActivityTask {
     }
 
     void recreated(Activity old, Activity now) {
+        HostWindows.closeLeaked(old);
         org.robolectric.shadows.WindowOrder.relaunched(old.getActivityToken(), now.getActivityToken());
         for (java.util.Map<Activity, ?> kept : List.<java.util.Map<Activity, ?>>of(resultFor, hubResults)) if (kept.containsKey(old)) move(kept, old, now);
         if (incomingActivity == old) incomingActivity = now;

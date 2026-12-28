@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A dialog follows its window (AppHost.hostResize, HostConfiguration.resize): a full-screen dialog with a text field over a real app (UiBench,
+"""A dialog follows its window (AppHost.hostResize, HostConfiguration.resize): a full-screen dialog with a text field over an app whose activity declares the size changes (hello-car,
 script step `dialog`: KuroSDK's login dialog in PGR), then the compositor's scale goes from 100% to 200% (the window moved to another output, as
 on a tester's two monitors): the dialog's window must be laid out at the window's new pixel size and density (step `dialogsize`), and the app's
 picture must show it (magenta) over the whole window, not a dim rectangle of the old size."""
@@ -16,7 +16,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import instance  # noqa: E402  (changes into the repo root)
-PKG = 'com.android.test.uibench'
+PKG = 'hello.car'
 STEPS = ((4000, 'dialog'), (6000, 'dialogsize'), (6100, 'hover:1,0'), (10000, 'dialogsize'), (10100, 'hover:2,0'))
 ENV = dict(instance.ENV, APKLAYER_JOPTS='-Dapklayer.runms=14000 -Dapklayer.script=' + '+'.join('%d:%s' % s for s in STEPS))
 CONFIGURE = re.compile(r'configure content (\d+)x(\d+) @(\d+)% \((\d+)x(\d+) px\)')

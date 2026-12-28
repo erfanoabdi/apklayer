@@ -281,6 +281,20 @@ final class HostWindows {
         return f != null && f.onCheckIsTextEditor() ? f : null;
     }
 
+    /** A relaunched activity's old dialogs and popups go with it, as ActivityThread's handleDestroyActivity closes leaked windows. */
+    static void closeLeaked(android.app.Activity old) {
+        List<View> views = org.robolectric.util.ReflectionHelpers.getField(android.view.WindowManagerGlobal.getInstance(), "mViews");
+        for (View v : new ArrayList<>(views)) {
+            // a decor view's own context may wrap the application's: its window's leads to the activity
+            android.content.Context c = org.robolectric.util.ReflectionHelpers.hasField(v.getClass(), "mWindow")
+                    && org.robolectric.util.ReflectionHelpers.getField(v, "mWindow") instanceof android.view.Window window ? window.getContext() : v.getContext();
+            while (c != old && c instanceof android.content.ContextWrapper w) c = w.getBaseContext();
+            if (c != old) continue;
+            try { old.getWindowManager().removeViewImmediate(v); }
+            catch (RuntimeException e) { System.out.println("[apklayer] leaked window not removed: " + e); }
+        }
+    }
+
     /** -Dapklayer.traceroots=true: once a second, the state of every window's ViewRootImpl (why does a window not draw?). */
     static void traceRoots() {
         java.util.List<?> roots;

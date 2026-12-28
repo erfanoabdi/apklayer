@@ -249,8 +249,9 @@ final class HostConfiguration {
      */
     static Activity relaunch(ActivityController<? extends Activity> c) {
         Activity old = c.get();
-        Integer changes = pending.remove(old);
-        if (changes == null) return null;
+        Integer settings = pending.remove(old);
+        int changes = ResizeRelaunch.changes(old) | (settings == null ? 0 : settings);  // a resize while it was stopped too
+        if (changes == 0) return null;
         android.content.res.Resources res = global();
         try {
             c.configurationChange(new Configuration(res.getConfiguration()), res.getDisplayMetrics(), changes);
@@ -270,17 +271,18 @@ final class HostConfiguration {
         return before.diff(global().getConfiguration());
     }
 
-    /** A new size from the shell (AppHost.hostResize): applied in place, like an activity that handles the change itself. */
+    /**
+     * A new size from the shell (AppHost.hostResize): applied in place. An activity that Android would relaunch for it does not hear of it here:
+     * ResizeRelaunch recreates it once the size has settled.
+     */
     static void resize(String qualifiers, List<ActivityController<? extends Activity>> controllers) {
         setSize(qualifiers);
-        // a resize of the same orientation in place (a turn recreates: AppHost.hostResize); Android would recreate those that don't declare it; the startup
-        // scale is applied before any launch.
         android.content.res.Resources res = global();
         for (ActivityController<? extends Activity> c : controllers) {
             try {
                 Activity a = c.get();
                 a.getResources().updateConfiguration(res.getConfiguration(), res.getDisplayMetrics());
-                a.onConfigurationChanged(res.getConfiguration());
+                if (ResizeRelaunch.changes(a) == 0) a.onConfigurationChanged(res.getConfiguration());
                 android.view.ViewRootImpl root = a.getWindow().getDecorView().getViewRootImpl();
                 if (root != null) root.updateConfiguration(Display.INVALID_DISPLAY);
             } catch (Throwable e) {
