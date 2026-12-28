@@ -1,3 +1,11 @@
+## 2026-12-28: Sailfish Phone 22 run from RAM with the release packages
+- Package contents and runtime on a tmpfs, bind-mounted at the package's paths; `/` stayed at 239 MB free. `rpm -i --test`: all dependencies resolve from Sailfish's repositories; rpm itself refuses, `/` needs 68 MB more (there is no room for apklayer on this phone).
+- `setup --bundle --fdroid`: runtime, 14 system apps and F-Droid in 11 min 50 s.
+- The room check refuses a runtime on the sparse /home only from d900bcc2 on: the RPMs of the 0.5.29 dry run predate it and started unpacking (stopped by `ulimit -f`). Cross-built CLI from main refuses ("251 MB free").
+- JDK package 253 -> 195 MB (ct.sym and three class data archives left out; `java -Xshare:on` works without them). `/userdata` on the root file system is no longer used for the data.
+- Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
+- The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
+
 ## 2026-12-28: a sparse /home on a small partition is counted
 - The Phone 22 (Sailfish 5.2) stopped booting: /home is a sparse image on the 7.6 GB system partition, `df /home` said 57 GB, and our RPMs plus about 2 GB of apklayer data filled the partition. Recovered from recovery by removing the packages.
 - The runtime's room check now also asks the file system holding the sparse image (common/backing.cpp). Checked with a 2 GB image in 300 MB, on a loop device and under device-mapper; not on the phone. Package installs themselves are not covered.

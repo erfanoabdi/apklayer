@@ -2,8 +2,11 @@
 # sf-unlock.sh DIR: wakes the Sailfish phone (Volla Quintus, 1080x2400) and types the lock code (stdin's first line) on Lipstick's keypad with touch.py (DIR holds it);
 # run as root. The code is never an argument.
 D=${1:-.}
-mcetool --unblank-screen
+# mce over D-Bus: Sailfish 5.2 on the Phone 22 has no mcetool. No taps unless the screen is on: blind taps went into whatever was there
+mce() { dbus-send --system --print-reply --dest=com.nokia.mce /com/nokia/mce/request com.nokia.mce.request.$*; }
+mce req_display_state_on >/dev/null
 dbus-send --system --type=method_call --dest=com.nokia.mce /com/nokia/mce/request com.nokia.mce.request.req_tklock_mode_change string:unlocked
+mce get_display_status | grep -q '"on"' || { echo "sf-unlock: the screen did not come on: nothing typed" >&2; exit 1; }
 read -r code
 acts="tap:540,900 wait:600"  # a harmless first tap: the panel drops the first touch after idle (the 4-dots-of-5 failure)
 for i in $(seq 1 ${#code}); do
