@@ -443,6 +443,9 @@ it; `ABM.bootloader` on the kernel command line). The big userdata partition is 
 about 400 MB of the root file system and the runtime with a few apps several GB of `/home`, so check `df /` (not `df /home`, which shows the
 image's nominal size) before installing; with too little there, reinstall the guest with more space, or keep apklayer's data on an SD card
 (`apklayer setup --move-data <directory>`). `apklayer setup` refuses a runtime that the space behind `/home` cannot hold.
+Behind such a `/home`, rewritten files take new room on the system partition and deleted ones give none back, so a setup (the first one, and the one
+after each package update) is refused under 2 GB free. After the first one an 8 GB guest has about 0.6 GB left: its next update will be refused.
+Run `pkcon refresh` before installing on a fresh system (`libgbm` is in Jolla's repository).
 
 Install (root): `pkcon install-local apklayer-*.aarch64.rpm temurin-25-jdk-*.rpm libbsd-*.rpm libmd-*.rpm libunwind-*.rpm` (unsigned local RPMs; zstd,
 elfutils-libelf and libgbm (mesa-llvmpipe-libgbm) come from Jolla's repositories; never `rpm -i --nodeps`); `apklayer-binder.service` starts. As defaultuser: `apklayer setup` (downloads with curl;
