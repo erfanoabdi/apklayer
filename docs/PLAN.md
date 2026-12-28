@@ -22,6 +22,9 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Sailfish: on a small system partition the packages do not fit or fill it; deleted files in /home stay allocated there.
 - Sailfish 5.2 (Phone 22): the phone rebooted once while Files was starting and stopped answering once after setup; cause unknown (memory?).
 - `apklayer ui wait` gives up when the app's main thread is busy for 5 s (a first start on a phone).
+
+- Sailfish: on a small system partition the packages alone can fill it; only the runtime's room check counts the space behind /home (not run on a phone).
+- Sailfish 5.2 (Phone 22): the phone rebooted while Android's Files was starting; cause unknown.
 - Ubuntu Touch WhatsApp (#26): media download, logged-out screen and first-sync hang not explained; OMX allocator and microphone grant fixes not checked on a phone.
 - Ubuntu Touch: Lomiri has no window raise; Back to the caller's window is untested there.
 - Droidian (Quintus): no sensors: its sensorfwd speaks only HIDL, the vendor has only an AIDL sensors HAL (a Droidian gap, not apklayer's).

@@ -16,6 +16,12 @@ Ubuntu Touch X23, the 0.5.29 click of the release dry run, F-Droid, medians of 4
 - A runtime jar replaced in place left every start instrumenting the framework (silently, F-Droid 13.7 -> 24 s): the CLI now sets the runtime up again and says why. Checked with the instrumented jars dated back.
 - The 0.5.29 click installs over 0.5.28 and sets up (65 s). `com.lomiri.click.Install` registered it for all users and left the phone user's own 0.5.28 registration (`click list`); `click register --user` fixed that (a phone-side state, not looked into).
 
+## 2026-12-28: `ui wait` with a busy main thread, checked
+- The fix of 31384d3b: an app that blocks its main thread for 8 s, `apklayer ui wait text=ready` (default 10 s) finds the text after 7.9 s (x86_64 MacBook).
+
+## 2026-12-28: a provider whose process takes over 20 s to start still answers
+- The hub gave up after 20 s and the query failed with "Cannot start <package> for provider". While the launcher it started still runs it now waits up to 60 s. Reproduced on the x86_64 MacBook with a 25 s delay put into the provider's host (`hub.py providers basic` failed before, passes after; the delay was for the test only). A main thread that takes over 20 s to create a provider after its process is up still gives no provider, as on Android.
+
 ## 2026-12-28: `apklayer install` works without a compositor
 - Over ssh or on a CI host without a display, `install` ended with "the Android services did not come up": the composer aborts without a window shell, and it is essential to the stack. A stack started with no shell now leaves out the composer and SurfaceFlinger (install needs neither); the next command that finds a compositor stops it and starts a whole one. Checked on the x86_64 MacBook: install with no compositor, then `run` of the same app under a private KWin. Group `install-headless`.
 
