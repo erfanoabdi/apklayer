@@ -821,6 +821,10 @@ optional = true
 needs = ["com.termux"]
 run = ["export APKLAYER_SANDBOX=1; APKLAYER_JOPTS=-Dapklayer.runms=45000 bin/apklayer run com.termux >$APKLY_STATE/termux-boot.out 2>&1; bin/apklayer stop >/dev/null 2>&1; python3 -u tests/corpus/termux-sys.py && python3 -u tests/corpus/termux-exec.py && python3 -u tests/corpus/termux-env.py"]
 
+[install-headless]  # `apklayer install` with no compositor (ssh, CI)
+apps = ["hello-input"]
+run = ["tests/vm/install-headless.sh"]
+
 [resize-relaunch]  # a settled resize recreates an activity that does not declare it (configChanges), with its state and without its old dialog
 apps = ["hello-resize"]
 run = ["python3 -u tests/vm/resize-relaunch.py"]

@@ -139,6 +139,8 @@ void undeclareOwnGraphics(const Instance& inst, const Layout& l) {
 const char* kReadyProperty = "apklayer.stack.ready";
 // Its property store is complete and the binder daemon runs, the services are starting (a cold start's JVMs boot meanwhile: ensureStack(loaded))
 const char* kLoadedProperty = "apklayer.stack.loaded";
+// No compositor when the stack started: no composer and SurfaceFlinger (no window can show), which is all an install or a component needs.
+const char* kHeadlessProperty = "apklayer.stack.headless";
 
 bool propertyIs(const Layout& l, const NativeEnv& ne, const char* name, const char* value) {
     Spawn get;
@@ -533,7 +535,8 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     runAndWait(prop);
 
     trace("stack: cache dir announced");
-    ensureShell(l, inst, ne);  // `run` asks again and fails on its own when this did not work
+    const bool headless = !ensureShell(l, inst, ne);  // `run` asks again and fails on its own when this did not work
+    if (headless) setProperty(l, ne, kHeadlessProperty, "1");
 
     std::vector<Service> running;
     auto spec = [&](const std::string& name, const std::string& lib, const std::vector<std::string>& args, const std::string& backend = "") {
@@ -617,10 +620,10 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     if (hidl) start("hwservicemanager", "libapklayer_hwservicemanager.so", {});  // HIDL clients wait for its hwservicemanager.ready
     start("permission", "libapklayer_permission.so", {});  // libbinder's checkPermission() asks this (no system_server PermissionController)
     if (!deviceGraphics(l, inst)) start("allocator", "libapklayer_allocator.so", {});  // a Halium device's own: the host context
-    start("composer", "libapklayer_composer.so", {});
+    if (!headless) start("composer", "libapklayer_composer.so", {});
     // the service the stack's readiness and every window wait for, right after the HALs it opens: its start (the GPU driver, RenderEngine) is
     // the longest, the others start beside it
-    start("surfaceflinger", "libapklayer_surfaceflinger.so", {});
+    if (!headless) start("surfaceflinger", "libapklayer_surfaceflinger.so", {});
     if (staged(l, "libapklayer_codec2.so") && !deviceDomain(l, inst, "media")) lazy("codec2", "libapklayer_codec2.so", {});  // media = device: the host's Codec2 store
     if (staged(l, "libapklayer_mediaserver.so")) {
         lazy("media", "libapklayer_mediaserver.so", {});
@@ -680,7 +683,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
 
     // Ready when SurfaceFlinger has registered, and the audio policy when audio services run (an AudioTrack created before it exists gets
     // "server died"). One waiter per service blocks in waitForService; the daemon sets the ready property after all of them returned.
-    std::vector<std::string> waitFor = {"SurfaceFlingerAIDL"};
+    std::vector<std::string> waitFor = {headless ? "permission" : "SurfaceFlingerAIDL"};
     if (staged(l, "libapklayer_audioserver.so")) waitFor.push_back("media.audio_policy");
     if (sensors && staged(l, "libapklayer_sensorservice.so")) waitFor.push_back("sensorservice");  // the HAL listed its sensors (sensor_features) by then
     for (const Service& s : running)  // an app's first camera list (the provider joins cameraserver whenever it registers); started on first use: no wait
@@ -812,6 +815,11 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
 
 bool ensureStack(const Layout& l, const Instance& inst, bool loaded) {
     const char* wanted = loaded ? kLoadedProperty : kReadyProperty;
+    // a stack that started without a compositor has no display services: once a window shell starts, it gives way to a whole one
+    if (auto old = readFile(inst.pidFile()); old && alive(atoi(old->c_str()))) {
+        NativeEnv ne = nativeEnv(l, inst);
+        if (propertyIs(l, ne, kHeadlessProperty, "1") && ensureShell(l, inst, ne)) stopStack(l, inst);
+    }
     int lock = open(join(inst.stateDir, "start.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
     struct Unlock { int fd; ~Unlock() { close(fd); } } unlock{lock};  // closing releases the flock: the hub JVM asks for the stack itself
     flock(lock, LOCK_EX);  // concurrent launches share one start
