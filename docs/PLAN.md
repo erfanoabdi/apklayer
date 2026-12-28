@@ -21,7 +21,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Sailfish 5.2 (Phone 22): the RPM fix, the TLS and damage fixes are not yet installed from a built package on the phone; manager, launcher entries, the Lipstick screen, rotation, notifications untested there.
 - Sailfish: on a small system partition the packages do not fit or fill it; deleted files in /home stay allocated there.
 - Sailfish 5.2 (Phone 22): the phone rebooted once while Files was starting and stopped answering once after setup; cause unknown (memory?).
-- `apklayer ui wait` gives up when the app's main thread is busy for 5 s (a first start on a phone).
 
 - Sailfish: on a small system partition the packages alone can fill it; only the runtime's room check counts the space behind /home (not run on a phone).
 - Sailfish 5.2 (Phone 22): the phone rebooted while Android's Files was starting; cause unknown.
@@ -33,7 +32,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - UT: the first starts after an update are slower until an idle instance has made the AOT cache (about 2 min).
 
 - Camera1 front preview in a portrait window is wrong in about 1 run of 10 under CPU load (not mirrored, a quarter black); the frames the app gets are right.
-- UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
 - Video encoding is software only (needs an Android-side build; the server is in the owner's use).
 - AIDA64 aborts at render scale 200 (NVIDIA PC).
