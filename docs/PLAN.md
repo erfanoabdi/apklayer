@@ -25,6 +25,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - X11: PRIMARY not bridged (no middle-click paste into or out of apps).
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
+- Folder picker (OPEN_DOCUMENT_TREE) shows no folders and accepts none (seen on the X23); the Files app lists them.
 - Video encoding is software only (needs an Android-side build; the server is in the owner's use).
 - AIDA64 aborts at render scale 200 (NVIDIA PC).
 - Minecraft: crashes in PairIP check.
