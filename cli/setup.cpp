@@ -173,7 +173,7 @@ int setupCommand(const Layout& layout, const Instance& instance, const std::vect
         else if (args[i] == "--microg") o.microg = true;
         else if (args[i] == "--gapps") o.gapps = true;
         else if (args[i] == "--fdroid") o.fdroid = true;
-        else if (args[i] == "--bundle" && i + 1 < args.size()) o.bundle = args[++i];
+        else if (args[i] == "--bundle" && i + 1 < args.size()) o.bundle = args[++i], o.update = true;  // named: unpack it over an installed runtime too
         else if (args[i] == "--move-data" && i + 1 < args.size()) o.moveData = args[++i];
         else if (args[i] == "--webview" && i + 1 < args.size()) o.webview = args[++i];
         else die("setup [--check] [--update] [--bundle <file|file://|URL>] [--microg | --gapps] [--fdroid] | setup --move-data <dir> | setup --webview 162|default");

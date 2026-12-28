@@ -372,7 +372,7 @@ int sflow_objects(struct sflow *f, GLuint (*rt_ensure)(struct rt *, int, int), i
     for (int i = 0; i < 3; i++) { if (f->py[i].id == ida) pa = i; if (f->py[i].id == idb) pb = i; }
     if (k < 0 || pa < 0 || pb < 0 || !f->prog) return -1;
     if (!f->obj && !(f->obj = sobj_create(f->prog, f->prog_2d, f->built))) { f->prog = NULL; return -1; }
-    struct sobj_in in = { ext, a, b, f->py[pa].l[0].tex, f->py[pb].l[0].tex, f->c[k].mv.tex, f->c[k].gf.tex, f->c[k].gk.tex, f->c[k].sm.tex, o1, o2, f->py[pa].l[0].w, f->py[pa].l[0].h, ida, idb, window, 0, 0 };
+    struct sobj_in in = { ext, a, b, f->py[pa].l[0].tex, f->py[pb].l[0].tex, f->c[k].mv.tex, f->c[k].gf.tex, f->c[k].gk.tex, f->c[k].sm.tex, o1, o2, f->py[pa].l[0].w, f->py[pa].l[0].h, ida, idb, window, 0 };
     if (f->c[k ^ 1].ok && f->c[k ^ 1].b == ida) for (int i = 0; i < 3; i++) if (f->py[i].id == f->c[k ^ 1].a) in.lp = f->py[i].l[0].tex;
     return fbo ? sobj_draw(f->obj, rt_ensure, &in, t, ow, oh, fbo) : sobj_pair(f->obj, rt_ensure, &in, ow, oh);
 }
