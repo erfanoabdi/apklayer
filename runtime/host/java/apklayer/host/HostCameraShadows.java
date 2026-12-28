@@ -90,7 +90,8 @@ final class HostCameraShadows {
 
     // Robolectric keys a shadow by its @Implements className: one empty class per framework class
     @Implements(className = "android.hardware.camera2.CameraManager", isInAndroidSdk = false) public static final class CameraManager {}
-    @Implements(className = "android.hardware.camera2.CameraManager$CameraManagerGlobal", isInAndroidSdk = false) public static final class CameraManagerGlobal {}
+    // cameraserver's listener, a Binder: an instance has this shadow only, so it must carry Binder's own (a call to it ended in a ClassCastException)
+    @Implements(className = "android.hardware.camera2.CameraManager$CameraManagerGlobal", isInAndroidSdk = false) public static final class CameraManagerGlobal extends ShadowHostRealBinder {}
     @Implements(className = "android.hardware.camera2.CameraCharacteristics", isInAndroidSdk = false) public static final class CameraCharacteristics {}
     @Implements(className = "android.hardware.camera2.CameraMetadata", isInAndroidSdk = false) public static final class CameraMetadata {}
     @Implements(className = "android.hardware.camera2.CaptureResult", isInAndroidSdk = false) public static final class CaptureResult {}

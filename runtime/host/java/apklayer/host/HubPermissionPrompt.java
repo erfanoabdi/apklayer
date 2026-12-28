@@ -63,6 +63,7 @@ final class HubPermissionPrompt {
         String label = HubInstaller.labelOf(pkg, pkg);
         boolean foreground = packages.holds(pkg, FINE) || packages.holds(pkg, COARSE);  // background location is asked only after this (Android 11+)
         int[] location = null;  // this request's answer to the location screen: {button, radio}
+        ProcessHandle asker = ProcessHandle.of(pid).orElse(null);
         for (int i = 0; i < names.length; i++) {
             String permission = names[i];
             if (packages.holds(pkg, permission)) { out[i] = HostRuntimePermissions.GRANTED; continue; }
@@ -79,7 +80,7 @@ final class HubPermissionPrompt {
             Boolean yes = place ? null : answered.get(group);
             if (place && location == null && !fine && packages.holds(pkg, FINE)) yes = true;  // precise includes approximate
             else if (place) {
-                if (location == null) location = askLocation(pkg, label, Arrays.asList(names).contains(FINE));
+                if (location == null) location = askLocation(asker, pkg, label, Arrays.asList(names).contains(FINE));
                 yes = location[0] != 2 && (!fine || location[1] == 0);
                 once = location[0] == 1;
                 approximate = location[0] != 2 && fine && !yes;
@@ -89,15 +90,16 @@ final class HubPermissionPrompt {
                 String question = "Allow " + label + " to " + group + "?";
                 String body = group.equals(BACKGROUND_LOCATION) ? label + " can use your location while you use it. Allow it also when you do not?" : "You can change this later in the apklayer manager.";
                 boolean background = group.equals(BACKGROUND_LOCATION);
-                try { yes = dialogs.submit(() -> HubInstallDialog.forApp(pkg, () -> HubInstallDialog.ask(question, body, background ? "Allow all the time" : "Allow", background ? "Only while using the app" : "Don't allow"))).get(); }
+                try { yes = question(asker, pkg, false, () -> HubInstallDialog.ask(question, body, background ? "Allow all the time" : "Allow", background ? "Only while using the app" : "Don't allow")); }
                 catch (Exception interrupted) { yes = false; }
             }
+            if (asker != null && !asker.isAlive()) { out[i] = HostRuntimePermissions.DENIED_ONCE; continue; }  // it ended: no answer to record
             answered.put(group, yes);
             if (once && yes) {
                 HostRuntimePermissions.grantOnce(pkg, permission);
                 out[i] = HostRuntimePermissions.GRANTED;
                 String key = permission;
-                ProcessHandle.of(pid).ifPresent(handle -> handle.onExit().thenRun(() -> { HostRuntimePermissions.endOnce(pkg, key); HubAudioPermissions.permissionsChanged(); }));
+                if (asker != null) asker.onExit().thenRun(() -> { HostRuntimePermissions.endOnce(pkg, key); HubAudioPermissions.permissionsChanged(); });
             }
             else if (approximate) out[i] = HostRuntimePermissions.DENIED_ONCE;  // precise was not chosen: the app may ask again, no strike against it
             else out[i] = HostRuntimePermissions.answer(pkg, permission, yes);
@@ -108,15 +110,29 @@ final class HubPermissionPrompt {
     }
 
     /** The location screen: {button, radio}: button 0 "While using the app", 1 "Only this time", 2 "Don't allow"; radio 0 "Precise", 1 "Approximate". */
-    private int[] askLocation(String pkg, String label, boolean preciseAsked) {
+    private int[] askLocation(ProcessHandle asker, String pkg, String label, boolean preciseAsked) {
         int[] picked = {0};
         String[] radios = preciseAsked ? new String[] {"Precise", "Approximate"} : new String[] {"Approximate"};
         try {
-            int button = dialogs.submit(() -> HubInstallDialog.forApp(pkg, () -> HubInstallDialog.choose("Allow " + label + " to " + LOCATION + "?", "", radios, picked,
-                    new String[] {"While using the app", "Only this time", "Don't allow"}, new String[] {"yes", "once", "no"}))).get();
+            int button = question(asker, pkg, 2, () -> HubInstallDialog.choose("Allow " + label + " to " + LOCATION + "?", "", radios, picked,
+                    new String[] {"While using the app", "Only this time", "Don't allow"}, new String[] {"yes", "once", "no"}));
             return new int[] {button, preciseAsked ? picked[0] : 1};
         }
         catch (Exception interrupted) { return new int[] {2, 0}; }
+    }
+
+    /**
+     * One question on the dialog thread. It goes with the process that asked (on Android the permission screen is in the app's task): left on the
+     * screen after its app ended, it would also hold back every later question.
+     */
+    private <T> T question(ProcessHandle asker, String pkg, T gone, java.util.function.Supplier<T> dialog) throws Exception {
+        return dialogs.submit(() -> {
+            Thread thread = Thread.currentThread();
+            boolean[] open = {true};
+            if (asker != null) asker.onExit().thenRun(() -> { synchronized (open) { if (open[0]) HubInstallDialog.dismiss(thread); } });
+            try { return asker != null && !asker.isAlive() ? gone : HubInstallDialog.forApp(pkg, dialog); }  // it ended while the question waited its turn
+            finally { synchronized (open) { open[0] = false; } }
+        }).get();
     }
 
     /**
