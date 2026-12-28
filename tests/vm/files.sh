@@ -1,5 +1,5 @@
 #!/bin/bash
-# files.sh [authority [document [uri]]]: (VOLUMES=1: the storage an ordinary app sees, below) the storage provider's roots and the home directory listing, as DocumentsUI queries them (hello-files is a privileged test package: tests/groups.toml setup). READ=1 reads a file; OWNDATA=1 writes through /data/data/<pkg> and /data/user/0/<pkg> instead (paths.c) and reads back from getFilesDir().
+# files.sh [authority [document [uri]]] (document primary: must list something, as a folder picker asks): (VOLUMES=1: the storage an ordinary app sees, below) the storage provider's roots and the home directory listing, as DocumentsUI queries them (hello-files is a privileged test package: tests/groups.toml setup). READ=1 reads a file; OWNDATA=1 writes through /data/data/<pkg> and /data/user/0/<pkg> instead (paths.c) and reads back from getFilesDir().
 # On the VM, in the group's instance (tests/run files): APKLAYER_INSTANCE, APKLY_STATE (its logs) and the test apps installed by the runner.
 : "${APKLY_STATE:=${XDG_STATE_HOME:-$HOME/.local/state}/apklayer/${APKLAYER_INSTANCE:-default}}"
 A=${1:-com.android.externalstorage.documents} D=${2:-linux-home:} out=$APKLY_STATE/files.out
@@ -26,5 +26,6 @@ if [ -n "$LIBCORE" ]; then grep -a "\[libcore\]" $out; grep -aq "\[libcore\] cle
 if [ -n "$VOLUMES" ]; then volumes; exit; fi
 if [ -n "$SCOPED" ]; then rm -rf $ext/Android/data/hello.scopedother $ext/Android/obb/hello.scopedother $ext/olink; grep -a "\[files\] scoped" $out; grep -aq "\[files\] scoped own=true dataHidden=true obbHidden=true" $out && grep -aq "\[files\] scoped link=true" $out && grep -aq "\[files\] scoped early=true fd=true" $out; exit; fi
 [ -z "$OWNDATA" ] || { [ "$(readlink $dh/$n/data/user/0/hello.files)" = $dh/$n/app-data/hello.files/app ] && [ -z "$(ls -A $stale)" ]; rc=$?; rmdir $stale 2>/dev/null; [ $rc = 0 ] || { echo "stale data link kept"; exit 1; }; }
+[ "$D" != primary: ] || grep -aq "\[files\] entry " $out || { echo "the storage provider lists nothing under primary: (folder pickers say No items)"; exit 1; }
 grep -aq "\[files\] DONE" $out && { [ -z "$OWNDATA" ] || grep -aq "\[files\] owndata java=java os=os nio=true other=false" $out; }
 

@@ -228,7 +228,7 @@ run = ["python3 tests/vm/host-binder.py"]
 apps = ["hello-files"]
 needs = ["com.android.externalstorage", "com.android.providers.media.module"]  # the storage provider it queries; VOLUMES=1 reads MediaStore
 setup = ["""f=${APKLAYER_NATIVE:-$HOME/arm64-native}/android-root/system/etc/permissions/apklayer-test-hello-files.xml; [ -e $f ] || printf '<permissions><privapp-permissions package="hello.files"><permission name="android.permission.MANAGE_DOCUMENTS"/></privapp-permissions></permissions>\\n' > $f"""]
-run = ["tests/vm/files.sh", "OWNDATA=1 tests/vm/files.sh", "VOLUMES=1 tests/vm/files.sh", "SCOPED=1 tests/vm/files.sh", "LIBCORE=1 tests/vm/files.sh"]
+run = ["tests/vm/files.sh", "tests/vm/files.sh com.android.externalstorage.documents primary:", "OWNDATA=1 tests/vm/files.sh", "VOLUMES=1 tests/vm/files.sh", "SCOPED=1 tests/vm/files.sh", "LIBCORE=1 tests/vm/files.sh"]
 
 # The same allowlist, read from <data>/apklayer/google-apps/etc instead -- where `setup --gapps` keeps Google's (cli/gapps.cpp), since a package
 # build serves the runtime tree read-only and nothing is copied there any more. Run sandboxed (the tmpfs over <data>/apklayer, cli/sandbox.cpp,

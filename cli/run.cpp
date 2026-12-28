@@ -170,6 +170,7 @@ std::vector<std::string> windowJvmArgs(const Layout& l, const Instance& inst, Na
     ne.env["LD_LIBRARY_PATH"] = l.native + ":" + join(l.native, "glibc") + ":" + ne.env["LD_LIBRARY_PATH"];  // bionic linker + its libs
     jvm.push_back("-Dapklayer.apps=" + l.appsDir);
     jvm.push_back("-Dapklayer.cli=" + l.cliBinary());
+    jvm.push_back("-Duser.dir=/");  // as on Android, relative File paths start at "/": ExternalStorageProvider canonicalizes "Music" from a docId and hid every directory
     if (!provider.empty()) jvm.push_back("-Dapklayer.webviewprovider=" + join(l.appsDir, provider));  // its classes get a loader of their own (ShadowHostWebViewFactory)
     if (!getenvOr("APKLAYER_LOGCAT", "").empty()) jvm.push_back("-Dapklayer.logcat=true");
     for (const std::string& o : split(getenvOr("APKLAYER_JOPTS", ""), ' '))
