@@ -13,6 +13,7 @@ import org.objectweb.asm.Opcodes;
  * Generator ({@code JdkPatch outDir}) for the classes of java.base that Android's native libraries expect to be libcore's: the JVM runs with
  * {@code --patch-module java.base=outDir} (bin/apklayer). Chromium's JNI looks up {@code FileDescriptor.getOwnerId$()} and {@code getInt$()}; OpenJDK's FileDescriptor has neither.
  * Other libcore-only members (Thread.stop(Throwable), InetAddress.parseNumericAddress, ...) are copied from {@link JdkMembers}; apklayer.tools.JdkScan finds them.
+ * Android's HttpURLConnection (OkHttp) follows a 301/302/303 of a POST as a GET also in streaming mode; OpenJDK's gives the redirect back (NewPipe's videos stayed black).
  * Android's ArrayList iterator ends after the list's size at its creation ({@code limit}), so a loop may remove the element it is on (DocumentsUI does, in the last one); OpenJDK's throws.
  */
 public final class JdkPatch {
@@ -42,6 +43,7 @@ public final class JdkPatch {
         limitAdjusted("java/util/ArrayList$Itr", "remove", -1, Path.of(args[0], "java/util/ArrayList$Itr.class"));  // Android: remove() lowers limit
         limitAdjusted("java/util/ArrayList$ListItr", "add", 1, Path.of(args[0], "java/util/ArrayList$ListItr.class"));  // and ListIterator.add() raises it
         for (var target : TARGETS.entrySet()) withMembers(target.getKey(), target.getValue(), Path.of(args[0], target.getValue() + ".class"));
+        streamingPostRedirect(Path.of(args[0], "sun/net/www/protocol/http/HttpURLConnection.class"));
         Files.writeString(Path.of(args[0], "apklayer-jdk"), Runtime.version().feature() + "\n");  // the JDK these classes were cut from: cli/env.cpp runs them on that major only
         JdkIdentityPatch.write(Path.of(args[0]));  // runtime identity: traces, threads, messages, hidden members
     }
@@ -99,6 +101,40 @@ public final class JdkPatch {
                 };
             }
         }, 0);
+        Files.createDirectories(out.getParent());
+        Files.write(out, writer.toByteArray());
+    }
+
+    /** First thing in followRedirect0(location, code, url): a POST redirected with 301..303 is no longer streaming (its body goes with the method). */
+    private static void streamingPostRedirect(Path out) throws Exception {
+        String type = "sun/net/www/protocol/http/HttpURLConnection", base = "java/net/HttpURLConnection";
+        byte[] original;
+        try (InputStream in = Object.class.getResourceAsStream("/" + type + ".class")) { original = in.readAllBytes(); }
+        ClassReader reader = new ClassReader(original);
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+        boolean[] found = {false};
+        reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                MethodVisitor next = super.visitMethod(access, name, descriptor, signature, exceptions);
+                if (!name.equals("followRedirect0") || !descriptor.equals("(Ljava/lang/String;ILjava/net/URL;)Z")) return next;
+                found[0] = true;
+                return new MethodVisitor(Opcodes.ASM9, next) {
+                    @Override public void visitCode() {
+                        super.visitCode();
+                        org.objectweb.asm.Label keep = new org.objectweb.asm.Label();
+                        mv.visitLdcInsn("POST"); mv.visitVarInsn(Opcodes.ALOAD, 0); mv.visitFieldInsn(Opcodes.GETFIELD, type, "method", "Ljava/lang/String;");
+                        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", false); mv.visitJumpInsn(Opcodes.IFEQ, keep);
+                        mv.visitVarInsn(Opcodes.ILOAD, 2); mv.visitIntInsn(Opcodes.SIPUSH, 303); mv.visitJumpInsn(Opcodes.IF_ICMPGT, keep);
+                        mv.visitVarInsn(Opcodes.ALOAD, 0); mv.visitInsn(Opcodes.ICONST_M1); mv.visitFieldInsn(Opcodes.PUTFIELD, base, "fixedContentLength", "I");
+                        mv.visitVarInsn(Opcodes.ALOAD, 0); mv.visitLdcInsn(-1L); mv.visitFieldInsn(Opcodes.PUTFIELD, base, "fixedContentLengthLong", "J");
+                        mv.visitVarInsn(Opcodes.ALOAD, 0); mv.visitInsn(Opcodes.ICONST_M1); mv.visitFieldInsn(Opcodes.PUTFIELD, base, "chunkLength", "I");
+                        mv.visitLabel(keep);
+                        mv.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+                    }
+                };
+            }
+        }, 0);
+        if (!found[0]) throw new IllegalStateException(type + ".followRedirect0 not found in this JDK");
         Files.createDirectories(out.getParent());
         Files.write(out, writer.toByteArray());
     }

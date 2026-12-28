@@ -25,6 +25,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - X11: PRIMARY not bridged (no middle-click paste into or out of apps).
 
 - Droidian: apps get no sensors when sensorfwd does not answer (Quintus: it cannot drive the vendor's AIDL sensors HAL; no device provider for that).
+- Camera1 front preview in a portrait window once not mirrored (1 of 6 runs).
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - A query fails ("Cannot start … for provider") when the provider's process takes over 20 s to start (X23, while slowed).
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.

@@ -38,7 +38,7 @@ overlay_jar = custom_target('overlay.jar', input: overlay_sources, depend_files:
     meson.current_source_dir() / 'patches'])
 
 # java.base members Android's native libraries look up (apklayer.host.JdkPatch): the JVM runs with --patch-module java.base=<native>/jdk-patch
-custom_target('jdk-patch', input: host_jar, output: 'jdk-patch',
+jdk_patch = custom_target('jdk-patch', input: host_jar, output: 'jdk-patch',
   command: ['sh', '-c', 'rm -rf "$1" && exec "$2" -cp "$3" apklayer.host.JdkPatch "$1"', 'sh', '@OUTPUT@', java, host_cp],
   install: true, install_dir: native_dir)
 # an install adds and replaces, it never removes: classes no longer built would stay in the installed jdk-patch (and in the JDK image made from it)

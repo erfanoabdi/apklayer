@@ -206,4 +206,6 @@ endif
 if is_variable('host_jar')
   test('apklayer-buffers', find_program('java'), args: ['-cp', host_jar.full_path(), meson.current_source_dir() / 'ApklayerBuffersTest.java'],
     depends: host_jar, suite: 'bionic', timeout: 30)
+  test('jdk-redirect', find_program('java'), args: ['--patch-module', 'java.base=' + jdk_patch.full_path(), meson.current_source_dir() / 'RedirectTest.java'],
+    depends: jdk_patch, suite: 'bionic', timeout: 60)
 endif
