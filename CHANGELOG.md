@@ -1,3 +1,11 @@
+## 2026-12-28: released 0.5.28 on the Droidian phone from nothing
+- Volla Quintus (Droidian 101): the trixie deb, `apklayer setup` (5 min), `setup --fdroid`, ten F-Droid APKs, one more through F-Droid itself. Runs: files, camera (front; back black with the phone lying on its back, photo saved), Fennec typing with the on-screen keyboard, rotation, back, home, lock/unlock, permission prompts.
+- cameraserver's calls to the app (camera and torch availability) ended in a ClassCastException: `CameraManagerGlobal`'s empty shadow hid Binder's. It extends `ShadowHostRealBinder` now.
+- A permission question stayed on the screen after its app ended and held back every later one (Open Camera then said "Permissions not available"). It closes with the asking process, without recording a refusal.
+- Both checked on the phone with the two classes compiled into the installed host-classes.jar (not a package build).
+- Sensors: Droidian's sensorfwd uses libhardware's legacy sensors module; this vendor has only the AIDL `ISensors` multihal, so it waits for ever and nothing is its client.
+- `APKLAYER_AOT=off`: six apps started twice each, no crash.
+
 ## 2026-12-28: the 0.5.28 Sailfish RPM does not install
 - `pkcon install-local` on a Volla Phone 22 (5.2.0.22): nothing provides libX11; `rpm --test` also names libXext, libxcb, libgbm, libnativewindow and Android's libc. All from `usr/lib/apklayer/angle`, which the Sailfish spec now leaves out. Not built yet: the next release's job is the check.
 
