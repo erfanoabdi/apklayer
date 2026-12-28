@@ -1,5 +1,5 @@
 ## 2026-12-28: "Remove account" in Android's Settings crashed it
-- Report (owner, NVIDIA PC): Google refuses the saved login ("User needs to (re)enter credentials"); the account could not be removed: the hub let only the account type's authenticator do it (SecurityException in Settings). A system app with the system uid may remove any account now, as on Android; the authenticator is still asked.
+- Report (owner, NVIDIA PC): Google refuses the saved login ("User needs to (re)enter credentials"); the account could not be removed: the hub let only the account type's authenticator do it (SecurityException in Settings). A system app with the system uid may remove any account now, as on Android; the authenticator is still asked. In package 0.5.28+git20261228.5034.96027dcd on that PC; the button itself was not pressed again (the account was removed with the instance stopped).
 
 ## 2026-12-28: Starling 0.9.3 (Minecraft 26.3 in Rust) on x86_64, one window per app
 - "Exporter JVM stopped or timed out": the app's own Java 25, a program it starts, never got its fault handlers and died on HotSpot's CPU probe (bionic_translation 0104).
