@@ -1,3 +1,4 @@
+#include "fetch.h"
 #include "spare.h"
 
 #include "game_memory.h"
@@ -52,8 +53,8 @@ void removeEndedAotConfigurations(const std::string& dir) {
 // Each recording spare writes 100-130 MB when it ends, several at once, and only one of them becomes the cache: on an 8 GB phone that filled the
 // root filesystem (Droidian, 2026-12-23). Below this much free space nothing records (the launch starts without an AOT cache).
 bool roomToRecord(const std::string& dir) {
-    struct statvfs fs{};
-    return statvfs(dir.c_str(), &fs) != 0 || static_cast<unsigned long long>(fs.f_bavail) * fs.f_frsize >= 1536ull << 20;
+    long long free = manager::freeBytes(dir);  // the room behind a sparse /home too (common/fetch.cpp)
+    return free < 0 || free >= 1536ll << 20;
 }
 
 bool sendWithFds(int fd, const std::string& text, const int* fds, int count) {

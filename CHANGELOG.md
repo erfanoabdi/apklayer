@@ -6,6 +6,10 @@
 - Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
 - The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
 
+## 2026-12-28: apps are told the real room behind a sparse /home; reinstalled Phone 22
+- Phone 22, fresh Sailfish 5.2: the packages install after `pkcon refresh` (`libgbm.so.1` is in Jolla's repository, not on the image); `apklayer setup --fdroid` passes; F-Droid and Settings draw, typing works. 570 MB of the 7.6 GB system partition left after it (runtime 1.7 GB, F-Droid's repository 0.7 GB).
+- Android's Settings showed 58 GB free there: the path layer's statvfs answers are now cut to the sparse image's file system less 500 MB (bridge/native/free_space.h), and the AOT recording's 1.5 GB minimum asks the same.
+
 ## 2026-12-28: X23 start timing; a slow provider start is waited for; a stale instrumented framework is remade
 Ubuntu Touch X23, the 0.5.29 click of the release dry run, F-Droid, medians of 4-6 starts, to the first frame (`-Dapklayer.perf=true`).
 - Measured, not applied (owner's call): HotSpot's type check off (`-XX:-BytecodeVerificationRemote`) starts 0.7 s sooner; a wrongly converted class would then crash instead of getting a VerifyError.

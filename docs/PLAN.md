@@ -18,8 +18,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - First response to a touch is about 60-85 ms (UBports 31 ms): every frame is GPU-composed (the composer cannot copy device gralloc buffers).
 
 ## Bugs
-- Sailfish 5.2 (Phone 22): the RPM fix, the TLS and damage fixes are not yet installed from a built package on the phone; manager, launcher entries, the Lipstick screen, rotation, notifications untested there.
-- Sailfish: on a small system partition the packages do not fit or fill it; deleted files in /home stay allocated there.
+- Sailfish 5.2 (Phone 22): manager, launcher icons, the Lipstick screen, rotation, notifications, Files untested.
+- Sailfish 8 GB system partition: setup leaves 0.6 GB; writes that do not ask for free space can still fill it.
 - Sailfish 5.2 (Phone 22): the phone rebooted once while Files was starting and stopped answering once after setup; cause unknown (memory?).
 
 - Sailfish: on a small system partition the packages alone can fill it; only the runtime's room check counts the space behind /home (not run on a phone).

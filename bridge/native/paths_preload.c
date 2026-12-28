@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/statfs.h>
+#include "free_space.h"
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <time.h>
@@ -195,10 +196,14 @@ int lutimes(const char *path, const struct timeval t[2]) { MAP(m, path); struct 
     r = apklayer_broker_utimes(AT_FDCWD, m, times_of(t, ts) ? ts : NULL, 1, r); DONE(m); return r; }
 int futimens(int fd, const struct timespec t[2]) { char p[4096]; int r = ((int (*)(int, const struct timespec *))REAL(futimens))(fd, t);
     if (r != 0 && (errno == EACCES || errno == EPERM) && apklayer_broker_fdpath(fd, p, sizeof p)) r = apklayer_broker_utimes(AT_FDCWD, p, t, 0, r); return r; }
-WRAP(int, statvfs, (const char *path, struct statvfs *s), (const char *, struct statvfs *), m, s)
-WRAP(int, statvfs64, (const char *path, struct statvfs64 *s), (const char *, struct statvfs64 *), m, s)
-WRAP(int, statfs, (const char *path, struct statfs *s), (const char *, struct statfs *), m, s)
-WRAP(int, statfs64, (const char *path, struct statfs64 *s), (const char *, struct statfs64 *), m, s)
+/* the free-space answers: cut to what is really there behind a sparse /home (free_space.h) */
+#define SPACE(name, type, block) int name(const char *path, struct type *s) { MAP(m, path); int r = ((int (*)(const char *, struct type *))REAL(name))(m, s); \
+    if (r == 0) { int e = errno; statvfs_fn vfs = (statvfs_fn)REAL(statvfs); s->f_bavail = free_space_blocks(m, s->f_bavail, s->block, vfs); \
+        if (s->f_bfree > s->f_bavail && s->f_bavail == 0) s->f_bfree = 0; errno = e; } DONE(m); return r; }
+SPACE(statvfs, statvfs, f_frsize)
+SPACE(statvfs64, statvfs64, f_frsize)
+SPACE(statfs, statfs, f_bsize)
+SPACE(statfs64, statfs64, f_bsize)
 /* a link to another process's /proc entry would be followed by the kernel past the path layer: not made (the target is no path of this app's view) */
 void apklayer_note_symlink(const char *linkpath);
 const char *apklayer_link_target(const char *linkpath, const char *target, char *buf);  /* buf: PATH_MAX bytes for the host path to store */
