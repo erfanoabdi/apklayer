@@ -94,6 +94,31 @@ void declareDeviceCamera(const Instance& inst) {
     writeFile(file, "<manifest version=\"1.0\" type=\"device\">\n" + hals + "</manifest>\n");
 }
 
+// sensors = device (a vendor's AIDL ISensors that the OS's sensorfw cannot drive): the device's <hal> block goes into the instance's VINTF
+// (SensorService asks it; HostSensorShadows reads the file's presence), and the features of the device's sensors as the vendor declares them
+// (HostSystemConfig reads sensor_features, which apklayer's own HAL writes itself).
+bool declareDeviceSensors(const Instance& inst, bool device) {
+    const std::string own = join(inst.runtimeDir, "android-root/vendor/etc/vintf/manifest"), file = join(own, "device-sensors.xml");
+    unlink(file.c_str());  // an earlier start's
+    const std::string hals = device ? deviceAidlHals("android.hardware.sensors") : "";
+    if (hals.empty()) return false;
+    makeDirs(own);
+    writeFile(file, "<manifest version=\"1.0\" type=\"device\">\n" + hals + "</manifest>\n");
+    const std::string permissions = "/proc/self/root/vendor/etc/permissions", key = "name=\"android.hardware.sensor.";
+    std::set<std::string> features;
+    for (const std::string& f : listDir(permissions)) {
+        const std::string text = readFile(join(permissions, f)).value_or("");
+        for (size_t at = 0; (at = text.find(key, at)) != std::string::npos; at += key.size()) {
+            const size_t from = at + 6, end = text.find('"', from);
+            if (end != std::string::npos) features.insert(text.substr(from, end - from) + "\n");
+        }
+    }
+    std::string list;
+    for (const std::string& feature : features) list += feature;
+    writeFile(join(inst.dataDir, "apklayer/sensor_features"), list);
+    return true;
+}
+
 // graphics = device (a Halium device, docs/HALIUM.md): the instance's VINTF declares neither apklayer's AIDL allocator nor its mapper
 // (libui then takes the device's gralloc 4: allocator@4.0 through the host context, the passthrough mapper); own copies of the
 // shared manifests without those HALs, which the path layer serves before the shared ones. A gralloc 5 vendor (a native "mapper"
@@ -643,6 +668,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     }
     makeDirs(join(inst.dataDir, "apklayer"));
     unlink(join(inst.dataDir, "apklayer/sensor_features").c_str());  // the sensors HAL front writes it (HostSystemConfig's sensor features)
+    const bool deviceSensors = declareDeviceSensors(inst, deviceDomain(l, inst, "sensors"));
     for (const ProviderService& p : providers) {
         start(p.name, p.front, p.options, p.backend);
         // system_server's SensorService, over the sensors HAL: what SensorManager in apps talks to (HostSensorShadows)
@@ -682,7 +708,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     // "server died"). One waiter per service blocks in waitForService; the daemon sets the ready property after all of them returned.
     std::vector<std::string> waitFor = {"SurfaceFlingerAIDL"};
     if (staged(l, "libapklayer_audioserver.so")) waitFor.push_back("media.audio_policy");
-    if (sensors && staged(l, "libapklayer_sensorservice.so")) waitFor.push_back("sensorservice");  // the HAL listed its sensors (sensor_features) by then
+    if ((sensors || deviceSensors) && staged(l, "libapklayer_sensorservice.so")) waitFor.push_back("sensorservice");  // the HAL listed its sensors (sensor_features) by then
     for (const Service& s : running)  // an app's first camera list (the provider joins cameraserver whenever it registers); started on first use: no wait
         if (s.name == "cameraserver" && s.pid > 0 && s.names.empty()) waitFor.push_back("media.camera");  // names: the one for "processinfo" only
     std::vector<int> waiters;

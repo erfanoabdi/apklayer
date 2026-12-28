@@ -18,7 +18,8 @@ final class HostSensorShadows {
      *  library is staged. Both, or libsensor would wait 300 s for a "sensorservice" that never comes. */
     static boolean declared() {
         String root = System.getenv("APKLAYER_INSTANCE_ROOT");
-        return root != null && new java.io.File(root, "vendor/etc/vintf/manifest/apklayer-sensors.xml").exists()
+        return root != null && (new java.io.File(root, "vendor/etc/vintf/manifest/apklayer-sensors.xml").exists()
+                || new java.io.File(root, "vendor/etc/vintf/manifest/device-sensors.xml").exists())  // sensors = device
                 && new java.io.File(System.getProperty("apklayer.androidlibs", ""), "libapklayer_sensorservice.so").exists();
     }
 

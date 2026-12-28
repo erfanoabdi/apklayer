@@ -48,6 +48,9 @@ DeviceHal probeDeviceHal(const Layout& l, const std::string& domain) {
     if (hostBinder("hwbinder").empty() && hostBinder("binder").empty()) return {-1, "the device's binder nodes are missing"};
     if (domain == "vibrator")
         return declares("android.hardware.vibrator") ? DeviceHal{30, "the device's vibrator HAL"} : DeviceHal{-1, "the device declares no vibrator HAL"};
+    if (domain == "sensors")  // quality 0: never the default (the HAL has one client, sensorfw's where that works)
+        return deviceAidlHals("android.hardware.sensors").empty() ? DeviceHal{-1, "the device declares no AIDL sensors HAL"}
+                                                                 : DeviceHal{0, "the device's AIDL sensors HAL (not while sensorfw uses it)"};
     if (domain == "camera") {
         if (!declares("android.hardware.camera.provider")) return {-1, "the device declares no camera provider"};
         // cameraserver runs in the stack and finds the device's HIDL provider through the host hwservicemanager (libhidl 0003)
