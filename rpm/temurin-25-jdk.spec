@@ -4,7 +4,7 @@
 # requirements, and nothing it carries is offered to other packages.
 Name:           temurin-25-jdk
 Version:        25.0.5
-Release:        9
+Release:        10
 Summary:        Eclipse Temurin OpenJDK 25 (Adoptium build)
 License:        GPL-2.0-only WITH Classpath-exception-2.0
 URL:            https://adoptium.net
@@ -26,6 +26,8 @@ mkdir -p %{buildroot}/usr/lib/jvm/temurin-25-jdk
 cp -a . %{buildroot}/usr/lib/jvm/temurin-25-jdk/
 # the Java sources (51 MB) on a phone's small system partition: nothing reads them
 rm %{buildroot}/usr/lib/jvm/temurin-25-jdk/lib/src.zip
+# nor these (58 MB): javac --release's signatures, and the class data archives for heaps above 32 GB and for compact object headers (off)
+rm %{buildroot}/usr/lib/jvm/temurin-25-jdk/lib/ct.sym %{buildroot}/usr/lib/jvm/temurin-25-jdk/lib/server/classes_*.jsa
 
 %files
 /usr/lib/jvm/temurin-25-jdk

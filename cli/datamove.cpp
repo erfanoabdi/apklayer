@@ -36,7 +36,8 @@ dev_t device(const std::string& path) { struct stat st{}; return stat(path.c_str
 }  // namespace
 
 std::string bigDataDir(const Layout& layout) {
-    if (!isDir(kUserdata) || access(kUserdata, W_OK) != 0 || device(kUserdata) == device(layout.dataHome)) return "";
+    // a plain directory of the root file system is no bigger place (Sailfish beside another OS: /userdata holds only the home's image)
+    if (!isDir(kUserdata) || access(kUserdata, W_OK) != 0 || device(kUserdata) == device(layout.dataHome) || device(kUserdata) == device("/")) return "";
     passwd* pw = getpwuid(getuid());
     return join(join(kUserdata, pw ? pw->pw_name : std::to_string(getuid())), "share");
 }
