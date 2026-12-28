@@ -16,6 +16,10 @@ Ubuntu Touch X23, the 0.5.29 click of the release dry run, F-Droid, medians of 4
 - A runtime jar replaced in place left every start instrumenting the framework (silently, F-Droid 13.7 -> 24 s): the CLI now sets the runtime up again and says why. Checked with the instrumented jars dated back.
 - The 0.5.29 click installs over 0.5.28 and sets up (65 s). `com.lomiri.click.Install` registered it for all users and left the phone user's own 0.5.28 registration (`click list`); `click register --user` fixed that (a phone-side state, not looked into).
 
+## 2026-12-28: checks run on the MacBook (Intel + AMD, private virtual KWin)
+- `videoview` now asserts that the video decoder ran on the instance's GPU; passed with Intel (`vah264dec`) and with `APKLAYER_GPU` set to the AMD card (`varenderD129h264dec`).
+- `input-lang` failed on x86 because the window opened maximized (the crops missed the field): the test asks for a normal window now and passes. `sysapps-update` and `codec2` pass.
+
 ## 2026-12-28: scoped storage, a later run through a link to Android/data
 - A link an app made in its own data to `Android/data`, `Android`, or the storage root was followed by the app's next process into other packages' folders (only the process that made it, and links in external storage, were judged). Such a link is now noted beside the app's data (`app-scoped-links`, not visible to the app) and read back when a process of the app starts. `meson test path-layer` checks a later process (fails without the change); `SCOPED=1 tests/vm/files.sh` passes. A link made with a relative path or through a directory descriptor is still not followed up in a later run.
 
