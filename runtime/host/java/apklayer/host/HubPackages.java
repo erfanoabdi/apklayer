@@ -297,7 +297,7 @@ final class HubPackages {
         if (permission == null || permission.isEmpty() || "android".equals(name)) return true;  // the system holds every permission
         PackageParser.Package source = get(name);
         if (source == null) return false;
-        if ("android.uid.system".equals(source.mSharedUserId) && system(name)) return true;  // a system app sharing the system uid (1000 on a device) holds every permission
+        if (systemUid(name)) return true;  // the system uid holds every permission
         if (source.permissions.stream().anyMatch(declared -> permission.equals(declared.info.name))) return true;
         if (!source.requestedPermissions.contains(permission)) return false;
         PermissionInfo definition = definition(permission);
@@ -371,6 +371,12 @@ final class HubPackages {
 
     /** A system app (installed with --system: system=true in info.properties) or a platform-signed one (the privileged allowlist): FLAG_SYSTEM, the package installer does not remove it. */
     boolean system(String name) { return SYSTEM.privileged.containsKey(name) || "true".equals(property(name, "system")); }
+
+    /** A system app sharing the system uid (1000 on a device), such as Settings. */
+    boolean systemUid(String name) {
+        PackageParser.Package source = get(name);
+        return source != null && "android.uid.system".equals(source.mSharedUserId) && system(name);
+    }
 
     /** A service's android:permission, checked with the same grants as every other permission (holds): a requested dangerous one is granted too. */
     void enforceServicePermission(String caller, ServiceInfo service) {

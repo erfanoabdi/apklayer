@@ -274,7 +274,7 @@ final class HubAccounts extends IAccountManager.Stub {
     }
     /** AccountManagerService.RemoveAccountSession: the authenticator's getAccountRemovalAllowed decides; an allowed removal answers whether the store had it. */
     @Override public void removeAccountAsUser(IAccountManagerResponse response, Account account, boolean expectActivityLaunch, int userId) {
-        owner(account.type);
+        if (!packages.systemUid(caller().name())) owner(account.type);  // Settings removes any account, as on Android
         session(account.type, response, expectActivityLaunch, (a, r) -> a.getAccountRemovalAllowed(r, account), result -> {
             if (!result.getBoolean(AccountManager.KEY_BOOLEAN_RESULT) || result.containsKey(AccountManager.KEY_INTENT)) return;
             boolean removed = store.remove(account);
