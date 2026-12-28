@@ -26,9 +26,9 @@ struct window *window_find(struct client *c, int id)
 struct window *window_find_input(struct client *c, int id)
 {
     struct window *own = window_find(c, id);
-    if (own) return own;
+    if (own) return own->parked ? NULL : own;
     for (int i = 0; i < MAX_WINDOWS; i++)
-        if (windows[i].proxy == c && windows[i].proxy_id == id) return &windows[i];
+        if (windows[i].proxy == c && windows[i].proxy_id == id) return windows[i].parked ? NULL : &windows[i];  /* parked: its wishes wait for the window (taskwindow.c) */
     return NULL;
 }
 
@@ -177,6 +177,14 @@ static struct window *dialog_owner(const struct window *w)
     return NULL;
 }
 
+/* an app that asked for a window of this title before it existed */
+static void attach_waiting(const char *title)
+{
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        if (clients[i].fd >= 0 && clients[i].attach_title[0] && !strcmp(clients[i].attach_title, title))
+            window_attach_input(&clients[i], clients[i].attach_id, title);
+}
+
 void window_create(struct client *c, int id, int width, int height, const char *path,
                           const char *title)
 {
@@ -199,6 +207,12 @@ void window_create(struct client *c, int id, int width, int height, const char *
     w->wm_caps = -1;  /* until xdg_toplevel.wm_capabilities (v5) tells */
     w->navbar_pref = c->navbar_pref;
     w->open_w = width; w->open_h = height;
+    if (!path[0]) {  /* a virtual display: its app may have a window already (another process of it) */
+        w->w = width; w->h = height;
+        w->pending_buf = w->pending_dbuf = -1;
+        snprintf(w->title, sizeof w->title, "%s", title);
+        if (window_task_adopt(w)) { attach_waiting(title); return; }
+    }
     w->surface = wl_compositor_create_surface(compositor);
     if (window_buffers(w, width, height, path) < 0) {
         wl_surface_destroy(w->surface);
@@ -235,9 +249,7 @@ void window_create(struct client *c, int id, int width, int height, const char *
     if (w->toplevel) wl_surface_commit(w->surface);  /* no buffer: asks for the first configure, whose size and bounds decide the window's (geometry.c) */
     else wlshell_first_configure(w);
     fprintf(stderr, "[shell] %s: window %d %dx%d \"%s\", %s style\n", c->pkg, id, width, height, title, w->mobile ? "mobile" : "desktop");
-    for (int i = 0; i < MAX_CLIENTS; i++)   /* an app that asked for a window of this title before it existed */
-        if (clients[i].fd >= 0 && clients[i].attach_title[0] && !strcmp(clients[i].attach_title, w->title))
-            window_attach_input(&clients[i], clients[i].attach_id, w->title);
+    attach_waiting(w->title);
 }
 
 /* An app takes over the input, state and size messages of the window titled `title` (the display HAL's window: the display belongs to
@@ -251,6 +263,7 @@ void window_attach_input(struct client *c, int own_id, const char *title)
         if (!w->client || w->client == c || strcmp(w->title, title) != 0) continue;
         w->proxy = c;
         w->proxy_id = own_id;
+        if (w->parked) return;  /* the window is a newer process's */
         client_display_refresh(c, window_app_refresh_mhz(w));
         clipboard_push(w);
         fprintf(stderr, "[shell] %s takes the input of window \"%s\" (as its window %d)\n", c->pkg, title, own_id);
@@ -290,6 +303,8 @@ void window_drop_proxy(struct client *c)
 
 void window_destroy(struct window *w)
 {
+    struct window *dead;
+    if (window_task_back(w, &dead)) w = dead;  /* the app's process below keeps the window */
     pointer_forget_window(w);
     keymap_window_gone(w);
     text_input_forget_window(w);

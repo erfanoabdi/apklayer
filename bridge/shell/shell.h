@@ -261,12 +261,16 @@ struct window {
     char title[64];
     struct client *proxy;       /* the app that took over this window's input (MSG_ATTACH_INPUT): the window belongs to the display HAL */
     int proxy_id;               /* the id that app knows the window by */
+    int parked;                 /* taskwindow.c: a display whose window a newer process of its app has (the order of parking), 0: shown */
+    int settle;                 /* SETTLE_*: states of the process before, ended at this one's first frame */
 };
 /* who an input, state or size message about a window goes to, and under which window id */
 #define W_TARGET(w) ((w)->proxy ? (w)->proxy : (w)->client)
 /* Logical content coordinates in the shown buffer's pixels (input). From the two widths, not the percent: 801 logical shown from 1001 px is 124.97 %,
  * and a truncated 124 put a touch at the far edge 8 px off (20 px in a 2560 px wide window). */
 static inline int window_px(const struct window *w, int v) { return w->shown_lw > 0 ? (int)((long)v * w->w / w->shown_lw) : v; }
+#define SETTLE_FULLSCREEN 1
+#define SETTLE_NAVBAR 2
 #define W_ID(w) ((w)->proxy ? (w)->proxy_id : (w)->id)
 /* logical height of our title bar above the content: none in mobile style or under the compositor's (server-side) bar */
 /* the window has the navigation bar: mobile style, or a desktop window under the compositor's title bar (deskbar) */
@@ -390,6 +394,11 @@ void window_app_size(const struct window *w, int *aw, int *ah);  /* the app's lo
 void window_to_app(const struct window *w, int *x, int *y);      /* window logical coordinates -> the app's (turned) */
 void window_geometry_init(struct window *w);
 void window_geometry_destroy(struct window *w);
+int window_task_adopt(struct window *fresh);  /* taskwindow.c: one window for all processes of an app */
+int window_task_back(struct window *w, struct window **dead);
+void window_task_settle(struct window *w);
+void window_task_close(struct window *w);
+struct window *window_task_shown(struct window *w);
 void window_show_first(struct window *w);  /* window.c: the frame that came before the first configure, or the splash */
 void pointer_forget_window(struct window *w); /* pointer.c: also clear title-bar hover on destroy */
 void window_create(struct client *c, int id, int width, int height, const char *path, const char *title);  /* window.c */

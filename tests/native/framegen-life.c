@@ -97,6 +97,7 @@ int dmabuf_compositor_lists(uint32_t f, uint64_t m) { (void)f; (void)m; return 1
 void dshm_destroy(struct window *w) { (void)w; }
 int dshm_import(struct window *w, const int32_t *m, int fd) { (void)w; (void)m; (void)fd; return -1; }
 void dshm_show(struct window *w, int buf, const int32_t *d) { (void)w; (void)buf; (void)d; }
+void window_task_settle(struct window *w) { (void)w; }
 void window_layout(struct window *w) { (void)w; }
 int window_refresh_mhz(const struct window *w) { (void)w; return hz * 1000; }
 int window_scale(const struct window *w) { (void)w; return 100; }

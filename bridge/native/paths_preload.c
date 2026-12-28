@@ -137,8 +137,21 @@ static ssize_t proc_link(const char *path, char *buf, ssize_t r, size_t size)
     return r;
 }
 const char *apklayer_own_data_env(void);
+long apklayer_link_spelling(char *buf, long n, long size);  /* paths.c: a stored host path under its Android name */
+/* readlinkat of a mapped path: the link's whole text is read first (a caller's small buffer would cut the longer host path before it is spelled), then cut as the kernel does */
+static ssize_t link_text(int dirfd, const char *path, char *buf, size_t n)
+{
+    char text[PATH_MAX];
+    if (!n || !apklayer_own_data_env()) return ((ssize_t (*)(int, const char *, char *, size_t))REAL(readlinkat))(dirfd, path, buf, n);
+    ssize_t r = ((ssize_t (*)(int, const char *, char *, size_t))REAL(readlinkat))(dirfd, path, text, sizeof text);
+    if (r < 0) return r;
+    if (strncmp(path, "/proc/", 6)) r = apklayer_link_spelling(text, r, sizeof text);  /* /proc's links: proc_link */
+    if ((size_t)r > n) r = (ssize_t)n;
+    memcpy(buf, text, (size_t)r);
+    return r;
+}
 ssize_t apklayer_virtual_readlink(const char *mapped, char *buf, size_t n);  /* paths.c: /data/data, /sdcard and /storage/self/primary read as Android's links; -2 for any other path */
-ssize_t readlink(const char *path, char *buf, size_t n) { MAP(m, path); ssize_t r = apklayer_virtual_readlink(m, buf, n); if (r == -2) r = ((ssize_t (*)(const char *, char *, size_t))REAL(readlink))(m, buf, n); DONE(m); return proc_link(path, buf, r, n); }
+ssize_t readlink(const char *path, char *buf, size_t n) { MAP(m, path); ssize_t r = apklayer_virtual_readlink(m, buf, n); if (r == -2) r = link_text(AT_FDCWD, m, buf, n); DONE(m); return proc_link(path, buf, r, n); }
 
 /* readdir on /proc leaves out the processes the app does not see (paths.c apklayer_proc_pid_hidden); the directory is told by its device and inode */
 static int is_proc_dir(DIR *d)
@@ -188,8 +201,8 @@ WRAP(int, statfs, (const char *path, struct statfs *s), (const char *, struct st
 WRAP(int, statfs64, (const char *path, struct statfs64 *s), (const char *, struct statfs64 *), m, s)
 /* a link to another process's /proc entry would be followed by the kernel past the path layer: not made (the target is no path of this app's view) */
 void apklayer_note_symlink(const char *linkpath);
-const char *apklayer_link_target(const char *target);
-int symlink(const char *target, const char *path) { apklayer_note_symlink(path); target = apklayer_link_target(target); if (apklayer_proc_hidden_at(AT_FDCWD, target)) { errno = ENOENT; return -1; } MAP(m, path); int r = ((int (*)(const char *, const char *))REAL(symlink))(target, m);
+const char *apklayer_link_target(const char *target, char *buf);  /* buf: PATH_MAX bytes for the host path to store */
+int symlink(const char *target, const char *path) { char host[PATH_MAX]; apklayer_note_symlink(path); target = apklayer_link_target(target, host); if (apklayer_proc_hidden_at(AT_FDCWD, target)) { errno = ENOENT; return -1; } MAP(m, path); int r = ((int (*)(const char *, const char *))REAL(symlink))(target, m);
     r = apklayer_broker_change("symlink", AT_FDCWD, m, AT_FDCWD, target, 0, r); DONE(m); return r; }
 int fstatat64(int dirfd, const char *path, struct stat64 *st, int flags) { PROC_GONE(dirfd, path); MAP(m, path && path[0] == '/' ? path : NULL); const char *use = m ? m : path;
     void *f = REAL(fstatat64); int r = f ? ((int (*)(int, const char *, struct stat64 *, int))f)(dirfd, use, st, flags) : KSTAT(dirfd, use, st, flags); BROKER_STATAT(r, dirfd, use, flags & AT_SYMLINK_NOFOLLOW, fstat64(fd_, st)); DONE(m); return r; }
@@ -323,11 +336,11 @@ int mknodat(int dirfd, const char *path, mode_t mode, dev_t dev) { PROC_GONE(dir
     int r = f ? ((int (*)(int, const char *, mode_t, dev_t))f)(dirfd, use, mode, dev) : (int)SYSCALL(SYS_mknodat, (long)dirfd, (long)use, (long)mode, (long)dev); DONE(m); return r; }
 WRAPAT(int, fchownat, (int dirfd, const char *path, uid_t u, gid_t g, int flags), (int, const char *, uid_t, gid_t, int), dirfd, use, u, g, flags)
 ssize_t readlinkat(int dirfd, const char *path, char *buf, size_t n) { PROC_GONE(dirfd, path); MAP(m, path && path[0] == '/' ? path : NULL); const char *use = m ? m : path;
-    ssize_t r = apklayer_virtual_readlink(m, buf, n); if (r == -2) r = ((ssize_t (*)(int, const char *, char *, size_t))REAL(readlinkat))(dirfd, use, buf, n); DONE(m); return proc_link(path, buf, r, n); }
+    ssize_t r = apklayer_virtual_readlink(m, buf, n); if (r == -2) r = link_text(dirfd, use, buf, n); DONE(m); return proc_link(path, buf, r, n); }
 /* the fortified spellings (Android code built with FORTIFY: Berberis's guest readlink): the buffer is at least n here */
 ssize_t __readlinkat_chk(int dirfd, const char *path, char *buf, size_t n, size_t buflen) { if (n > buflen) abort(); return readlinkat(dirfd, path, buf, n); }
 ssize_t __readlink_chk(const char *path, char *buf, size_t n, size_t buflen) { if (n > buflen) abort(); return readlink(path, buf, n); }
-int symlinkat(const char *target, int dirfd, const char *path) { apklayer_note_symlink(dirfd == AT_FDCWD ? path : NULL); target = apklayer_link_target(target); if (apklayer_proc_hidden_at(AT_FDCWD, target)) { errno = ENOENT; return -1; } PROC_GONE(dirfd, path); MAP(m, path && path[0] == '/' ? path : NULL); const char *use = m ? m : path; int r = ((int (*)(const char *, int, const char *))REAL(symlinkat))(target, dirfd, use); DONE(m); return r; }
+int symlinkat(const char *target, int dirfd, const char *path) { char host[PATH_MAX]; apklayer_note_symlink(dirfd == AT_FDCWD ? path : NULL); target = apklayer_link_target(target, host); if (apklayer_proc_hidden_at(AT_FDCWD, target)) { errno = ENOENT; return -1; } PROC_GONE(dirfd, path); MAP(m, path && path[0] == '/' ? path : NULL); const char *use = m ? m : path; int r = ((int (*)(const char *, int, const char *))REAL(symlinkat))(target, dirfd, use); DONE(m); return r; }
 /* extended attributes: refused to the app's uid on the user's files in the granted home (user.* needs the file's permissions): apklayerd does them */
 #define XSET(name, nf) int name(const char *path, const char *n, const void *v, size_t sz, int f) { MAP(m, path); \
     int r = ((int (*)(const char *, const char *, const void *, size_t, int))REAL(name))(m, n, v, sz, f); r = (int)apklayer_broker_xattr("setxattr", m, n, v, NULL, sz, f, nf, r); DONE(m); return r; }
@@ -499,8 +512,9 @@ long syscall(long nr, ...)
      * link's own path is argument 3, its target text is the caller's; truncate, statfs and chdir take the path first */
     int link = nr == SYS_symlinkat, first = nr == SYS_truncate || nr == SYS_statfs || nr == SYS_chdir;
     const char *path = at ? (const char *)a[1] : link ? (const char *)a[2] : first ? (const char *)a[0] : NULL, *path2 = two ? (const char *)a[3] : NULL;
+    char host[PATH_MAX];
     if (at) PROC_GONE((int)a[0], path);
-    if (link) { apklayer_note_symlink((int)a[1] == AT_FDCWD ? path : NULL); PROC_GONE((int)a[1], path); a[0] = (long)apklayer_link_target((const char *)a[0]); }
+    if (link) { apklayer_note_symlink((int)a[1] == AT_FDCWD ? path : NULL); PROC_GONE((int)a[1], path); a[0] = (long)apklayer_link_target((const char *)a[0], host); }
     if (two) PROC_GONE((int)a[2], path2);
     char *m = (path && path[0] == '/') ? (char *)path : NULL;  /* raw syscalls come from a native bridge's guest: Android's view */
     bool m_alloc = m && apklayer_guest_path_overrides(&m);
@@ -508,7 +522,8 @@ long syscall(long nr, ...)
     if (m) a[link ? 2 : first ? 0 : 1] = (long)m;
     if (m2) a[3] = (long)m2;
     long r = nr == SYS_readlinkat && m ? apklayer_virtual_readlink(m, (char *)a[2], (size_t)a[3]) : -2;
-    if (r == -2) r = ((long (*)(long, ...))REAL(syscall))(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+    if (r == -2 && nr == SYS_readlinkat && a[1]) r = link_text((int)a[0], (const char *)a[1], (char *)a[2], (size_t)a[3]);
+    else if (r == -2) r = ((long (*)(long, ...))REAL(syscall))(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
     DONE(m);
     DONE(m2);
     if (nr == SYS_openat

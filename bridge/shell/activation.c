@@ -34,7 +34,7 @@ void activate_message(struct client *c, const uint8_t *p, uint32_t len)
     struct window *w = NULL;
     for (int i = 0; i < MAX_WINDOWS && !w; i++)
         if (windows[i].client && windows[i].surface && !strcmp(windows[i].title, text)) w = &windows[i];
-    activate_window(w, token, text);
+    activate_window(window_task_shown(w), token, text);
 }
 
 static void activate_window(struct window *w, const char *token, const char *text)

@@ -1087,14 +1087,22 @@ static int proc_net_unix_denied(const char *path)
     return !(v && !strcmp(v, "host"));
 }
 
-/* The target to store for a new symlink: another package's scoped directory becomes a dead one, so that following the link finds nothing, as on Android, in any later process too. */
-const char *apklayer_link_target(const char *target)
+/* apklayer patch: the target to store for a new symlink. Another package's scoped directory becomes a dead one, so that following the link finds nothing, as on Android, in
+ * any later process too. The app's own data, its installed code and the shared storage are stored by their host path (`buf`, PATH_MAX bytes): the kernel follows a link past the
+ * path layer, and /data/user/0/<pkg>/... named nothing there (Starling's merged game files were 51 dead links). apklayer_link_spelling gives the app its own text back. */
+const char *apklayer_link_target(const char *target, char *buf)
 {
     if (!target || target[0] != '/') return target;
-    char *flat = collapsed(target);
-    int gone = other_scoped_path(flat ? flat : target);
+    char *flat = collapsed(target), *host = flat ? flat : (char *)target;
+    const char *stored = target;
+    if (other_scoped_path(host)) stored = "/proc/.apklayer-hidden";
+    else if (__atomic_load_n(&own_data, __ATOMIC_ACQUIRE)) {
+        bool storage = storage_path(&host);  /* a removable drive's path has no way back to its Android name: that link keeps its text */
+        if ((storage ? !strncmp(host, storage_env, strlen(storage_env)) : own_data_path(&host) || own_apk_path(&host)) && strlen(host) < PATH_MAX) stored = strcpy(buf, host);
+        if (host != flat && host != target) free(host);
+    }
     free(flat);
-    return gone ? "/proc/.apklayer-hidden" : target;
+    return stored;
 }
 
 bool apklayer_apply_path_overrides(char **path)
@@ -1210,6 +1218,23 @@ static long own_data_spelling(char *buf, long n, long size)
 }
 
 long apklayer_android_spelling_own_data(char *buf, long n, long size) { return own_data_spelling(buf, n, size); }  /* paths_preload.c: realpath, getcwd */
+
+/* apklayer patch: what a link's text (n bytes of buf, a buffer of `size`) reads as to the app: apklayer_link_target's host path under its Android name again */
+long apklayer_link_spelling(char *buf, long n, long size)
+{
+    static const char *const names[][2] = { { "/emulated/0", "/storage/emulated/0" }, { "/self/.sdcard", "/sdcard" }, { "/self/primary", "/storage/self/primary" } };
+    long k = (long)strlen(storage_env);
+    if (!__atomic_load_n(&own_data, __ATOMIC_ACQUIRE)) return n;
+    if (k && n > k && !strncmp(buf, storage_env, (size_t)k))
+        for (int i = 0; i < 3; i++) {
+            long h = k + (long)strlen(names[i][0]), a = (long)strlen(names[i][1]);
+            if (n < h || strncmp(buf + k, names[i][0], (size_t)(h - k)) || (n > h && buf[h] != '/') || a + n - h > size) continue;
+            memmove(buf + a, buf + h, (size_t)(n - h));
+            memcpy(buf, names[i][1], (size_t)a);
+            return a + n - h;
+        }
+    return own_data_spelling(buf, n, size);
+}
 
 /* A file the overlay served (under the instance's or the shared Android root) spelled as Android's again, in place (readlink's buffer, n bytes,
  * no terminator): what /proc/self/fd/N links to. bionic's realpath (O_PATH, then readlink of the fd) in translated code reads it, and the guest

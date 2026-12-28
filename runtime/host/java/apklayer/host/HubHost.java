@@ -48,6 +48,7 @@ public final class HubHost {
         HostNetwork.install(RuntimeEnvironment.getApplication(), state -> directory.hostChanged());
         if (!RealBinder.publish(HubVpn.SERVICE, directory.vpn())) System.out.println("[apklayer-hub] cannot publish " + HubVpn.SERVICE);
         HubVibrator.publishIfProvided(directory.packages()::uidHolds);  // before READY: an app's SystemVibratorManager looks it up once
+        HubPerformanceHint.publish();  // libandroid waits for it without an end
         HubBatteryStats.publishIfSensors();  // SensorService's battery notes: without it every sensor enable and disable waits 5 s
         directory.usb.watch();
         directory.accessory.watch();

@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apklayer <apklayer@localhost>
+Date: Mon, 28 Dec 2026 00:00:00 +0000
+Subject: [PATCH] apklayer: a program an app starts owns its fault signals
+
+0018 drops a bionic library's SIGSEGV/SIGBUS/SIGILL/SIGFPE handler where libjsig is not loaded, for the JVM's sake. A program an app starts
+(btload --exec) has no JVM of ours: Starling's own Java 25 never got its handler and died on its CPU feature probe.
+
+apklayer patch: see docs/PATCHES.md.
+---
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -484,6 +484,10 @@
+ /* apklayer patch: HotSpot's libjsig (LD_PRELOADed) defines it; then a fault handler is chained behind the JVM's, which runs it for faults that are not its own */
+ extern void *JVM_get_signal_action(int sig) __attribute__((weak));
+ 
++/* apklayer patch (0104): the preload's (guest_exec_environment.c): not NULL in a program an app started (btload --exec). No JVM of ours is in that process,
++ * so its fault handlers are its own: Starling's Java 25 faults on purpose while it reads the CPU's features. */
++extern char **apklayer_guest_exec_environment(void) __attribute__((weak));
++
+ /* apklayer patch: the frames of a fault as debuggerd prints them (module and offset), written with raw syscalls only: the walk follows the frame
+  * pointers (Android's libraries keep them) from the faulting context, every address is looked up in /proc/self/maps, no lock is taken */
+ static void apklayer_frame_line(int idx, unsigned long pc)
+@@ -604,7 +608,8 @@
+ 		sig = SIGRTMIN;
+ 
+ 	struct sigaction goact = {0}, gact = {0};
+-	if (act && (((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE) && !JVM_get_signal_action) || sig == SIGTERM)) { /* apklayer patch: see docs/PATCHES.md */
++	if (act && (((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE) && !JVM_get_signal_action
++			&& !(apklayer_guest_exec_environment && apklayer_guest_exec_environment())) || sig == SIGTERM)) { /* apklayer patch: see docs/PATCHES.md */
+ 		if (oact) {
+ 			sigaction(sig, NULL, &goact);
+ 			*oact = (struct bionic_sigaction){0};

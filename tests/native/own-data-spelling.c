@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #define PKG "com.example.own"
@@ -73,6 +74,30 @@ int main(int argc, char **argv) {
     got[n] = 0;
     assert(!strcmp(got, file));
     close(fd);
+
+    /* a link the app makes to its own file by its Android path: the kernel follows it, and it reads back as the app wrote it */
+    #define OWN "/data/user/0/" PKG
+    const char *to[][2] = { { OWN "/note", OWN "/note" }, { "/data/data/" PKG "/note", OWN "/note" }, { "/data/user_de/0/" PKG "/dnote", "/data/user_de/0/" PKG "/dnote" },
+                            { OWN "/./x/../note", OWN "/note" } };
+    for (int i = 0; i < 4; i++) {
+        struct stat st;
+        char small[8];
+        ssize_t want = (ssize_t)strlen(to[i][1]);
+        if (i & 1) assert(!symlinkat(to[i][0], AT_FDCWD, OWN "/ln")); else assert(!symlink(to[i][0], OWN "/ln"));
+        assert(!stat(OWN "/ln", &st) && S_ISREG(st.st_mode));
+        assert(readlink(OWN "/ln", got, sizeof got) == want && !memcmp(got, to[i][1], (size_t)want));
+        assert(readlinkat(AT_FDCWD, OWN "/ln", got, sizeof got) == want && !memcmp(got, to[i][1], (size_t)want));
+        assert(syscall(SYS_readlinkat, AT_FDCWD, OWN "/ln", got, sizeof got) == want && !memcmp(got, to[i][1], (size_t)want));
+        assert(readlink(OWN "/ln", small, sizeof small) == sizeof small && !memcmp(small, to[i][1], sizeof small));  /* cut, not shortened */
+        assert(realpath(OWN "/ln", got) && !strcmp(got, to[i][1]));
+        assert(!unlink(OWN "/ln"));
+    }
+    const char *kept[] = { "note", "/nowhere/x", "/data/user/0/com.other/x" };  /* everything else keeps its text */
+    for (int i = 0; i < 3; i++) {
+        assert(!symlink(kept[i], OWN "/ln"));
+        assert(readlink(OWN "/ln", got, sizeof got) == (ssize_t)strlen(kept[i]) && !memcmp(got, kept[i], strlen(kept[i])));
+        assert(!unlink(OWN "/ln"));
+    }
     char cmd[PATH_MAX + 16];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", root_in_env);
     if (!strncmp(root_in_env, "/tmp/apklayer-own-data-", 23)) assert(system(cmd) == 0);

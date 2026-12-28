@@ -50,10 +50,11 @@ public class ShadowHostServiceManager extends ShadowServiceManager {
 
     /**
      * A name Robolectric has no service for: the one the instance's own service manager has under it (the native stack's "SurfaceFlinger", "media.audio_policy"...), as on a device.
-     * Not HAL instances ("android.hardware.vibrator.IVibrator/default": SELinux keeps them from apps on a device) nor apklayer's own ("apklayer.instance": the hub's, looked up through RealBinder).
+     * Not HAL instances ("android.hardware.vibrator.IVibrator/default": SELinux keeps them from apps on a device) nor apklayer's own ("apklayer.instance": the hub's, looked up through RealBinder),
+     * nor the hint service that refuses everything (libandroid's: Java's getSystemService says there is none).
      */
     private static IBinder orNative(String name, IBinder fake) {
-        if (fake != null || name == null || name.indexOf('/') >= 0 || name.startsWith("apklayer.")) return fake;
+        if (fake != null || name == null || name.indexOf('/') >= 0 || name.startsWith("apklayer.") || HubPerformanceHint.SERVICE.equals(name)) return fake;
         try { return RealBinder.lookup(name); }
         catch (Throwable noBinder) { return null; }  // a JVM without the native runtime (no kernel binder) has only Robolectric's services
     }

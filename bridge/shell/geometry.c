@@ -240,6 +240,7 @@ static void top_caps(void *d, struct xdg_toplevel *t, struct wl_array *caps)
  * close request by a few seconds (qtmir onCloseTimedOut, Mir's force_close): that client is this shell, every app's windows. */
 void window_close(struct window *w)
 {
+    window_task_close(w);
     send_msg(W_TARGET(w), MSG_CLOSE, (int32_t[]){ W_ID(w) }, 1);
     fprintf(stderr, "[shell] \"%s\" closed by the compositor\n", w->title);
     window_destroy(w);

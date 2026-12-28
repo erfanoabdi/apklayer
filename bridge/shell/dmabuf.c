@@ -53,6 +53,7 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
     }
     if (buf < 0 || buf >= DBUF_MAX) return;
     w->dbuf_held |= 1u << buf;
+    if (w->settle) window_task_settle(w);
     sharpen_win_new_frame(w, buf);  /* the render filter gives back the buffers it has drawn */
     if (nfds > 0) {
         if (!dmabuf_mgr) {  /* dmabuf_shm.c: the frames are copied */
@@ -103,7 +104,7 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
         w->dbufs[buf] = zwp_linux_buffer_params_v1_create_immed(p, m[3], m[4], (uint32_t)m[2], 0);
         zwp_linux_buffer_params_v1_destroy(p);
         wl_buffer_add_listener(w->dbufs[buf], &dbuf_listener, w);
-        sharpen_win_import(w, buf, m, fds, nfds);  /* the render filter's own import of the same buffer (it may fail: the buffer is shown as it is) */
+        if (!w->parked) sharpen_win_import(w, buf, m, fds, nfds);  /* the render filter's own import of the same buffer (it may fail: the buffer is shown as it is) */
     }
     if (!w->dbufs[buf] && !(w->dshm && !dmabuf_mgr)) {
         /* an index the shell cannot show (its import was refused, or it was given back at a resize): the producer still holds this frame until a release */

@@ -234,11 +234,12 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
     }
     case MSG_NAVBAR: {
         struct window *w = len >= 8 ? window_find_input(c, v[0]) : NULL;
-        if (w) window_nav_visible(w, v[1]);
+        if (w) { w->settle &= ~SETTLE_NAVBAR; window_nav_visible(w, v[1]); }
         break;
     }
     case MSG_FULLSCREEN: {
         struct window *w = len >= 8 ? window_find_input(c, v[0]) : NULL;
+        if (w) w->settle &= ~SETTLE_FULLSCREEN;
         if (w && (v[1] || !w->keep_fullscreen)) window_set_fullscreen(w, v[1]);  /* a window opened fullscreen stays so when the app shows its bars again */
         break;
     }
