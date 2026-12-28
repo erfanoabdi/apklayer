@@ -18,7 +18,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - First response to a touch is about 85 ms (UBports 31 ms).
 
 ## Bugs
-- `apklayer setup --bundle <file>` without `--update` silently keeps the installed runtime.
+- Resizing a desktop window never recreates activities, so apps that lay out once keep the old layout (NewPipe after unmaximize).
 - Ubuntu Touch WhatsApp (#26): media download, logged-out screen and first-sync hang not explained; OMX allocator and microphone grant fixes not checked on a phone.
 - Ubuntu Touch: Lomiri has no window raise; Back to the caller's window is untested there.
 - Droidian: apps get no sensors when sensorfwd does not answer (Quintus: it cannot drive the vendor's AIDL sensors HAL; no device provider for that).
@@ -41,7 +41,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Frame generation on integrated GPUs: a translucent HUD still smears in part; cost not measured on one.
 - GPU reset, hang or lost device: noticing and recovery never seen with a real one.
 - AMD integrated, full GPU: frame generation in an app is old and makes no pictures in between; `APKLAYER_FRAME_PACE=1` does not help there (SurfaceFlinger's copy waits behind the game); a full load can reset the compute ring.
-- GLES apps without ANGLE (AMD, Intel): a game that fills the GPU kept its window empty; fixed, to be run on Intel and arm64.
+- GLES apps without ANGLE (AMD, Intel): a game that fills the GPU kept its window empty; fixed, to be run on arm64.
 - cage: it ignores window geometry, so our title bar is off the screen (workaround: fullscreen).
 - Video with ANGLE on NVIDIA: fixed, to be run on arm64.
 - arm32 on x86_64: gamepads, large video.

@@ -16,6 +16,12 @@
 - Measured on the X23: F-Droid from a stopped instance 15.5 s to its first frame (stack ready 2.2 s, app loader 4.1 s, hub registered 6.9 s, `onCreate` done 10.2 s, activity 12.7 s); with the instance up 8-12 s. Not changed.
 - Found, not fixed: the folder picker an app opens (Fossify Voice Recorder) lists nothing and says "Can't use this folder" for each one, warm and cold; Files lists the same storage. Suspected: ExternalStorageProvider's `shouldHideDocument` (not shown). #26 on the X23: the microphone question shows and Allow is taken; no recording made (the picker blocked it). The device has OMX and `android.hidl.allocator` and `IOmx` is found; no OMX decode run.
 
+## 2026-12-28: desktop test round on the x86_64 MacBook (Intel UHD 630 + Radeon 5500M, private virtual KWin, Xvfb)
+- Fixed: `setup --bundle` unpacks over an installed runtime without `--update`; `status` named llvmpipe as the GPU on an Intel+AMD laptop and GPU probes printed Mesa errors; `ui wait` failed when the app's main thread was busy at a first launch; one initializer too many in sharpen_flow.c; `framegen-life-vk-hang` raced on AMD (hang 5 s -> 7 s).
+- Passed: input-inject, symbol-keys, stopped-windows, alt-ime, ime-fields/insets (window-open normal), clipboard-rich, portal, fullscreen, decoration, multi-app, files, view, videoview, x11 and dnd (Xvfb, 12to11), the Wayland drag sources of dnd-wayland, 93 unit tests (4 skipped; sharpen-win failed once on the Intel GPU).
+- GLES without ANGLE under a GPU-filling shader: the window keeps updating on Intel and on AMD (Java test app, not a game). The 250 ms shader caused one i915 hang reset; the app went on drawing.
+- `tools/release/runtime-bundle.sh` needs an Android SDK (the TTS engine is built there).
+
 ## 2026-12-28: "Remove account" in Android's Settings crashed it
 - Report (owner, NVIDIA PC): Google refuses the saved login ("User needs to (re)enter credentials"); the account could not be removed: the hub let only the account type's authenticator do it (SecurityException in Settings). A system app with the system uid may remove any account now, as on Android; the authenticator is still asked. In package 0.5.28+git20261228.5034.96027dcd on that PC; the button itself was not pressed again (the account was removed with the instance stopped).
 

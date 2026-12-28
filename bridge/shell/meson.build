@@ -86,8 +86,8 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
         test('framegen-life-vk-' + n, framegen_life, args: ['LIFE_FILTER=0', 'LIFE_ROUNDS=1', 'LIFE_SECS=8', 'LIFE_SLOW=1500', 'LIFE_STARVED=4', 'LIFE_VK_BACK=1', 'APKLAYER_FRAMEGEN_ZFG_RETRY=0.5', 'LIFE_VK=' + f],
             suite: 'shell', timeout: 60, is_parallel: false)
       endforeach
-      test('framegen-life-vk-hang', framegen_life, args: ['LIFE_FILTER=0', 'LIFE_ROUNDS=1', 'LIFE_SECS=16', 'LIFE_SLOW=1500', 'LIFE_STARVED=4', 'LIFE_VK_BACK=2', 'APKLAYER_FRAMEGEN_ZFG_RETRY=0.5', 'LIFE_VK=hang@100,5000'],
-          suite: 'shell', timeout: 60, is_parallel: false)  # past the first retry: ZeroFG gets a new device
+      test('framegen-life-vk-hang', framegen_life, args: ['LIFE_FILTER=0', 'LIFE_ROUNDS=1', 'LIFE_SECS=16', 'LIFE_SLOW=1500', 'LIFE_STARVED=4', 'LIFE_VK_BACK=2', 'APKLAYER_FRAMEGEN_ZFG_RETRY=0.5', 'LIFE_VK=hang@100,7000'],
+          suite: 'shell', timeout: 60, is_parallel: false)  # past the first retry: ZeroFG gets a new device (5 s was a race on AMD)
       test('framegen-life-vk-resize', framegen_life, args: ['LIFE_FILTER=0', 'LIFE_ROUNDS=1', 'LIFE_SECS=8', 'LIFE_SLOW=1500', 'LIFE_STARVED=4', 'LIFE_RESIZE=20', 'APKLAYER_FRAMEGEN_ZFG_RETRY=0.5', 'LIFE_VK=hang@100,4000'],
           suite: 'shell', timeout: 60, is_parallel: false)  # its buffers go while its work hangs: the main loop does not wait for that
       test('framegen-life-vk-close', framegen_life, args: ['LIFE_FILTER=0', 'LIFE_ROUNDS=1', 'LIFE_SECS=8', 'LIFE_SLOW=1500', 'LIFE_STARVED=4', 'LIFE_CLOSE=1200', 'APKLAYER_FRAMEGEN_ZFG_RETRY=0.5', 'LIFE_VK=hang@100,3000'],
