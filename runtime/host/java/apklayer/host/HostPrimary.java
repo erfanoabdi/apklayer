@@ -17,7 +17,8 @@ final class HostPrimary {
         int s = tv.getSelectionStart(), e = tv.getSelectionEnd();
         int variation = tv.getInputType() & (android.text.InputType.TYPE_MASK_CLASS | android.text.InputType.TYPE_MASK_VARIATION);
         boolean hidden = variation == 0x81 || variation == 0x91 || variation == 0xe1 || variation == 0x12;  // the password variations
-        selected(s < 0 || e < 0 || hidden ? "" : tv.getText().subSequence(Math.min(s, e), Math.max(s, e)).toString());
+        selected(s < 0 || e < 0 || hidden || Math.abs(e - s) > 60000 ? "" :  // more than a message takes: not copied at every turn
+                tv.getText().subSequence(Math.min(s, e), Math.max(s, e)).toString());
     }
 
     void selected(String text) {
