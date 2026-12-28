@@ -70,6 +70,7 @@ def compare(a, b, what):
 
 
 instance.stop()
+subprocess.run(['bin/apklayer', 'settings', 'set', 'window-open.' + PKG, 'normal'], env=ENV, check=True, stdout=subprocess.DEVNULL)  # crops assume the 480 px window (x86 opens maximized)
 app = subprocess.Popen(['bin/apklayer', 'run', PKG], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 try:
     selector = selectors.DefaultSelector()
