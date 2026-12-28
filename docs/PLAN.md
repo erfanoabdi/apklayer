@@ -21,7 +21,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Resizing a desktop window never recreates activities, so apps that lay out once keep the old layout (NewPipe after unmaximize).
 - Ubuntu Touch WhatsApp (#26): media download, logged-out screen and first-sync hang not explained; OMX allocator and microphone grant fixes not checked on a phone.
 - Ubuntu Touch: Lomiri has no window raise; Back to the caller's window is untested there.
-- Droidian: apps get no sensors when sensorfwd does not answer (Quintus: it cannot drive the vendor's AIDL sensors HAL; no device provider for that).
+- Droidian (Quintus): no sensors: its sensorfwd speaks only HIDL, the vendor has only an AIDL sensors HAL (a Droidian gap, not apklayer's).
 - X11: PRIMARY not bridged (no middle-click paste into or out of apps).
 - UT: slow cold start, F-Droid stalls, a few late scroll frames.
 - UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
