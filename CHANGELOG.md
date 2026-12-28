@@ -6,6 +6,10 @@
 - Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
 - The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
 
+## 2026-12-28: Phone 22's system partition filled again (package update)
+- The first launch after upgrading the package set the runtime up again (instrumented framework, JDK image) and took the last 570 MB: rewritten files take new blocks in the sparse /home image, deleted ones are not given back. Writes to /home failed (I/O errors on dm-1) until `apklayer` and `temurin-25-jdk` were removed (148 MB free after). Not rebooted.
+- Files app before that: opens, lists Download, opens a folder; no reboot. The Settings free-space figure of the new build was not checked.
+
 ## 2026-12-28: apps are told the real room behind a sparse /home; reinstalled Phone 22
 - Phone 22, fresh Sailfish 5.2: the packages install after `pkcon refresh` (`libgbm.so.1` is in Jolla's repository, not on the image); `apklayer setup --fdroid` passes; F-Droid and Settings draw, typing works. 570 MB of the 7.6 GB system partition left after it (runtime 1.7 GB, F-Droid's repository 0.7 GB).
 - Android's Settings showed 58 GB free there: the path layer's statvfs answers are now cut to the sparse image's file system less 500 MB (bridge/native/free_space.h), and the AOT recording's 1.5 GB minimum asks the same.

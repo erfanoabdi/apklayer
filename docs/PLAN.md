@@ -19,7 +19,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## Bugs
 - Sailfish 5.2 (Phone 22): manager, launcher icons, the Lipstick screen, rotation, notifications, Files untested.
-- Sailfish 8 GB system partition: setup leaves 0.6 GB; writes that do not ask for free space can still fill it.
+- Sailfish on a small system partition: an update's new setup fills it (no room check); apklayer must refuse or not use it.
 - Sailfish 5.2 (Phone 22): the phone rebooted once while Files was starting and stopped answering once after setup; cause unknown (memory?).
 
 - Sailfish: on a small system partition the packages alone can fill it; only the runtime's room check counts the space behind /home (not run on a phone).
