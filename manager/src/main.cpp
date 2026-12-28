@@ -338,6 +338,9 @@ private:
             if (field(r, 0) == current_) b.set_current_app(e);
             allApps_.push_back(e);
         }
+        // the user's own apps first, then by name: the hub lists them in no order, the system packages among them
+        auto key = [](const AppEntry& e) { std::string t(e.label); for (auto& c : t) c = static_cast<char>(tolower(static_cast<unsigned char>(c))); return std::make_pair(e.system, t); };
+        std::stable_sort(allApps_.begin(), allApps_.end(), [&](const AppEntry& a, const AppEntry& b) { return key(a) < key(b); });
         applyAppFilter();
         b.set_apps_loaded(true);
     }

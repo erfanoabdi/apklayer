@@ -143,7 +143,13 @@ final class HostUiAutomation {
         HostUiTree.Selector selector = present && rest.isEmpty() ? null : new HostUiTree.Selector(rest);  // no selector: until a window shows
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
         while (true) {
-            HostUiTree.Node n = onMain(() -> { List<HostUiTree.Node> roots = HostUiTree.snapshot(); return selector != null ? selector.find(roots) : roots.isEmpty() ? null : roots.get(roots.size() - 1); });
+            HostUiTree.Node n;
+            try {
+                n = onMain(() -> { List<HostUiTree.Node> roots = HostUiTree.snapshot(); return selector != null ? selector.find(roots) : roots.isEmpty() ? null : roots.get(roots.size() - 1); });
+            } catch (IllegalStateException busy) {  // the main thread is busy (a slow start): that is waiting too, until the deadline
+                if (System.nanoTime() > deadline) throw busy;
+                continue;
+            }
             if (present && n != null) return HostUiTree.line(n) + "\n";
             if (!present && n == null) return "gone\n";
             if (System.nanoTime() > deadline) return "ERROR: " + (present ? "no node matched" : "a node still matched") + " within " + timeout + " ms\n";
