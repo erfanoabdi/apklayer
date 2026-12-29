@@ -18,8 +18,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - First response to a touch is about 60-85 ms (UBports 31 ms): every frame is GPU-composed (the composer cannot copy device gralloc buffers).
 
 ## Bugs
-- Sailfish 5.2 (Phone 22): the background process that records the startup cache can crash (SIGSEGV loading libandroid_runtime.so).
-
+- Sailfish 5.2 (Phone 22): the background process that records the startup cache sometimes crashes (SIGSEGV loading libandroid_runtime.so); not seen in 10 forced recordings.
 - Sailfish: on a small system partition the packages alone can fill it; only the runtime's room check counts the space behind /home (not run on a phone).
 - Sailfish 5.2 (Phone 22): the phone rebooted while Android's Files was starting; cause unknown.
 - Ubuntu Touch WhatsApp (#26): media download, logged-out screen and first-sync hang not explained; OMX allocator and microphone grant fixes not checked on a phone.
