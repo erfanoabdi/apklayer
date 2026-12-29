@@ -1,3 +1,4 @@
+#include "fetch.h"
 #include "addons.h"
 
 #include <fstream>
@@ -114,6 +115,7 @@ void Addons::run(const std::string& id, bool remove) {
     feedback_.erase(a->id);
     b.set_addon_running(slint::SharedString(a->id));
     b.set_addon_progress(-1);
+    b.set_addon_progress_text("");
     b.set_addon_detail(remove ? "Removing" : "Starting");
     show(apps_);
     auto report = [this](std::string text) {
@@ -140,7 +142,13 @@ void Addons::run(const std::string& id, bool remove) {
                     if (s == "running") report(detail);
                     if (s == "done") result = detail;
                 },
-                [this](double p) { post([this, p] { ui_->global<Backend>().set_addon_progress(static_cast<float>(p)); }); },
+                [this](double p, long long done) {
+                    post([this, p, text = progressText(p, done)] {
+                        auto& b = ui_->global<Backend>();
+                        b.set_addon_progress(static_cast<float>(p));
+                        b.set_addon_progress_text(slint::SharedString(text));
+                    });
+                },
                 [&](const std::string& line) { last = line.starts_with("apklayer: ") ? line.substr(10) : line; });
             if ((status != 0 || state != "done") && error.empty()) {
                 error = last;

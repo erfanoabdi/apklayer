@@ -54,7 +54,7 @@ everything that outlives a process names it through the click's own `current` li
 the always-on unit, `-Dapklayer.cli`, the runtime's links into the package half, which setup-runtime.sh now makes from the unresolved path).
 A running always-on hub keeps its old, deleted files until its next start; launches after an update run the new version.
 The Android runtime bundle comes from `apklayer setup` (the manager's first run) into `~/.local/share/apklayer`, as with the deb. The manager's own
-update check reads `debs` in releases.json and does not know the click: the OpenStore (or a newer click) updates it.
+update takes `clicks` in releases.json.
 
 ## The Arch package
 
@@ -65,8 +65,7 @@ postinst and postrm (AppArmor profile where AppArmor has userns rules, subordina
 (`systemctl --global`); pacman's own hooks update the MIME and desktop databases. `tools/release/arch-pkg.sh <version> <prebuilts> <out>` runs makepkg
 (as root in a container: pacman installs the dependencies, a user `builder` builds) and fails when a library the package links to belongs to a
 package `depends` does not list. The release job `arch` (`.github/workflows/arch.yml`, also runnable by hand for a test package) builds it in
-`archlinux:base-devel`, installs it there and runs `apklayer --version`. Users update it with a new package from the release; the manager's
-updater knows debs only. No aarch64 build yet (Arch Linux ARM has no official container for GitHub's arm runners).
+`archlinux:base-devel`, installs it there and runs `apklayer --version`. The manager updates it from the release's package (`pacman -U` through PackageKit or pkexec). No aarch64 build yet (Arch Linux ARM has no official container for GitHub's arm runners).
 
 ## The Fedora RPMs
 
@@ -151,6 +150,7 @@ Environment variables (`APKLAYER_NATIVE`, `APKLAYER_ANDROID_LIBS`, ...) still ov
   `arm64`, `amd64`), also for the runtime assets (the bundle file of `amd64` is named `x86_64`).
 - `converter_abi` and `data_format` are `cli/version.h`'s numbers at the tag (`docs/history/PLAN-2026-11-10.md` "Next phase: binary releases" item 8).
 - `runtime.prebuilts` is the prebuilts commit the bundle was built from (what `PREBUILTS_REF` resolved to; the build jobs check out that commit).
+- `packages`: the rpms (`sailfish`, `fc44`...) and the Arch package (`arch`), keyed like `debs` then by CPU (0.5.30 on). The manager takes its target from the installed package's version (`~trixie1`, `.fc44`), else os-release; assets carry `size` for the progress text.
 - The manager downloads `runtime.assets.<arch>` into `runtime/<runtime.version>/` when that version differs from what it has, checking `sha256`.
 - `size` and `unpacked_size` (bytes, since 0.4.10) let setup check the free space before it downloads; the bundle's zstd frame also records its
   unpacked size (runtime-bundle.sh: `--stream-size`), checked again before unpacking (a bundle without one is counted by decompressing it).

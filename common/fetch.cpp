@@ -63,8 +63,9 @@ std::string httpGet(const std::string& url, const std::string& out, const Progre
         if (pct != std::string::npos && progress) {
             size_t start = pct;
             while (start > 0 && (isdigit(static_cast<unsigned char>(tail[start - 1])) || tail[start - 1] == '.')) start--;
-            progress(start < pct ? atof(tail.substr(start, pct - start).c_str()) / 100.0 : -1);
-        } else if (progress) progress(-1);
+            struct stat st{};
+            progress(start < pct ? atof(tail.substr(start, pct - start).c_str()) / 100.0 : -1, stat(out.c_str(), &st) == 0 ? st.st_size : 0);
+        } else if (progress) progress(-1, 0);
         if (tail.size() > 8192) tail.erase(0, tail.size() - 512);
     }
     close(err[0]);
@@ -87,7 +88,7 @@ std::string copyFile(const std::string& from, const std::string& to, const Progr
     while (in.read(buf.data(), buf.size()) || in.gcount()) {
         out.write(buf.data(), in.gcount());
         done += in.gcount();
-        if (progress) progress(size > 0 ? done / size : -1);
+        if (progress) progress(size > 0 ? done / size : -1, static_cast<long long>(done));
     }
     return out ? "" : "cannot write " + to;
 }
@@ -255,6 +256,22 @@ Result installDeb(const std::string& path) {
     }
     // shortcut: a person who declined PackageKit's prompt is asked again by pkexec (the status cannot tell a refusal from a backend failure); untested: no pkcon on the VMs
     return runProgram({"pkexec", "apt-get", "install", "-y", path});
+}
+
+std::string progressText(double p, long long done) {
+    std::string percent = p < 0 ? "" : std::to_string(static_cast<int>(p * 100)) + "%";
+    std::string got = done > 0 ? sizeText(done) : "";
+    return percent + (percent.empty() || got.empty() ? "" : " · ") + got;
+}
+
+Result installPackage(const std::string& path) {
+    const bool rpm = path.size() > 4 && path.compare(path.size() - 4, 4, ".rpm") == 0;
+    if (runProgram({"sh", "-c", "command -v pkcon"}).status == 0) {
+        Result r = runProgram({"pkcon", "-y", "--allow-untrusted", "install-local", path});
+        if (r.status == 0) return r;
+    }
+    if (rpm) return runProgram({"pkexec", "dnf", "install", "-y", path});
+    return runProgram({"pkexec", "pacman", "-U", "--noconfirm", path});
 }
 
 Result installClick(const std::string& path) {

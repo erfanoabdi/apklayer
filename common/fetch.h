@@ -8,7 +8,9 @@
 
 namespace manager {
 
-using Progress = std::function<void(double)>;  // 0..1, or -1 while the size is unknown
+using Progress = std::function<void(double, long long)>;  // 0..1 (-1 while the size is unknown) and the bytes received so far
+// "45% · 251 MB" ("" while nothing is known)
+std::string progressText(double p, long long done);
 
 // $XDG_CACHE_HOME/apklayer/downloads; $XDG_DATA_HOME/apklayer/runtime (<version>/ per runtime, current -> the one in use)
 std::string downloadsDir();
@@ -36,6 +38,8 @@ std::string runtimeRoom(const std::string& root, long long need, std::string* no
 std::string unpackRuntime(const std::string& bundle, const std::string& root, const std::string& version, std::string* note = nullptr);
 // PackageKit (pkcon install-local, its InstallFiles) when installed, else pkexec apt-get install: both ask the desktop user through polkit
 Result installDeb(const std::string& path);
+// a Fedora or Sailfish rpm, an Arch package: the same way (PackageKit, else pkexec with dnf or pacman)
+Result installPackage(const std::string& path);
 // a click (Ubuntu Touch): PackageKit's install-local, else `click install`
 Result installClick(const std::string& path);
 

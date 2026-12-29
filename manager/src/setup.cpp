@@ -15,8 +15,10 @@ struct Setup::State {
     Release release;
     std::string error, version, runtime;  // the check's failure, the CLI's version ("" when it does not say: older than --version), the runtime in use
     Rows stale;                           // list --tsv rows of the apps converted with an older converter ABI
-    bool debNewer() const { return release.deb.found() && compareVersions(release.version, version.empty() ? "0" : version) > 0; }
-    bool runtimeNewer() const { return release.runtime.found() && !release.runtimeVersion.empty() && compareVersions(release.runtimeVersion, runtime.empty() ? "0" : runtime) > 0; }  // never a downgrade (a release index behind the installed runtime)
+    bool appNewer() const { return !release.version.empty() && compareVersions(release.version, version.empty() ? "0" : version) > 0; }
+    bool debNewer() const { return release.deb.found() && appNewer(); }  // newer, and a package this manager can install
+    // never ahead of the program: a newer apklayer it cannot install itself may be what the newer runtime needs
+    bool runtimeNewer() const { return (!appNewer() || release.deb.found()) && release.runtime.found() && !release.runtimeVersion.empty() && compareVersions(release.runtimeVersion, runtime.empty() ? "0" : runtime) > 0; }  // never a downgrade (a release index behind the installed runtime)
 };
 
 namespace {
@@ -30,6 +32,7 @@ std::string marker() { std::string r = runtimeRoot(); return r.substr(0, r.rfind
 Setup::State probe(const Cli& cli) {
     Setup::State s;
     for (const auto& row : parseRows(cli.run({"--version"}).out)) if (field(row, 0) == "version") s.version = field(row, 1);
+    const std::string packageVersion = s.version;
     // a package's revision ("0.5.22-1~noble1", "-1.fc43") is not a pre-release ("-rc1"): the release index names the upstream version
     if (size_t dash = s.version.find('-'); dash != std::string::npos && dash + 1 < s.version.size() && isdigit(static_cast<unsigned char>(s.version[dash + 1]))) s.version.resize(dash);
     s.runtime = installedRuntime(runtimeRoot());
@@ -37,10 +40,14 @@ Setup::State probe(const Cli& cli) {
     std::string file = downloadsDir() + "/releases.json";
     s.error = download(releasesUrl(), file, nullptr);
     if (s.error.empty()) {
-        s.release = parseLatest(readText(file), osCodename(), cpuNames(), s.error);
+        s.release = parseLatest(readText(file), packageTarget(packageVersion), cpuNames(), s.error);
         char exe[4096] = "";
         ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-        s.release.deb = s.release.package(packageFormat(n > 0 ? std::string(exe, n) : ""));  // release.deb is this host's package: the click on Ubuntu Touch
+        const std::string path(exe, n > 0 ? n : 0), format = packageFormat(path);
+        s.release.deb = s.release.package(format);  // release.deb is this host's package: the click on Ubuntu Touch
+        // a Flatpak, Nix or source build is updated by what installed it: announced, not installed
+        if (format != "click" && path.rfind("/usr/", 0) != 0 && !getenv("APKLAYER_RELEASES_URL")) s.release.deb = {};
+        if (path.rfind("/usr/local/", 0) == 0) s.release.deb = {};
     }
     return s;
 }
@@ -50,13 +57,13 @@ Setup::State probe(const Cli& cli) {
 
 // setup.h
 int runCliSetup(const Cli& cli, std::vector<std::string> flags, const std::function<void(const std::string&, const std::string&, const std::string&)>& onStep,
-                const std::function<void(double)>& onProgress, const std::function<void(const std::string&)>& onOther) {
+                const std::function<void(double, long long)>& onProgress, const std::function<void(const std::string&)>& onOther) {
     flags.insert(flags.begin(), "setup");
     return cli.runLines(flags, [&](const std::string& line) {
         Rows rows = parseRows(line);
         if (rows.empty()) return;
         if (rows[0][0] == "step" && rows[0].size() >= 3) onStep(rows[0][1], rows[0][2], rows[0].size() > 3 ? rows[0][3] : "");
-        else if (rows[0][0] == "progress" && rows[0].size() >= 2) onProgress(atof(rows[0][1].c_str()));
+        else if (rows[0][0] == "progress" && rows[0].size() >= 2) onProgress(atof(rows[0][1].c_str()), rows[0].size() > 2 ? atoll(rows[0][2].c_str()) : 0);
         else if (onOther) onOther(line);
     });
 }
@@ -112,13 +119,17 @@ void Setup::check(bool now) {
 void Setup::show(const State& s) {
     state_ = std::make_shared<State>(s);
     if (!s.error.empty()) fprintf(stderr, "apklayer-manager: update check: %s\n", s.error.c_str());
-    else if (!s.release.deb.found() && compareVersions(s.release.version, s.version.empty() ? "0" : s.version) > 0)
-        fprintf(stderr, "apklayer-manager: release %s has no package for %s on %s\n", s.release.version.c_str(), osCodename().c_str(), cpuNames()[0].c_str());
+    else if (!s.release.deb.found() && s.appNewer())
+        fprintf(stderr, "apklayer-manager: release %s has no package to install here (%s, %s)\n", s.release.version.c_str(), packageTarget(s.version).c_str(), cpuNames()[0].c_str());
     std::string title, detail, action, notes;
     if (s.debNewer()) {
         title = "apklayer " + s.release.version + " is available";
         detail = (s.release.date.empty() ? "" : "Released " + s.release.date + ". ") + (s.version.empty() ? "" : "You have " + s.version + ".");
         action = "Update";
+        notes = s.release.notesUrl;
+    } else if (s.appNewer() && !s.version.empty()) {
+        title = "apklayer " + s.release.version + " is available";
+        detail = "You have " + s.version + ". Update it the way you installed it, or see What's new.";
         notes = s.release.notesUrl;
     } else if (s.runtimeNewer() && !s.runtime.empty()) {  // no runtime at all: the first run's, not the banner's
         title = "Android runtime " + s.release.runtimeVersion + " is available";
@@ -144,20 +155,23 @@ void Setup::runUpdate(Cli cli, std::shared_ptr<State> s) {
     std::string e;
     if (s->debNewer()) {
         std::string file = downloadsDir() + "/" + baseName(s->release.deb.url), what = "Downloading apklayer " + s->release.version;
-        e = fetch(s->release.deb.url, s->release.deb.sha256, file, [&](double p) { report(what, p); });
+        if (s->release.deb.size > 0) what += " (" + sizeText(s->release.deb.size) + ")";
+        e = fetch(s->release.deb.url, s->release.deb.sha256, file, [&](double p, long long done) { report(what + "  " + progressText(p, done), p); });
         if (e.empty()) {
             report("Installing apklayer " + s->release.version + " (it asks for your password)", -1);
-            Result r = file.size() > 6 && file.compare(file.size() - 6, 6, ".click") == 0 ? installClick(file) : installDeb(file);
+            auto ends = [&](const std::string& x) { return file.size() > x.size() && file.compare(file.size() - x.size(), x.size(), x) == 0; };
+            Result r = ends(".click") ? installClick(file) : ends(".deb") ? installDeb(file) : installPackage(file);
             if (r.status != 0) e = "The package was not installed: " + summary(r);
         }
         unlink(file.c_str());
     }
     if (e.empty() && s->runtimeNewer()) {  // the CLI's `setup --update` is the one place that downloads, checks and unpacks a runtime
         std::string what = "Downloading Android runtime " + s->release.runtimeVersion;
+        if (s->release.runtime.size > 0) what += " (" + sizeText(s->release.runtime.size) + ")";
         int status = runCliSetup(cli, {"--update"}, [&](const std::string& id, const std::string& state, const std::string& detail) {
             if (id == "runtime") report(state == "failed" ? detail : detail.empty() ? what : detail, -1);
             if (id == "runtime" && state == "failed") e = detail;
-        }, [&](double p) { report(what, p); });
+        }, [&](double p, long long done) { report(what + "  " + progressText(p, done), p); });
         if (status != 0 && e.empty()) e = "The runtime was not installed";
     }
     // then the apps the (new) CLI on disk calls stale: converted again from their kept APKs, stopped first as Android stops an updated app
@@ -199,8 +213,16 @@ void Setup::runUpdate(Cli cli, std::shared_ptr<State> s) {
 }
 
 void Setup::runSetup(Cli cli, std::string google, bool fdroid) {
-    auto stepLater = [this](std::string id, std::string state, std::string detail, bool running) { post([=, this] { step(id, state, detail, running); }); };
-    auto progress = [this](double p) { post([this, p] { ui_->global<Backend>().set_setup_progress(static_cast<float>(p)); }); };
+    auto stepLater = [this](std::string id, std::string state, std::string detail, bool running) {
+        post([=, this] { ui_->global<Backend>().set_setup_progress_text(""); step(id, state, detail, running); });
+    };
+    auto progress = [this](double p, long long done) {
+        post([this, p, text = progressText(p, done)] {
+            auto& b = ui_->global<Backend>();
+            b.set_setup_progress(static_cast<float>(p));
+            b.set_setup_progress_text(slint::SharedString(text));
+        });
+    };
     // the CLI's `setup` does the work; its `step <id> <state> <detail>` lines become the UI's steps
     std::vector<std::string> flags;
     if (!google.empty()) flags.push_back("--" + google);  // --microg or --gapps

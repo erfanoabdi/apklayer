@@ -16,7 +16,9 @@ struct Asset {
 struct Release {
     std::string version, date, notesUrl, runtimeVersion;
     int converterAbi = 0, dataFormat = 0;
-    Asset deb, click, runtime;  // for this host's codename and CPU (empty when the release has none); the click is Ubuntu Touch's (arm64 only)
+    // for this host's target (packageTarget) and CPU, empty when the release has none: deb is that target's package (a deb, rpm or pacman one),
+    // the click is Ubuntu Touch's (arm64 only)
+    Asset deb, click, runtime;
     // the package this host updates with: the click where apklayer runs from one (packageFormat), else the deb
     const Asset& package(const std::string& format) const { return format == "click" ? click : deb; }
 };
@@ -24,6 +26,9 @@ struct Release {
 // "click" when the program at exe lives in a click (/opt/click.ubuntu.com/), else "deb"
 std::string packageFormat(const std::string& exe);
 
+// The releases.json key of this host's package: from the installed package's version ("0.5.28-1~trixie1" -> trixie, also on a derivative
+// with a codename of its own and on Droidian, which names none; "-1.fc44" -> fc44), else os-release: sailfish, arch, VERSION_CODENAME
+std::string packageTarget(const std::string& packageVersion, const std::string& osRelease = "/etc/os-release");
 // $APKLAYER_RELEASES_URL, else the project's page
 std::string releasesUrl();
 // VERSION_CODENAME of os-release (the file is a parameter for the tests)

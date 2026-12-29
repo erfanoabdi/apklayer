@@ -87,10 +87,17 @@ int main() {
     std::string osRelease = t + "/os-release";
     write(osRelease, "NAME=\"Ubuntu\"\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble\n");
     CHECK(osCodename(osRelease) == "noble", "os-release: VERSION_CODENAME");
+    CHECK(packageTarget("0.5.28-1~trixie1", osRelease) == "trixie" && packageTarget("0.5.28-1.fc44", osRelease) == "fc44" && packageTarget("0.5.28", osRelease) == "noble",
+          "the package target: the installed package's own, else the codename");
+    write(t + "/sfos", "ID=sailfishos\nVERSION_ID=5.2.0.22\n");
+    CHECK(packageTarget("0.5.29-1", t + "/sfos") == "sailfish", "the package target: Sailfish OS names no codename");
+    CHECK(parseLatest(R"({"releases": [{"version": "1", "debs": {}, "packages": {"sailfish": {"aarch64": {"url": "u.rpm", "sha256": "ff"}}}}]})", "sailfish", {"arm64", "aarch64"}, error).deb.sha256 == "ff",
+          "releases.json: an rpm target");
+    CHECK(progressText(0.453, 251000000).rfind("45% · ", 0) == 0 && progressText(-1, 0).empty(), "download progress: percentage and size");
     write(t + "/payload.bin", std::string(300000, 'x'));
     std::string sum = sha256File(t + "/payload.bin");
     double last = -2;
-    std::string e = fetch("file://" + t + "/payload.bin", sum, t + "/dl/a.bin", [&](double p) { last = p; });
+    std::string e = fetch("file://" + t + "/payload.bin", sum, t + "/dl/a.bin", [&](double p, long long) { last = p; });
     CHECK(e.empty() && exists(t + "/dl/a.bin") && last == 1.0, "file:// download with the right SHA256");
     std::string bad = sum;
     bad[0] = bad[0] == '0' ? '1' : '0';

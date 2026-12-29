@@ -49,6 +49,22 @@ std::string osCodename(const std::string& osRelease) {
     return "";
 }
 
+std::string packageTarget(const std::string& version, const std::string& osRelease) {
+    auto named = [&](size_t at) {
+        size_t end = at;
+        while (end < version.size() && islower(static_cast<unsigned char>(version[end]))) end++;
+        return version.substr(at, end - at);
+    };
+    if (size_t t = version.find('~'); t != std::string::npos && !named(t + 1).empty()) return named(t + 1);
+    if (size_t f = version.find(".fc"); f != std::string::npos) return version.substr(f + 1);
+    std::ifstream in(osRelease);
+    for (std::string line; std::getline(in, line);) {
+        if (line.rfind("ID=sailfishos", 0) == 0) return "sailfish";
+        if (line == "ID=arch" || (line.rfind("ID_LIKE=", 0) == 0 && line.find("arch") != std::string::npos)) return "arch";
+    }
+    return osCodename(osRelease);
+}
+
 std::vector<std::string> cpuNames() {
     utsname u{};
     uname(&u);
@@ -81,6 +97,7 @@ Release parseLatest(const std::string& text, const std::string& codename, const 
     r.runtimeVersion = json::str(json::member(runtime, "version"));
     r.runtime = asset(json::member(runtime, "assets"), cpus);
     r.deb = asset(json::member(json::member(chosen, "debs"), codename), cpus);  // none: this OS or CPU has no package (the caller says so when it matters)
+    if (!r.deb.found()) r.deb = asset(json::member(json::member(chosen, "packages"), codename), cpus);  // rpm and pacman (0.5.30 on)
     r.click = asset(json::member(chosen, "clicks"), cpus);
     return r;
 }

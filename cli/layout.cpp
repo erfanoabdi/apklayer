@@ -1,7 +1,9 @@
 #include "backing.h"
 #include "layout.h"
 
+#include "fetch.h"
 #include "halium.h"
+#include "releases.h"
 
 #include "config.h"
 #include "encrypt.h"
@@ -88,6 +90,13 @@ Layout Layout::detect(bool setUp) {
     l.deps = getenvOr("APKLAYER_DEPS", ours ? l.native : join(homeDir(), ".cache/apklayer/deps"));
     l.arm32 = getenvOr("APKLAYER_ARM32", join(l.native, "arm32"));
     if (setUp && installed && l.native == bundle) l.setUpBundle();
+    // a package updated outside the manager leaves the runtime behind, and nothing else says so to who never opens the manager: once per version
+    const std::string have = manager::installedRuntime(runtimes), told = join(runtimes, ".told-" + l.runtimeVersion);
+    if (setUp && installed && l.native == bundle && !have.empty() && manager::compareVersions(have, l.runtimeVersion) < 0 && !exists(told)) {
+        writeFile(told, "");
+        fprintf(stderr, "apklayer: the Android runtime is %s, this apklayer comes with %s: apklayer setup --update\n", have.c_str(), l.runtimeVersion.c_str());
+        notifyDesktop("Android runtime update", "Open apklayer to update the Android runtime.");
+    }
     l.appsDir = join(l.dataHome, "apklayer/apps");
     l.stateHome = getenvOr("XDG_STATE_HOME", join(homeDir(), ".local/state"));
     l.runtimeHome = getenvOr("XDG_RUNTIME_DIR", "/run/user/" + std::to_string(getuid()));

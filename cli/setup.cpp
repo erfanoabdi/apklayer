@@ -35,12 +35,12 @@ void step(const std::string& id, const std::string& state, const std::string& de
     printf("step\t%s\t%s\t%s\n", id.c_str(), state.c_str(), detail.c_str());
     fflush(stdout);
 }
-void progress(double p) {
+void progress(double p, long long done = 0) {
     static int last = -2;
     int pct = p < 0 ? -1 : static_cast<int>(p * 100);
     if (pct == last) return;
     last = pct;
-    printf("progress\t%s\n", p < 0 ? "-1" : std::to_string(p).c_str());
+    printf("progress\t%s\t%lld\n", p < 0 ? "-1" : std::to_string(p).c_str(), done);
     fflush(stdout);
 }
 std::string readText(const std::string& path) { return readFile(path).value_or(""); }
@@ -252,7 +252,7 @@ int setupCommand(const Layout& layout, const Instance& instance, const std::vect
         // the bundle and its contents, before a byte is downloaded (releases.json before 0.4.10 lists no sizes: unpackRuntime checks the contents)
         const long long unpacked = release.runtime.unpacked;
         if (std::string e = manager::runtimeRoom(root, release.runtime.size + unpacked + unpacked / 10, &note); !e.empty()) return runtimeFailed(layout, e);
-        step("runtime", "running", "Downloading runtime " + release.runtimeVersion);
+        step("runtime", "running", "Downloading runtime " + release.runtimeVersion + (release.runtime.size > 0 ? " (" + manager::sizeText(release.runtime.size) + ")" : ""));
         std::string file = downloads + "/" + baseName(release.runtime.url);
         std::string e = manager::fetch(release.runtime.url, release.runtime.sha256, file, progress);
         if (e.empty()) e = manager::unpackRuntime(file, root, release.runtimeVersion, &note);

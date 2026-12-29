@@ -46,6 +46,11 @@ export component FirstRunPage {
                                 progress: Backend.setup-progress;
                                 indeterminate: Backend.setup-progress < 0;
                             }
+                            if step.running && Backend.setup-progress-text != "" : MaterialText {
+                                text: Backend.setup-progress-text;
+                                style: MaterialTypography.body_small;
+                                color: MaterialPalette.on_surface_variant;
+                            }
                         }
                     }
                 }

@@ -223,7 +223,7 @@ std::string installGapps(const Layout& layout, const Instance& instance, const s
     report("Downloading Google apps (about 350 MB)");
     if (std::string e = manager::fetch(zip.url, zip.sha256, file, progress); !e.empty()) return e;
     report("Unpacking");
-    progress(-1);
+    progress(-1, 0);
     Spawn unpack;
     // <share>/tools/gapps.sh installed (meson.build), tools/release/gapps.sh in a source tree
     std::string script = join(layout.root, "tools/gapps.sh");

@@ -27,7 +27,7 @@ int cliRun(const Layout& l, const Instance& i, const std::vector<std::string>& a
     s.env = currentEnv();
     return runAndWait(s);
 }
-void progressLine(double p) { printf("progress\t%d\n", p < 0 ? -1 : static_cast<int>(p * 100)); fflush(stdout); }
+void progressLine(double p, long long done) { printf("progress\t%s\t%lld\n", p < 0 ? "-1" : std::to_string(p).c_str(), done); fflush(stdout); }
 }  // namespace
 
 std::string installWebview(const Layout& layout, const Instance& instance, const std::string& which) {

@@ -40,6 +40,7 @@ export global Backend {
     in property <[SetupStep]> setup-steps;
     in property <bool> setup-running;
     in property <bool> setup-done;
+    in property <string> setup-progress-text;  // "45% · 251 MB"
     in property <float> setup-progress;    // of the running step: 0..1, negative while its size is unknown
     in property <string> setup-failure;  // what a failed step said, in full
     callback setup-start(string, bool);  // Google's services ("microg", "gapps" or ""), with F-Droid
@@ -49,6 +50,7 @@ export global Backend {
     in property <string> addon-running;    // the add-on whose install or removal runs ("" none): one at a time
     in property <string> addon-detail;
     in property <float> addon-progress;
+    in property <string> addon-progress-text;
     callback addon-install(string);        // id or title: install, update or confirmed switch
     callback addon-remove(string);         // id or title
     // the update banner (UpdateBanner): an update of apklayer or its runtime, or stale apps to convert again; title "" hides it

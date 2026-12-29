@@ -6,6 +6,11 @@
 - Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
 - The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
 
+## 2026-12-29: updates reach every host, with download progress
+- The manager found no package on Droidian and Sailfish OS (no codename in os-release) or for rpm and pacman installs, and said nothing: it now takes the installed package's target, `releases.json` lists the rpms and the Arch package (`packages`), and where it cannot install (Flatpak, Nix) it still announces the new version. Sailfish and Droidian with 0.5.29 or older need one update by hand.
+- A runtime older than the package's (the package updated outside the manager) is announced once.
+- Download bars show the percentage and the size.
+
 ## 2026-12-29: a switch for Android Auto over USB
 - Manager, Hardware page, on a device with a USB device port: turns `car usb` on with a password prompt (polkit, else the manager's dialog for sudo) and off without one. `car usb on` from a terminal also works without `sudo` set up beforehand.
 
