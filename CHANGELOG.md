@@ -6,6 +6,9 @@
 - Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
 - The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
 
+## 2026-12-29: release 0.5.30 (runtime 0.5.28)
+Tagged `v0.5.30`, `prebuilts-v0.5.30` = 48590d32. The download page on `pages` skips the empty codename.
+
 ## 2026-12-29: the click only announces an update; 0.5.29 hears of the next release
 On the X23 the manager's update had installed for all users while the person's own registration (`click install --user`) kept starting the old
 version. A click now gets a dialog and no Update button. releases.json gets `debs[""]` for managers up to 0.5.29 on Droidian, Sailfish OS, Fedora and
