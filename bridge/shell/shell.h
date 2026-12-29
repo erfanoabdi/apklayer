@@ -293,7 +293,7 @@ extern struct wp_cursor_shape_manager_v1 *cursor_mgr;
 extern struct wl_shm *shm;
 extern struct zwp_linux_dmabuf_v1 *dmabuf_mgr;  /* dmabuf.c */
 extern struct xdg_wm_base *wm_base;
-extern struct wl_shell *wl_shell_global;  /* wlshell.c: Lipstick has only wl_shell */
+extern struct wl_shell *wl_shell_global;  /* wlshell.c: what Lipstick is driven with */
 extern struct qt_surface_extension *qt_surface_ext;  /* wlshell.c */
 extern struct wl_seat *seat;
 extern struct wp_viewporter *viewporter;                     /* registry.c */

@@ -93,7 +93,10 @@ void wlshell_orient(struct window *w)
 void wlshell_first_configure(struct window *w)
 {
     w->tf = want_tf(w);
-    if (w->tf) wl_surface_set_buffer_transform(w->surface, w->tf);
+    if (w->tf) {
+        wl_surface_set_buffer_transform(w->surface, w->tf);
+        fprintf(stderr, "[shell] %s: turned, content orientation transform %d\n", w->title, w->tf);
+    }
     window_inject_maximize(w, 1, output_mode_w, output_mode_h);
     window_inject_configure(w, 0, 0, 1);
 }
