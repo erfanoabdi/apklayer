@@ -37,6 +37,7 @@ void notifyDesktop(const std::string& title, const std::string& message) {
     s.argv = {"gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method",
               "org.freedesktop.Notifications.Notify", "apklayer", "0", "apklayer", title, message, "[]", "{}", "10000"};
     s.env = currentEnv();
+    s.logFile = "/dev/null";  // gdbus prints the notification's id, into the output of a command the manager parses
     runAndWait(s);
 }
 
