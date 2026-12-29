@@ -6,6 +6,9 @@
 - Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
 - The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
 
+## 2026-12-29: Sailfish 5.2: a running app comes to the front again
+- Tapping a running app's icon did nothing but a spinner (Phone 22): Lipstick has no xdg-activation, and its own raise object was made for wl_shell windows only. xdg windows get one too (raise, and Home's lower).
+
 ## 2026-12-29: notifications on Sailfish 5.2
 - hello.notify on the Phone 22 (dbus-monitor): 12 kinds sent with their hints, two replaced by the shell's id, cancel() closed one. The banner tap was not driven. The APK was built with the build server's aapt2/d8 and android.jar 36.1 (`~/apklayer-testapks-1229` there, 124 KB, left).
 

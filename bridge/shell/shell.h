@@ -457,6 +457,7 @@ void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage);  /*
 void window_dmabuf_release(struct window *w, int buf);  /* dmabuf.c: DMABUF_RELEASE, once a frame */
 void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int nfds);  /* dmabuf.c */
 void wlshell_create(struct window *w, const char *label, const char *app_id);  /* wlshell.c */
+void wlshell_extend(struct window *w);
 void wlshell_first_configure(struct window *w);
 void wlshell_first_turn(struct window *w);  /* the turn a new window starts with */
 void wlshell_orient(struct window *w);  /* turn to the output's orientation or the app's lock */

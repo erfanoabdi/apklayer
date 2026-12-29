@@ -240,6 +240,7 @@ void window_create(struct client *c, int id, int width, int height, const char *
          * beyond the screen (haydn 2026-12-22); as a plain window of the app's process it fills the screen over the app */
         if (owner && !getenv("APP_ID")) xdg_toplevel_set_parent(w->toplevel, owner->toplevel);
     } else wlshell_create(w, label, package);
+    if (w->toplevel) wlshell_extend(w);
     window_geometry_init(w);
     decoration_create(w);  /* asked before the first commit: its configure comes with the first one */
     snprintf(w->title, sizeof w->title, "%s", title);
@@ -362,5 +363,5 @@ void window_minimize(struct window *w)
     w->suspend_min = 0;
     send_state(w);
     if (w->toplevel) xdg_toplevel_set_minimized(w->toplevel);
-    else wlshell_lower(w);
+    wlshell_lower(w);  /* Lipstick's Home, a no-op elsewhere */
 }

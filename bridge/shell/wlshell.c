@@ -44,6 +44,12 @@ void wlshell_create(struct window *w, const char *label, const char *app_id)
     wl_shell_surface_set_title(w->shell_surface, label);
     wl_shell_surface_set_class(w->shell_surface, app_id);
     wl_shell_surface_set_toplevel(w->shell_surface);
+    wlshell_extend(w);
+}
+
+/* Lipstick's own surface object, for a window of either shell: it has no xdg-activation (5.2 too), so only this raises one */
+void wlshell_extend(struct window *w)
+{
     if (!qt_surface_ext) return;
     w->qt_ext = qt_surface_extension_get_extended_surface(qt_surface_ext, w->surface);
     qt_extended_surface_add_listener(w->qt_ext, &ext_listener, w);
