@@ -19,7 +19,8 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## Bugs
 - Sailfish 5.2 (Phone 22): a tap on a notification banner untested.
-- Sailfish 5.2: launching an app that already runs may not bring its window forward (no xdg-activation).
+- Sailfish 5.2 (Phone 22): the background process that records the startup cache can crash (SIGSEGV loading libandroid_runtime.so).
+- Sailfish 5.2: tapping a running app's icon to bring it forward is fixed but not checked on the phone.
 
 - Sailfish: on a small system partition the packages alone can fill it; only the runtime's room check counts the space behind /home (not run on a phone).
 - Sailfish 5.2 (Phone 22): the phone rebooted while Android's Files was starting; cause unknown.

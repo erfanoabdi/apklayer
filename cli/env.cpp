@@ -571,6 +571,7 @@ std::vector<std::string> hostJvmArgs(const Layout& l, const Instance& inst, Nati
         std::string thp = readFile("/sys/kernel/mm/transparent_hugepage/enabled").value_or("");
         if (thp.find("[always]") != std::string::npos || thp.find("[madvise]") != std::string::npos) a.insert(a.begin() + 1, "-XX:+UseTransparentHugePages");
     }
+    a.insert(a.begin() + 1, "-XX:ErrorFile=" + join(inst.logs(), "hs_err_%p.log"));  // a JVM crash report: else in the app's directory (Phone 22)
     // HotSpot's libjsig: a native library's fault handler (the native bridge's recovery, an app's own) is chained behind the JVM's, which
     // calls it for faults that are not its own (bionic_translation 0042); a spare-born process gets its route only later, so every JVM has it
     std::string image = getenvOr("APKLAYER_CDS", "") == "off" ? "" : jdkImage(l, ne.java);

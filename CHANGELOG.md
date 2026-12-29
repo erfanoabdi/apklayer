@@ -6,6 +6,9 @@
 - Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
 - The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
 
+## 2026-12-29: JVM crash reports go to the logs
+- `-XX:ErrorFile` in the instance's logs: three reports (340 KB each) had landed in the installed-apps folder on the Phone 22. The crash itself (the startup-cache recording spare, memcpy under NativeLibraries_load while loading libandroid_runtime.so, same bad pointer each time) is open.
+
 ## 2026-12-29: Sailfish 5.2: a running app comes to the front again
 - Tapping a running app's icon did nothing but a spinner (Phone 22): Lipstick has no xdg-activation, and its own raise object was made for wl_shell windows only. xdg windows get one too (raise, and Home's lower).
 
