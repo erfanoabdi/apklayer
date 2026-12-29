@@ -226,12 +226,14 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
     trace("run " + package);
     std::string appShell = getenvOr("APKLAYER_APP_SHELL", "");  // a Lomiri drawer launch's own shell (cli/halium.cpp): this window's only, not what the launch starts
     unsetenv("APKLAYER_APP_SHELL");
-    NativeEnv ne = nativeEnv(l, inst);
-    trace("native env");
     // a cold start: the app's JVM boots beside the services (from the stack's loaded property store) and waits for them before its first
     // binder call (stackGate); the window sink, a SurfaceFlinger client, starts once they are ready
     bool early = mode == RunMode::App && !sandboxOn();
     if (!ensureStack(l, inst, early)) return 1;
+    // after it: the binder is the one the stack recorded. Read before, while the last stack was still going down, it came out as the kernel's,
+    // and on a phone the window's process aborted at /dev/binder while the app ran with no window (Phone 22, 1 cold start in 5)
+    NativeEnv ne = nativeEnv(l, inst);
+    trace("native env");
     early = early && !stackReady(l, ne);
     trace(early ? "stack loaded" : "stack ready");
     addDensity(inst, own);
@@ -460,6 +462,7 @@ int runHub(const Layout& l, const Instance& inst) {
     adbStartIfOn(l, inst);  // `apklayer adb on` (cli/adb.cpp)
     bool early = !sandboxOn();  // its JVM boots beside the services, as a cold launch's (runApp)
     if (!ensureStack(l, inst, early)) return 1;
+    ne = nativeEnv(l, inst);  // the stack's binder (runApp)
     early = early && !stackReady(l, ne);
     trace(early ? "hub: stack loaded" : "hub: stack ready");
     std::vector<std::string> jvm = hostJvmArgs(l, inst, ne);

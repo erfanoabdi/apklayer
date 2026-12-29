@@ -19,7 +19,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## Bugs
 - Sailfish 5.2 (Phone 22): notifications untested.
-- Sailfish 5.2: a cold start of Files can leave the app running with no window (1 of 5); relaunching does not help.
 - Sailfish 5.2: launching an app that already runs may not bring its window forward (no xdg-activation).
 
 - Sailfish: on a small system partition the packages alone can fill it; only the runtime's room check counts the space behind /home (not run on a phone).

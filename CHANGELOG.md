@@ -8,6 +8,7 @@
 
 ## 2026-12-29: Sailfish 5.2 rotation fixed; checks on the Phone 22's screen
 - No window turned on Sailfish 5.2: it offers xdg_wm_base, and Lipstick's turns were followed only on wl_shell. Now followed there by turning the content (builds 52430510837 and 52434577943 were wrong: under the cutout, then half a screen). Checked on the screen: landscape, a tap in it, back to portrait, 3 cycles.
+- A cold start could leave an app with no window: `run` read the binder choice before the stack was up, and the window process aborted at /dev/binder.
 - Checked on the screen: launcher icons, manager, F-Droid (app list, search), Files, the notification permission prompt.
 
 ## 2026-12-29: Phone 22 reflashed with /home on userdata; apklayer installed
