@@ -88,6 +88,7 @@ export component AppWindow inherits MaterialWindow {
     public function show-dialog(name: string) {
         if name == "install" { install-dialog.show(); }
         if name == "instance" { instance-dialog.show(); }
+        if name == "car-usb" { car-usb-dialog.show(); }
         if name == "prop" { root.editing = { key: "", value: "", source: "", live: "" }; root.editing-new = true; prop-dialog.show(); }
         if name == "uninstall" && Backend.has-current-app { root.ask("uninstall", Backend.current-app.package); }
     }
