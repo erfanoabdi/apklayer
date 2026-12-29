@@ -14,6 +14,7 @@ namespace manager {
 struct Setup::State {
     Release release;
     std::string error, version, runtime;  // the check's failure, the CLI's version ("" when it does not say: older than --version), the runtime in use
+    bool click = false;                   // this manager runs from a click (Ubuntu Touch)
     Rows stale;                           // list --tsv rows of the apps converted with an older converter ABI
     bool appNewer() const { return !release.version.empty() && compareVersions(release.version, version.empty() ? "0" : version) > 0; }
     bool debNewer() const { return release.deb.found() && appNewer(); }  // newer, and a package this manager can install
@@ -45,9 +46,10 @@ Setup::State probe(const Cli& cli) {
         ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
         const std::string path(exe, n > 0 ? n : 0), format = packageFormat(path);
         s.release.deb = s.release.package(format);  // release.deb is this host's package: the click on Ubuntu Touch
-        // a Flatpak, Nix or source build is updated by what installed it: announced, not installed
-        if (format != "click" && path.rfind("/usr/", 0) != 0 && !getenv("APKLAYER_RELEASES_URL")) s.release.deb = {};
-        if (path.rfind("/usr/local/", 0) == 0) s.release.deb = {};
+        // announced, not installed: a click is updated by the person, with OpenStore or whatever installed it (one installed for this user alone would
+        // shadow an install from here); a Flatpak, Nix or source build by what installed it
+        s.click = format == "click";
+        if (s.click || (path.rfind("/usr/", 0) != 0 && !getenv("APKLAYER_RELEASES_URL")) || path.rfind("/usr/local/", 0) == 0) s.release.deb = {};
     }
     return s;
 }
@@ -146,6 +148,15 @@ void Setup::show(const State& s) {
     b.set_update_detail(slint::SharedString(detail));
     b.set_update_action(slint::SharedString(action));
     b.set_update_notes_url(slint::SharedString(notes));
+    // a click has no Update button: told once per version by a dialog, the banner stays
+    if (s.click && s.appNewer() && !s.version.empty()) {
+        std::string dir = marker().substr(0, marker().rfind('/')), told = dir + "/update-told-" + s.release.version;
+        if (access(told.c_str(), F_OK) != 0) {
+            runProgram({"mkdir", "-p", dir});
+            std::ofstream(told) << "1\n";
+            b.set_notice_serial(b.get_notice_serial() + 1);
+        }
+    }
 }
 
 void Setup::runUpdate(Cli cli, std::shared_ptr<State> s, std::string password) {
@@ -163,7 +174,7 @@ void Setup::runUpdate(Cli cli, std::shared_ptr<State> s, std::string password) {
         if (e.empty()) {
             report("Installing apklayer " + s->release.version, -1);
             auto ends = [&](const std::string& x) { return file.size() > x.size() && file.compare(file.size() - x.size(), x.size(), x) == 0; };
-            Result r = !password.empty() ? installAsRoot(file, password) : ends(".click") ? installClick(file) : ends(".deb") ? installDeb(file) : installPackage(file);
+            Result r = !password.empty() ? installAsRoot(file, password) : ends(".deb") ? installDeb(file) : installPackage(file);
             ask = r.status != 0 && password.empty() && needsPassword(r);
             if (r.status != 0) e = ask ? "Installing needs your password" : "The package was not installed: " + summary(r);
         }

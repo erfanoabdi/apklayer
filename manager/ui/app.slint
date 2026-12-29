@@ -83,6 +83,8 @@ export component AppWindow inherits MaterialWindow {
     changed binder-serial => { binder-dialog.show(); }
     property <int> password-serial: Backend.password-serial;
     changed password-serial => { password-dialog.show(); }
+    property <int> notice-serial: Backend.notice-serial;
+    changed notice-serial => { notice-dialog.show(); }
 
     public function toggle-theme() { Palette.color-scheme = root.is-dark ? ColorScheme.light : ColorScheme.dark; }
     public function show-dialog(name: string) {
@@ -337,6 +339,19 @@ export component AppWindow inherits MaterialWindow {
             admin-password.text = ""; self.close();
         }
         action-clicked => { admin-password.text = ""; self.close(); }
+    }
+
+    notice-dialog := PageDialog {
+        x: 0; y: 0; width: root.width; height: root.height; full: !root.wide;
+        title: Backend.update-title;
+        default-action-text: "OK";
+        actions: ["What's new"];
+        VerticalLayout {
+            MaterialText { max-width: 400px; wrap: word-wrap; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant;
+                           text: "Update it with OpenStore, or the way you installed it."; }
+        }
+        default-action-clicked => { self.close(); }
+        action-clicked => { Backend.open-notes(); self.close(); }
     }
 
     prop-dialog := PageDialog {

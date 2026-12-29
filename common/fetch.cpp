@@ -294,11 +294,4 @@ Result installAsRoot(const std::string& path, const std::string& password) {
     return runProgram(argv, password + "\n");
 }
 
-Result installClick(const std::string& path) {
-    // Ubuntu Touch has no PackageKit: the system bus's click service installs for the user without a password and without the signature check
-    // (docs/HALIUM.md "Ubuntu Touch: the click"; checked on the Volla X23, 2026-11-15). `click install --user` fails there: debsig refuses an unsigned click.
-    Result r = runProgram({"gdbus", "call", "--system", "-d", "com.lomiri.click", "-o", "/com/lomiri/click", "-m", "com.lomiri.click.Install", path});
-    return r.status == 0 ? r : runProgram({"pkcon", "-y", "--allow-untrusted", "install-local", path});
-}
-
 }  // namespace manager

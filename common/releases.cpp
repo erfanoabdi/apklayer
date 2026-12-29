@@ -96,7 +96,7 @@ Release parseLatest(const std::string& text, const std::string& codename, const 
     std::string_view runtime = json::member(chosen, "runtime");
     r.runtimeVersion = json::str(json::member(runtime, "version"));
     r.runtime = asset(json::member(runtime, "assets"), cpus);
-    r.deb = asset(json::member(json::member(chosen, "debs"), codename), cpus);  // none: this OS or CPU has no package (the caller says so when it matters)
+    if (!codename.empty()) r.deb = asset(json::member(json::member(chosen, "debs"), codename), cpus);  // none: this OS or CPU has no package (the caller says so when it matters)
     if (!r.deb.found()) r.deb = asset(json::member(json::member(chosen, "packages"), codename), cpus);  // rpm and pacman (0.5.30 on)
     r.click = asset(json::member(chosen, "clicks"), cpus);
     return r;

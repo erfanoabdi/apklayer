@@ -91,6 +91,7 @@ int main() {
           "the package target: the installed package's own, else the codename");
     write(t + "/sfos", "ID=sailfishos\nVERSION_ID=5.2.0.22\n");
     CHECK(packageTarget("0.5.29-1", t + "/sfos") == "sailfish", "the package target: Sailfish OS names no codename");
+    CHECK(!parseLatest(R"({"releases": [{"version": "1", "debs": {"": {"arm64": {"url": "u.deb", "sha256": "ff"}}}}]})", "", {"arm64"}, error).deb.found(), "the entry for 0.5.29 and older is not this manager's");
     CHECK(parseLatest(R"({"releases": [{"version": "1", "debs": {}, "packages": {"sailfish": {"aarch64": {"url": "u.rpm", "sha256": "ff"}}}}]})", "sailfish", {"arm64", "aarch64"}, error).deb.sha256 == "ff",
           "releases.json: an rpm target");
     CHECK(progressText(0.453, 251000000).rfind("45% · ", 0) == 0 && progressText(-1, 0).empty(), "download progress: percentage and size");

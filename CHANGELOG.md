@@ -6,6 +6,12 @@
 - Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
 - The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
 
+## 2026-12-29: the click only announces an update; 0.5.29 hears of the next release
+On the X23 the manager's update had installed for all users while the person's own registration (`click install --user`) kept starting the old
+version. A click now gets a dialog and no Update button. releases.json gets `debs[""]` for managers up to 0.5.29 on Droidian, Sailfish OS, Fedora and
+Arch (their reader checked on such an index; the Update button then works on Droidian only). The dialog checked on the PC under a stand-in
+`/opt/click.ubuntu.com` path, not on a phone.
+
 ## 2026-12-29: updates reach every host, with download progress
 - The manager found no package on Droidian and Sailfish OS (no codename in os-release) or for rpm and pacman installs, and said nothing: it now takes the installed package's target, `releases.json` lists the rpms and the Arch package (`packages`), and where it cannot install (Flatpak, Nix) it still announces the new version. Sailfish and Droidian with 0.5.29 or older need one update by hand.
 - A runtime older than the package's (the package updated outside the manager) is announced once.

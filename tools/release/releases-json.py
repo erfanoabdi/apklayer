@@ -32,6 +32,10 @@ for name in sorted(os.listdir(dist)):
         unpacked = subprocess.run(["sh", "-c", 'zstd -dcq -- "$0" | wc -c', os.path.join(dist, name)], capture_output=True, text=True, check=True).stdout
         runtime[cpu_arch[m[1]]] = asset(name) | {"unpacked_size": int(unpacked)}
 assert debs and runtime, f"no debs or runtime bundle for {version} in {dist}"
+# Managers up to 0.5.29 look their package up by VERSION_CODENAME alone, empty on Droidian, Sailfish OS, Fedora and Arch: this entry tells them a newer
+# apklayer exists. Its deb installs on Droidian (trixie); elsewhere their Update button fails with the package manager's message.
+if "trixie" in debs:
+    debs[""] = debs["trixie"]
 
 entry = {"version": version, "date": datetime.date.today().isoformat(), "notes_url": f"https://github.com/{repo}/releases/tag/v{version}",
          "converter_abi": int(versions["converter_abi"]), "data_format": int(versions["data_format"]),

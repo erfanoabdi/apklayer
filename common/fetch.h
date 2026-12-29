@@ -44,7 +44,5 @@ Result installPackage(const std::string& path);
 Result installAsRoot(const std::string& path, const std::string& password);
 // an install that failed only for want of that dialog
 bool needsPassword(const Result& r);
-// a click (Ubuntu Touch): PackageKit's install-local, else `click install`
-Result installClick(const std::string& path);
 
 }  // namespace manager

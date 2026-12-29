@@ -147,6 +147,7 @@ export global Backend {
     in property <string> password-purpose;
     in property <int> password-serial;
     callback update-password(string);
+    in property <int> notice-serial;       // bumped once per newer version this manager cannot install (the click): a dialog says it
     callback set-car-usb(bool);
     callback car-usb-password(string);
     callback set-gpu(int);                 // index into gpus: `apklayer gpu set`, then the instance's stack restarts

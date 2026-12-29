@@ -53,8 +53,8 @@ The click lives in `/opt/click.ubuntu.com/apklayer.erfanoabdi/<version>/` (the u
 everything that outlives a process names it through the click's own `current` link (`cli/layout.cpp` selfPath: the CLI's root, the launchers' Exec,
 the always-on unit, `-Dapklayer.cli`, the runtime's links into the package half, which setup-runtime.sh now makes from the unresolved path).
 A running always-on hub keeps its old, deleted files until its next start; launches after an update run the new version.
-The Android runtime bundle comes from `apklayer setup` (the manager's first run) into `~/.local/share/apklayer`, as with the deb. The manager's own
-update takes `clicks` in releases.json.
+The Android runtime bundle comes from `apklayer setup` (the manager's first run) into `~/.local/share/apklayer`, as with the deb. The manager installs no click update
+(one registered for the person alone would shadow it): a newer version in `clicks` is told by a dialog, once, and the banner stays.
 
 ## The Arch package
 
@@ -73,7 +73,7 @@ package `depends` does not list. The release job `arch` (`.github/workflows/arch
 from Sailfish OS's `rpm/apklayer.spec` so `diff rpm/apklayer.spec rpm/fedora/apklayer.spec` shows what differs. `tools/release/fedora-rpm.sh <version>
 <prebuilts> <out>` builds it as root in `registry.fedoraproject.org/fedora:<N>` (dnf builddep, `git archive` of HEAD as Source0, rpmbuild); the
 release job `fedora` (`.github/workflows/fedora.yml`, also runnable by hand for test RPMs) builds the six, installs each in its container and runs
-`apklayer --version`. Users update with the next release's RPM; the manager's updater knows debs only.
+`apklayer --version`. The manager updates it from the release's RPM (`packages` in releases.json).
 
 | | Sailfish OS (`rpm/apklayer.spec`) | Fedora (`rpm/fedora/apklayer.spec`) |
 |---|---|---|
@@ -151,6 +151,7 @@ Environment variables (`APKLAYER_NATIVE`, `APKLAYER_ANDROID_LIBS`, ...) still ov
 - `converter_abi` and `data_format` are `cli/version.h`'s numbers at the tag (`docs/history/PLAN-2026-11-10.md` "Next phase: binary releases" item 8).
 - `runtime.prebuilts` is the prebuilts commit the bundle was built from (what `PREBUILTS_REF` resolved to; the build jobs check out that commit).
 - `packages`: the rpms (`sailfish`, `fc44`...) and the Arch package (`arch`), keyed like `debs` then by CPU (0.5.30 on). The manager takes its target from the installed package's version (`~trixie1`, `.fc44`), else os-release; assets carry `size` for the progress text.
+- `debs[""]`: the trixie debs again, for managers up to 0.5.29, which look up `VERSION_CODENAME` alone (empty on Droidian, Sailfish OS, Fedora, Arch).
 - The manager downloads `runtime.assets.<arch>` into `runtime/<runtime.version>/` when that version differs from what it has, checking `sha256`.
 - `size` and `unpacked_size` (bytes, since 0.4.10) let setup check the free space before it downloads; the bundle's zstd frame also records its
   unpacked size (runtime-bundle.sh: `--stream-size`), checked again before unpacking (a bundle without one is counted by decompressing it).

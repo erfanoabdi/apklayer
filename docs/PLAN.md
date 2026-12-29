@@ -50,6 +50,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - arm32 on x86_64: gamepads, large video.
 - Clipboard: no paste in manager on Lomiri; UT copies HTML/images as text.
 - `car usb` on the Volla Quintus (Droidian): the phone hard reset once while turning it on and off; cause unknown.
+- Before the next release: `page.js` on the pages branch must skip the empty deb codename in releases.json.
 - Android Auto: usb-moded handover, the wireless Wi-Fi join of a car's access point (not run).
 - Droidian (Quintus): the RFCOMM kernel module is not loaded and cannot autoload, so Bluetooth serial profiles fail (wireless Android Auto).
 - Droidian (Quintus): with `media` = device the hardware encoder gives no input surface (Android Auto has no video).
