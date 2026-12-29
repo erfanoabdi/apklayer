@@ -12,7 +12,7 @@ fetch('releases.json').then(r => r.ok ? r.json() : Promise.reject()).then(feed =
   const links = [];
   const names = { noble: 'Ubuntu 24.04', trixie: 'Debian 13' };
   for (const [code, archs] of Object.entries(rel.debs || {})) {
-    for (const [arch, f] of Object.entries(archs)) links.push([`${names[code] || code} (${code}) · ${arch}`, '.deb package', f.url]);
+    if (code) for (const [arch, f] of Object.entries(archs)) links.push([`${names[code] || code} (${code}) · ${arch}`, '.deb package', f.url]);
   }
   for (const [arch, f] of Object.entries(rel.clicks || {})) links.push([`Ubuntu Touch · ${arch}`, '.click package', f.url]);
   const ok = links.filter(l => /^https:\/\/github\.com\/erfanoabdi\/apklayer\/releases\/download\//.test(l[2]));
