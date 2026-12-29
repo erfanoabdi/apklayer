@@ -6,6 +6,9 @@
 - Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
 - The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
 
+## 2026-12-29: Sailfish 5.2: icon tap and banner tap checked
+- Phone 22 on the screen: tapping the running F-Droid's icon brought it forward (`activate ...: raise`); a tap on a notification banner of hello.notify sent its content intent.
+
 ## 2026-12-29: the first launch after an update is much shorter
 - The JDK image step started two JVMs per module (the helper compiled each time): 259 s for the 69 modules on the Phone 22, now one JVM, 15 s, same jar sizes. An icon's launch that runs setup says so in a notification (before: only the launcher's spinner; a second tap stacked up behind the lock).
 

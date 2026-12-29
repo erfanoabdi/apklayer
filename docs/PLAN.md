@@ -18,9 +18,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - First response to a touch is about 60-85 ms (UBports 31 ms): every frame is GPU-composed (the composer cannot copy device gralloc buffers).
 
 ## Bugs
-- Sailfish 5.2 (Phone 22): a tap on a notification banner untested.
 - Sailfish 5.2 (Phone 22): the background process that records the startup cache can crash (SIGSEGV loading libandroid_runtime.so).
-- Sailfish 5.2: tapping a running app's icon to bring it forward is fixed but not checked on the phone.
 
 - Sailfish: on a small system partition the packages alone can fill it; only the runtime's room check counts the space behind /home (not run on a phone).
 - Sailfish 5.2 (Phone 22): the phone rebooted while Android's Files was starting; cause unknown.
