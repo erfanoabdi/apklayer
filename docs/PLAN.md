@@ -51,7 +51,10 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Video with ANGLE on NVIDIA: fixed, to be run on arm64.
 - arm32 on x86_64: gamepads, large video.
 - Clipboard: no paste in manager on Lomiri; UT copies HTML/images as text.
-- Android Auto: wired rerun, usb-moded handover, fastboot resets, wireless.
+- Android Auto: usb-moded handover, two old fastboot resets, the wireless Wi-Fi join of a car's access point (not run).
+- Android Auto: the car screen seems drawn at the phone's density, not 160 dpi (Quintus 400 dpi: buttons missing; X23: text clipped).
+- Droidian (Quintus): the RFCOMM kernel module is not loaded and cannot autoload, so Bluetooth serial profiles fail (wireless Android Auto).
+- Droidian (Quintus): with `media` = device the hardware encoder gives no input surface (Android Auto has no video).
 - Build server: stale `vendor/apklayer/.find-ignore`; builds use the partial copy `vendor/apklayer-wgpu` (owner's to remove).
 
 ## Checks still to run

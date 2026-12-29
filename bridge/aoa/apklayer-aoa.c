@@ -180,7 +180,7 @@ static void gadget_free(void) {
         cfg_dir(cfg, sizeof cfg);
         put("", "%s/UDC", gdir);
         unlink_functions(cfg);
-        for (int i = 0; i < nlinks; i++) function_link(cfg, links[i][0], links[i][1]);
+        for (int i = nlinks - 1; i >= 0; i--) function_link(cfg, links[i][0], links[i][1]);  // configfs lists the newest link first: relink oldest first, the interfaces keep their order
         snprintf(path, sizeof path, "%s/functions/accessory.gs2", gdir);
         rmdir(path);
         put(ids[0], "%s/idVendor", gdir); put(ids[1], "%s/idProduct", gdir);

@@ -87,6 +87,14 @@ The phone is only the client: the car pages the phone (ACL up), the phone connec
 - `HubWifi` "leave" only takes the connection down: the car network stays in the phone's saved networks (PLAN).
 - Phone half: `tests/vm/android-auto-wireless-phone.py`.
 
+## Phone runs (2026-12-29): wired on the X23, wireless on the Quintus
+Head unit on the x86 MacBook, no sound (`--route none`, no audio device reachable).
+- **Wired, Ubuntu Touch 24.04 (Volla X23, click 0.5.29, runtime 0.5.28): works.** Borrowed gadget `g1` (usb-moded's MTP + ADB) on `musb-hdrc`, AOA over the real cable, attach dialog, certificate trust (second session), 11/11 channels, `c2.mtk.avc.encoder` 800x480, decoded car screen. No reset, no kernel message. Found and fixed: giving the gadget back relinked its functions in reverse order (configfs lists the newest first), swapping the MTP and ADB interfaces. The fixed daemon was run from a static cross-build.
+- The attach dialog's `yes=` places are logged for its first size; Lomiri then turned the window to landscape and a test click hit Cancel. A test must resize the window back before it clicks.
+- **Wireless, Droidian 101 (Volla Quintus, 0.5.28): the Bluetooth handover works on real radios; the Wi-Fi join was not run.** The MacBook's Bluetooth sees nothing (no inquiry or LE results, `brcm/BCM.hcd` missing), so the X23 ran the car's BlueZ half (`aaw_car_bluez.py`, the head unit on the MacBook through `ssh -L`). Inquiry, bonding, SDP UUID, ACL wake of AARE, RFCOMM, the WPP exchange, TCP 5288 over the home LAN, TLS, video and a head-unit key. The hub's Wi-Fi was in TEST MODE (`APKLAYER_WIFI=test`): joining a car network would have cut the phone off.
+- Needed on the Quintus: `modprobe rfcomm` (`CONFIG_BT_RFCOMM=m`, `/proc/sys/kernel/modprobe` is empty; else `br-connection-create-socket`) and `providers set media apklayer` (with the device's Codec2: `createInputSurface() failed`, `No input surface available`).
+- Seen, cause not proven: the car screen is laid out larger than 160 dpi, in step with the phone's density.
+
 ## Audio (2026-12-21): proven with playback capture (`tests/run android-auto-audio`)
 Read from AARE 1.6.0's source (`audio/PcmSources.kt`, `CarSession.startAudio`), the head unit's source and apklayer's tree. Sound stays on null sinks on shared hosts (Parallels has a virtual sound card; the test uses a private PipeWire server).
 - **AAP side works**: the audio channels are negotiated (`AareSession: audio: MEDIA#2 48000/16/2, GUIDANCE#3 16000/16/1, SYSTEM_AUDIO#4 16000/16/1`, mic channel 5). With no capture method AARE sends no PCM and shows "Car audio: Open AARE on the phone and set up car audio to hear the phone in the car".
