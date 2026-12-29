@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fg-hud.py <sharpen-test>: a fixed HUD (crosshairs, rings) over a panning world, with ZeroFG alone as on an integrated GPU: the HUD's pixels must come out whole, and
+"""fg-hud.py <sharpen-test> [feather]: a fixed HUD (crosshairs, rings) over a panning world, with ZeroFG alone as on an integrated GPU (feather: with Feather): the HUD's pixels must come out whole, and
 the picture beside it without copies of it. The truth is known: the world half a step on, the HUD where it is. SHARPEN_MODIFIER as in shimmer.py."""
 import os, subprocess, sys, tempfile
 import numpy as np
@@ -34,11 +34,14 @@ with tempfile.TemporaryDirectory(prefix='apklayer-hud-') as tmp:
     np.dstack([np.concatenate([frame(i * V) for i in range(N)]), np.full((N * H, W), 255, np.uint8)]).tofile(ri)
     args = [sys.argv[1], ri, str(W), str(H), ro, str(W), str(H), '0.5'] + ([os.environ['SHARPEN_MODIFIER']] if os.environ.get('SHARPEN_MODIFIER') else [])
     light = {'APKLAYER_FRAMEGEN_HYBRID': '0', 'APKLAYER_FRAMEGEN_ZFG_LIGHT': '1', 'APKLAYER_FRAMEGEN_ZFG_HALO': '0', 'APKLAYER_FRAMEGEN_ZFG_WAIT': '1'}
+    feather = 'feather' in sys.argv[2:]
+    if feather:
+        light = {'APKLAYER_FRAMEGEN_ENGINE': 'feather'}
     p = subprocess.run(args, env={**os.environ, **light, 'SHARPEN_SEQ': str(N), 'SHARPEN_FG_SEQ': '0.5', 'SHARPEN_FG_WARM': '7'}, capture_output=True, text=True)
     if p.returncode:
         sys.exit(f'exit {p.returncode}: {p.stderr[-400:]}')
-    if 'ZeroFG' not in p.stderr:
-        sys.exit('ZeroFG does not run here: nothing tested')
+    if ('Feather' if feather else 'ZeroFG') not in p.stderr:
+        sys.exit('the engine does not run here: nothing tested')
     o = np.fromfile(ro, np.uint8).reshape(-1, H, W, 4)[..., :3].astype(int)
 off = np.array([np.abs(o[i] - frame(i * V + V // 2)).mean(2) > 24 for i in range(N - 1)])
 for what, m, most in (('on the HUD', on, 1.0), ('beside it', near, 3.0)):

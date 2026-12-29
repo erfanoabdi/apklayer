@@ -1,3 +1,10 @@
+## 2026-12-29: Feather, cheap frame generation and a cheap upscaler of our own (prototypes, off by default)
+- `APKLAYER_FRAMEGEN_ENGINE=feather` (`sharpen_feather.c`): our own small motion engine, one pass a picture, 3 reads for most pixels, no small-object repair. RTX 5060 Ti, 1280x720 footage of CSGO and Fallout 4, GPU ms a picture at 1 / 2 / 3 pictures a pair: ZeroFG alone 0.284 / 0.205 / 0.179, the default (hybrid) 1.17 / 0.70 / 0.55, Feather 0.166 / 0.098 / 0.075.
+- Footage score, six games (30 / 15 / 10 fps, lower is better): hybrid 14.14 / 22.81 / 29.06, ZeroFG alone 14.68 / 23.36 / 29.66, Feather 14.69 / 23.03 / 29.96. `fg-cuts.py` passes; `fg-hud.py feather` 0.88 % of the HUD wrong (ZeroFG 0.00, limit 1). `fgmoving` on CSGO, mean error: about ZeroFG alone's, better on lists (16.5 -> 9.5), worse on plates (16.4 -> 19.9) and a fast turn of the camera (30 -> 49).
+- Tried, dropped: a camera model (same score, 0.07 ms more), a tent for the first downscale, a shorter search (0.150 ms; 10 fps score 30.47).
+- `APKLAYER_SHARPEN_UP=feather` (`sharpen_feather_up.h`): one colour sample moved across the edge, in SGSR 1's place. 1280x720 -> 3840x2160: 0.234 -> 0.120 ms. `evalfilter.py`, 75 %, PSNR bilinear / SGSR 1 / Feather: text 21.9 / 23.7 / 22.5, 3D 33.2 / 33.2 / 33.8, UI 25.9 / 28.0 / 26.4; at 60 % text, 3D and UI are about bilinear's. No halos.
+- Both together, 1280x720 -> 2560x1440, x2, a shown picture: GPU 0.285 -> 0.136 ms (ZeroFG alone with SGSR 1 before). The 26 shell tests pass. Not run: a real app or game, AMD, Intel, a phone.
+
 ## 2026-12-28: Sailfish Phone 22 run from RAM with the release packages
 - Package contents and runtime on a tmpfs, bind-mounted at the package's paths; `/` stayed at 239 MB free. `rpm -i --test`: all dependencies resolve from Sailfish's repositories; rpm itself refuses, `/` needs 68 MB more (there is no room for apklayer on this phone).
 - `setup --bundle --fdroid`: runtime, 14 system apps and F-Droid in 11 min 50 s.

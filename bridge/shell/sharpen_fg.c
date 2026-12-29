@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include "sharpen_int.h"
 #include "sharpen_flow.h"
+#include "sharpen_feather.h"
 
 /* ZeroFG's contexts all busy for so long (s): the picture goes on without it; the draw fails, so the app's own buffers are shown for a while (framegen.c's latch_off),
  * as GL may wait for the same work; it is ended and started again later */
@@ -41,6 +42,7 @@ static struct sflow *flow_ensure(struct sharpen *s)
     if (!s->flow_tried) {  /* APKLAYER_FRAMEGEN_FLOW=0: the plain blend (a test knob) */
         const char *e = getenv("APKLAYER_FRAMEGEN_FLOW");
         s->flow_tried = 1;
+        if (sfeather_wanted() && (s->feather = sfeather_create(sh_program_start, sh_program_start_2d, sh_program_built))) return NULL;
         if (!(e && !strcmp(e, "0"))) { s->flow = sflow_create(sh_program_start, sh_program_start_2d, sh_program_built); if (!s->flow) fprintf(stderr, "[sharpen] frame generation: no motion pass (a shader did not build): plain blends\n"); }
     }
     return s->flow;
@@ -378,7 +380,13 @@ static int fg_into(struct sharpen *s, int a, int b, float t, struct slot *o, int
 #ifdef HAVE_SHARPEN_ZFG
     if (lit) sharp = sharp ? -4 : -3;
 #endif
-    if (a != b && t > 0.0f && t < 1.0f && flow_ensure(s) &&
+    int mid = a != b && t > 0.0f && t < 1.0f;
+    struct sflow *flow = mid ? flow_ensure(s) : NULL;
+    if (mid && s->feather && sfeather_draw(s->feather, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ow, oh, o->fbo) == 0) {
+        fg_end(s);
+        return 0;
+    }
+    if (flow &&
         sflow_draw(s->flow, sh_rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ag, sharp, ow, oh, o->fbo) == 0) {
         fg_end(s);
         return 0;
@@ -464,6 +472,7 @@ int framegen_release(struct sharpen *s, int off)
 #endif
         for (int i = 0; i < MIDS; i++) if (s->gmid[i].bo) sh_slot_free(s, &s->gmid[i]);
         sflow_trim(s->flow);
+        sfeather_trim(s->feather);
         for (int i = 0; i < SLOTS; i++) if (!s->out[i].busy && s->out[i].bo) sh_slot_trim(s, i);
         glFlush();
         eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);

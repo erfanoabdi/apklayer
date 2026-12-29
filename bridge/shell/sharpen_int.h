@@ -70,6 +70,7 @@ struct sharpen {
     struct cmaa *cmaa;                            /* CMAA2 (ultra), NULL without an ES 3.1 context (then SMAA ultra runs) */
     struct smaa *smaa;                            /* SMAA 1x (sharpen_smaa.c), NULL when its tables or shaders failed */
     GLuint blit_prog;                             /* a copy (FS_BLIT), where SMAA / CMAA2 fail */
+    struct sfeather *feather;                           /* APKLAYER_FRAMEGEN_ENGINE=feather: the cheap motion engine (sharpen_feather.c), in flow's place */
     struct sflow *flow; int flow_tried;           /* the motion pass of frame generation (sharpen_flow.c); NULL: blends without motion */
     int fg_window_only;                           /* the hybrid's small objects (sharpen_obj.c) not searched for, new windows still shown whole: for a full GPU; taken per pair */
     int fg_untimed;                               /* framegen_set_timed(0): this picture goes without timer queries */

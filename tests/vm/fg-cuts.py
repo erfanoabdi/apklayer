@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fg-cuts.py <sharpen-test>: frame generation over a cut. Pairs of blotched pictures that do not belong together (another scene, a picture gone white or black, a dialogue over a
 third of it) must come out as the newer frame, whole; a camera turn (150 of 1280 pixels) and a brightness step must not. With ZeroFG and our motion pass (the
-default on a dedicated GPU), ZeroFG alone and our motion pass alone; an engine that does not run here falls back to our motion pass. SHARPEN_MODIFIER as in shimmer.py."""
+default on a dedicated GPU), ZeroFG alone, our motion pass alone and Feather; an engine that does not run here falls back to our motion pass. SHARPEN_MODIFIER as in shimmer.py."""
 import os, subprocess, sys, tempfile
 import numpy as np
 from PIL import Image
@@ -24,7 +24,7 @@ menu[200:230, 340:900] = menu[300:320, 340:940] = 230
 cases = [('another scene', a[:, :W], b[:, :W], True), ('to white', a[:, :W], np.full((H, W, 3), 255), True), ('from black', np.zeros((H, W, 3)), a[:, :W], True),
          ('a dialogue opens', a[:, :W], menu, True), ('a camera turn', a[:, :W], a[:, 150:150 + W], False), ('a brightness step', a[:, :W], a[:, 4:4 + W] * 0.7, False)]
 bad = 0
-for name, env in (('default', {}), ('ZeroFG alone', {'APKLAYER_FRAMEGEN_HYBRID': '0'}), ('our motion pass', {'APKLAYER_FRAMEGEN_ENGINE': 'apklayer'})):
+for name, env in (('default', {}), ('ZeroFG alone', {'APKLAYER_FRAMEGEN_HYBRID': '0'}), ('our motion pass', {'APKLAYER_FRAMEGEN_ENGINE': 'apklayer'}), ('Feather', {'APKLAYER_FRAMEGEN_ENGINE': 'feather'})):
     for what, x, y, cut in cases:
         with tempfile.TemporaryDirectory(prefix='apklayer-cuts-') as tmp:
             ri, ro = tmp + '/in.raw', tmp + '/out.raw'

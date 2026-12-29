@@ -111,6 +111,7 @@ static const char *VS = "attribute vec2 p; varying vec2 uv; void main() { uv = p
 
 #include "sharpen_cas.h"
 #include "sharpen_fast.h"
+#include "sharpen_feather_up.h"
 
 static GLuint compile(GLenum type, const char *src)
 {
@@ -342,9 +343,12 @@ int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, con
             continue;
         }
         s->destroy_image(s->dpy, probe);
-        s->fast_prog = program(FS_FAST);  /* 0 if it does not build: an upscale fails, the window is shown unfiltered */
+        const char *up = getenv("APKLAYER_SHARPEN_UP");
+        int feather = up && !strcmp(up, "feather");  /* Feather's upscaler in SGSR 1's place (sharpen_feather_up.h) */
+        if (feather) fprintf(stderr, "[sharpen] Feather's upscaler (a prototype) in SGSR 1's place\n");
+        s->fast_prog = program(feather ? FS_FEATHER_UP : FS_FAST);  /* 0 if it does not build: an upscale fails, the window is shown unfiltered */
         { const char *v = (const char *)glGetString(GL_VERSION), *g = getenv("APKLAYER_SHARPEN_GATHER"); int ma = 0, mi = 0;  /* APKLAYER_SHARPEN_GATHER=0: FS_FAST only (a test knob) */
-          if (v && sscanf(v, "OpenGL ES %d.%d", &ma, &mi) == 2 && ma * 10 + mi >= 31 && !(g && !strcmp(g, "0"))) s->fast31_prog = program_vs(VS_FAST31, FS_FAST31);
+          if (v && sscanf(v, "OpenGL ES %d.%d", &ma, &mi) == 2 && ma * 10 + mi >= 31 && !(g && !strcmp(g, "0"))) s->fast31_prog = program_vs(VS_FAST31, feather ? FS_FEATHER_UP31 : FS_FAST31);
           s->discard = ma >= 3 ? (void *)eglGetProcAddress("glInvalidateFramebuffer") : strstr((const char *)glGetString(GL_EXTENSIONS), "GL_EXT_discard_framebuffer") ? (void *)eglGetProcAddress("glDiscardFramebufferEXT") : NULL; }
         s->down_prog = program(FS_DOWN);  /* 0 if it does not build: a larger source is shown unfiltered */
         if (s->plain) goto made;
@@ -356,7 +360,7 @@ int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, con
 #ifdef HAVE_SHARPEN_ZFG
         s->zcas_prog = program(FS_ZCAS);  /* 0 if it does not build: ZeroFG's picture goes into the slot unsharpened */
 #endif
-        s->fast2d_prog = program_2d(FS_FAST);  /* the same on frame generation's picture at the game's size (sharpen_fg.c) */
+        s->fast2d_prog = program_2d(feather ? FS_FEATHER_UP : FS_FAST);  /* the same on frame generation's picture at the game's size (sharpen_fg.c) */
         s->mix_prog = program(FS_MIX);  /* framegen's blends; 0 if one does not build, framegen_impl just declines then */
         s->mix2d_prog = program(FS_MIX2D);
         s->tmpl_nn = s->tmp_off ? NULL : tmpl_create(program);
@@ -1150,6 +1154,7 @@ void sharpen_close(struct sharpen *s)
     }
     free(s->smaa);
     free(s->flow);  /* its GL objects went with the context */
+    free(s->feather);
     cmaa_free(s->cmaa);
     nn_free(s->nn);
     tmpl_free(s->tmpl_nn);

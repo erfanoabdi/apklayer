@@ -1,11 +1,11 @@
-"""run.py <sharpen-test> [-e default|zfg|light|full] [-s scene,..] [-g background,..] [-t 0.5] [--seed N] [-k picture dir] [-v]: generated pictures of small moving
+"""run.py <sharpen-test> [-e default|zfg|light|full|feather] [-s scene,..] [-g background,..] [-t 0.5] [--seed N] [-k picture dir] [-v]: generated pictures of small moving
 things (scenes.py: damage numbers, plates, markers, a bar, lists, posts, swords, blades, wires, shots, a dialogue, a large menu, also in fast motion, a fast turn of the camera) over real footage, against the exact picture between. Per scene
 round the objects: mae, bad (% of pixels over 24 levels), double (% of a second copy), gone (% missing); a dialogue or menu: torn (% of its smaller part); -v: also each one, and the error of the newer frame shown whole. Lower is better."""
 import sys, os, subprocess, numpy as np, argparse, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from scenes import *
 ap = argparse.ArgumentParser(); ap.add_argument('bin'); ap.add_argument('-e', default='default'); ap.add_argument('-s', default=''); ap.add_argument('-g', default=''); ap.add_argument('-k'); ap.add_argument('-v', action='store_true'); ap.add_argument('-t', type=float, default=.5); ap.add_argument('--seed', type=int, default=0); a = ap.parse_args()
-ENV = {'default': {}, 'zfg': {'APKLAYER_FRAMEGEN_HYBRID': '0'}, 'light': {'APKLAYER_FRAMEGEN_HYBRID': '1'}, 'full': {'APKLAYER_FRAMEGEN_ENGINE': 'apklayer'}}[a.e]
+ENV = {'default': {}, 'zfg': {'APKLAYER_FRAMEGEN_HYBRID': '0'}, 'light': {'APKLAYER_FRAMEGEN_HYBRID': '1'}, 'full': {'APKLAYER_FRAMEGEN_ENGINE': 'apklayer'}, 'feather': {'APKLAYER_FRAMEGEN_ENGINE': 'feather'}}[a.e]
 def run(A, n=6):
     with tempfile.TemporaryDirectory(prefix='mv-') as t:
         x = np.full((len(A), H, W, 4), 255, np.uint8); x[..., :3] = np.clip(A[..., ::-1] + .5, 0, 255).astype(np.uint8); x.tofile(t + '/i')
