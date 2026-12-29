@@ -10,7 +10,7 @@
 - Phone 22 on the screen: tapping the running F-Droid's icon brought it forward (`activate ...: raise`); a tap on a notification banner of hello.notify sent its content intent.
 
 ## 2026-12-29: the first launch after an update is much shorter
-- The JDK image step started two JVMs per module (the helper compiled each time): 259 s for the 69 modules on the Phone 22, now one JVM, 15 s, same jar sizes. An icon's launch that runs setup says so in a notification (before: only the launcher's spinner; a second tap stacked up behind the lock).
+- The JDK image step started two JVMs per module (the helper compiled each time): 259 s for the 69 modules on the Phone 22, now one JVM, 15 s, same jar sizes. The whole first launch of Settings after installing the new package: 93 s. An icon's launch that runs setup says so in a notification (before: only the launcher's spinner; a second tap stacked up behind the lock).
 
 ## 2026-12-29: JVM crash reports go to the logs
 - `-XX:ErrorFile` in the instance's logs: three reports (340 KB each) had landed in the installed-apps folder on the Phone 22. The crash itself (the startup-cache recording spare, memcpy under NativeLibraries_load while loading libandroid_runtime.so, same bad pointer each time) is open.
