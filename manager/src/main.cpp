@@ -1,6 +1,6 @@
 // apklayer-manager: the Slint UI (ui/app.slint) over the apklayer CLI (src/backend.h). The CLI runs on worker threads; results come back to the
 // UI thread with slint::invoke_from_event_loop. Usage: apklayer-manager [--instance ID] [--first-run] [--share] [FILE...] [--screenshot OUT.png [--size WxH] [--page N] [--scroll PX] [--app PKG]
-// [--dialog install|instance|prop|uninstall|car-usb] [--dark|--light] [--click LABEL | --type LABEL=TEXT]... [--wait-refresh N] [--expect LABEL]...] (the screenshot mode: presses the labelled
+// [--dialog install|instance|prop|uninstall|password] [--dark|--light] [--click LABEL | --type LABEL=TEXT | --then]... [--wait-refresh N] [--expect LABEL]...] (the screenshot mode: presses the labelled
 // elements, waits for N refreshes when asked (the actions' results), renders once, writes the PNG and exits: the tests' view and input).
 #include <algorithm>
 #include <chrono>
@@ -735,13 +735,15 @@ private:
             if (!on) { action("Turning Android Auto over USB off", {"car", "usb", "off"}); return; }
             b.set_busy(true);
             b.set_busy_text("Turning Android Auto over USB on");
-            // no pkexec (Ubuntu Touch) and sudo asking: the password comes from the manager's dialog
-            later([] { return manager::runProgram({"sh", "-c", "command -v pkexec || sudo -n true"}).status == 0; }, [this](const bool& prompts) {
+            // no pkexec (Ubuntu Touch), or no dialog for it (Sailfish OS), and sudo asking: the password comes from the manager's dialog
+            // Sailfish OS has pkexec and nothing to ask for it
+            later([] { return manager::runProgram({"sh", "-c", "! command -v devel-su && { command -v pkexec || sudo -n true; }"}).status == 0; }, [this](const bool& prompts) {
                 if (prompts) { action("Turning Android Auto over USB on", {"car", "usb", "on", "--take"}); return; }
                 auto& b = ui_->global<Backend>();
                 b.set_busy(false);
                 b.set_car_usb_serial(b.get_car_usb_serial() + 1);  // off until the password is in
-                b.set_car_usb_password_serial(b.get_car_usb_password_serial() + 1);
+                b.set_password_purpose("car-usb");
+                b.set_password_serial(b.get_password_serial() + 1);
             });
         });
         b.on_car_usb_password([this](slint::SharedString password) {
@@ -828,6 +830,7 @@ int main(int argc, char** argv) {
         else if (a == "--dialog" && more) dialog = argv[++i];
         else if (a == "--dark" || a == "--light") dark = a == "--dark";
         else if ((a == "--click" || a == "--type") && more) input.push_back(argv[++i]);
+        else if (a == "--then") input.push_back("");  // what follows waits for the next refresh (a dialog the work opens)
         else if (a == "--wait-refresh" && more) waitRefreshes = atoi(argv[++i]);
         else if (a == "--wait-preview") waitPreview = true;
         else if (a == "--expect" && more) expect.push_back(argv[++i]);
@@ -930,23 +933,35 @@ int main(int argc, char** argv) {
         if (dark >= 0 && dark != ui->get_is_dark()) ui->invoke_toggle_theme();
         m.floor = m.started;
         // scripted input: each label's control as a screen reader would press it (the last one: dialogs come after the pages)
-        for (std::string label : input) {
-            size_t eq = label.find('=');  // LABEL=TEXT types into a text field
-            std::string text = eq == std::string::npos ? "" : label.substr(eq + 1);
-            if (eq != std::string::npos) label.resize(eq);
-            std::optional<slint::testing::ElementHandle> target;  // a button's own label text matches too: the control, not its text
-            for (const auto& e : slint::testing::ElementHandle::find_by_accessible_label(ui, label))
-                if (e.accessible_role() != slint::language::AccessibleRole::Text) target = e;
-            if (!target) { fprintf(stderr, "apklayer-manager: nothing labelled %s\n", label.c_str()); slint::quit_event_loop(); return; }
-            if (eq == std::string::npos) target->invoke_accessible_default_action();
-            else target->set_accessible_value(slint::SharedString(text));
-            printf("apklayer-manager: %s %s\n", eq == std::string::npos ? "pressed" : "typed into", label.c_str());
-        }
-        if (waitPreview) { if (m.previewDone) settled(); else m.previewed = settled; }  // the file's preview, which may be shown before this timer
-        if (waitRefreshes == 0 && !waitPreview) { settled(); return; }
-        // the picture after the actions' own events (an app's start, a finished uninstall) reached the window, not after a guessed delay
-        if (waitRefreshes > 0) m.applied = [&] { if (++refreshes == waitRefreshes) settled(); };
-        slint::Timer::single_shot(std::chrono::minutes(3), [] { fputs("apklayer-manager: the refresh never came\n", stderr); slint::quit_event_loop(); });
+        static std::function<void(size_t)> press;
+        press = [&](size_t from) {
+            for (size_t i = from; i < input.size(); i++) {
+                std::string label = input[i];
+                if (label.empty()) {  // --then: the rest once the next refresh is in and its dialog shown
+                    m.applied = [&, next = i + 1] {
+                        slint::Timer::single_shot(std::chrono::seconds(1), [next] { press(next); });
+                        m.applied = nullptr;  // last: it destroys this very function
+                    };
+                    return;
+                }
+                size_t eq = label.find('=');  // LABEL=TEXT types into a text field
+                std::string text = eq == std::string::npos ? "" : label.substr(eq + 1);
+                if (eq != std::string::npos) label.resize(eq);
+                std::optional<slint::testing::ElementHandle> target;  // a button's own label text matches too: the control, not its text
+                for (const auto& e : slint::testing::ElementHandle::find_by_accessible_label(ui, label))
+                    if (e.accessible_role() != slint::language::AccessibleRole::Text) target = e;
+                if (!target) { fprintf(stderr, "apklayer-manager: nothing labelled %s\n", label.c_str()); slint::quit_event_loop(); return; }
+                if (eq == std::string::npos) target->invoke_accessible_default_action();
+                else target->set_accessible_value(slint::SharedString(text));
+                printf("apklayer-manager: %s %s\n", eq == std::string::npos ? "pressed" : "typed into", label.c_str());
+            }
+            if (waitPreview) { if (m.previewDone) settled(); else m.previewed = settled; }  // the file's preview, which may be shown before this timer
+            if (waitRefreshes == 0 && !waitPreview) { settled(); return; }
+            // the picture after the actions' own events (an app's start, a finished uninstall) reached the window, not after a guessed delay
+            if (waitRefreshes > 0) m.applied = [&] { if (++refreshes == waitRefreshes) settled(); };
+            slint::Timer::single_shot(std::chrono::minutes(3), [] { fputs("apklayer-manager: the refresh never came\n", stderr); slint::quit_event_loop(); });
+        };
+        press(0);
     });
     slint::run_event_loop();
     return status;

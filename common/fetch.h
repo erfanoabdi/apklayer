@@ -40,6 +40,10 @@ std::string unpackRuntime(const std::string& bundle, const std::string& root, co
 Result installDeb(const std::string& path);
 // a Fedora or Sailfish rpm, an Arch package: the same way (PackageKit, else pkexec with dnf or pacman)
 Result installPackage(const std::string& path);
+// where no dialog of the system's can ask (Sailfish OS; a session without a polkit agent): the person's password to devel-su or sudo
+Result installAsRoot(const std::string& path, const std::string& password);
+// an install that failed only for want of that dialog
+bool needsPassword(const Result& r);
 // a click (Ubuntu Touch): PackageKit's install-local, else `click install`
 Result installClick(const std::string& path);
 

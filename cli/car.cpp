@@ -68,6 +68,7 @@ static int carUsb(const Layout& l, const Instance& inst, const std::vector<std::
     bool pkexec = false;
     if (geteuid() == 0) argv = background;
     else if (system("sudo -n true >/dev/null 2>&1") == 0) argv = {"sudo", "-n"};
+    else if (passwordStdin && system("command -v devel-su >/dev/null 2>&1") == 0) argv = {"devel-su"};  // Sailfish OS: no sudo, no polkit dialog
     else if (passwordStdin) argv = {"sudo", "-S", "-p", ""};
     else if (isatty(0)) {
         if (system("sudo -v") != 0) die("car usb needs root (sudo)");

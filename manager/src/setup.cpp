@@ -148,22 +148,26 @@ void Setup::show(const State& s) {
     b.set_update_notes_url(slint::SharedString(notes));
 }
 
-void Setup::runUpdate(Cli cli, std::shared_ptr<State> s) {
+void Setup::runUpdate(Cli cli, std::shared_ptr<State> s, std::string password) {
     auto report = [this](const std::string& text, double p) {
         post([this, text, p] { auto& b = ui_->global<Backend>(); b.set_update_detail(slint::SharedString(text)); b.set_update_progress(static_cast<float>(p)); });
     };
     std::string e;
+    bool ask = false;
     if (s->debNewer()) {
         std::string file = downloadsDir() + "/" + baseName(s->release.deb.url), what = "Downloading apklayer " + s->release.version;
         if (s->release.deb.size > 0) what += " (" + sizeText(s->release.deb.size) + ")";
-        e = fetch(s->release.deb.url, s->release.deb.sha256, file, [&](double p, long long done) { report(what + "  " + progressText(p, done), p); });
+        // the one a try without the password left
+        if (sha256File(file) != s->release.deb.sha256)
+            e = fetch(s->release.deb.url, s->release.deb.sha256, file, [&](double p, long long done) { report(what + "  " + progressText(p, done), p); });
         if (e.empty()) {
-            report("Installing apklayer " + s->release.version + " (it asks for your password)", -1);
+            report("Installing apklayer " + s->release.version, -1);
             auto ends = [&](const std::string& x) { return file.size() > x.size() && file.compare(file.size() - x.size(), x.size(), x) == 0; };
-            Result r = ends(".click") ? installClick(file) : ends(".deb") ? installDeb(file) : installPackage(file);
-            if (r.status != 0) e = "The package was not installed: " + summary(r);
+            Result r = !password.empty() ? installAsRoot(file, password) : ends(".click") ? installClick(file) : ends(".deb") ? installDeb(file) : installPackage(file);
+            ask = r.status != 0 && password.empty() && needsPassword(r);
+            if (r.status != 0) e = ask ? "Installing needs your password" : "The package was not installed: " + summary(r);
         }
-        unlink(file.c_str());
+        if (!ask) unlink(file.c_str());
     }
     if (e.empty() && s->runtimeNewer()) {  // the CLI's `setup --update` is the one place that downloads, checks and unpacks a runtime
         std::string what = "Downloading Android runtime " + s->release.runtimeVersion;
@@ -203,12 +207,17 @@ void Setup::runUpdate(Cli cli, std::shared_ptr<State> s) {
         for (const std::string& id : alwaysOn) { Cli one = cli; one.instance = id; one.run({"instance", "autostart", id, "on"}); }
     }
     State next = probe(cli);
-    post([this, e, next] {
+    post([this, e, next, ask] {
         ui_->global<Backend>().set_updating(false);
         show(next);
         if (!e.empty()) ui_->global<Backend>().set_update_detail(slint::SharedString(sentence(e)));  // the banner keeps what failed
-        message_(e.empty() ? "Updated" : sentence(e));
+        if (!ask) message_(e.empty() ? "Updated" : sentence(e));
         refresh_();
+        if (ask) {
+            auto& b = ui_->global<Backend>();
+            b.set_password_purpose("update");
+            b.set_password_serial(b.get_password_serial() + 1);
+        }
     });
 }
 
@@ -268,6 +277,13 @@ void Setup::wire() {
         b.set_updating(true);
         b.set_update_progress(-1);
         std::thread([this, cli = cli_, s = state_] { runUpdate(cli, s); }).detach();
+    });
+    b.on_update_password([this](slint::SharedString password) {
+        if (!state_ || password.empty()) return;
+        auto& b = ui_->global<Backend>();
+        b.set_updating(true);
+        b.set_update_progress(-1);
+        std::thread([this, cli = cli_, s = state_, p = std::string(password)] { runUpdate(cli, s, p); }).detach();
     });
     b.on_open_notes([this] {
         std::string url(ui_->global<Backend>().get_update_notes_url());

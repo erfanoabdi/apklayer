@@ -143,7 +143,10 @@ export global Backend {
     in property <bool> car-usb-available;  // this computer has a USB device port: Android Auto over a cable (`apklayer car usb`, root)
     in property <bool> car-usb-on;
     in property <int> car-usb-serial;      // bumped when car-usb-on is read again: the switch takes it (a tap alone leaves it where the finger put it)
-    in property <int> car-usb-password-serial;  // no pkexec and sudo wants a password: the manager's own dialog asks
+    // no dialog of the system's to ask with: the manager's own, for "car-usb" or "update"
+    in property <string> password-purpose;
+    in property <int> password-serial;
+    callback update-password(string);
     callback set-car-usb(bool);
     callback car-usb-password(string);
     callback set-gpu(int);                 // index into gpus: `apklayer gpu set`, then the instance's stack restarts

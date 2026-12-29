@@ -34,7 +34,7 @@ private:
     void show(const State& s);
     void step(const std::string& id, const std::string& state, const std::string& detail, bool running);
     void runSetup(Cli cli, std::string google, bool fdroid);  // google: "microg", "gapps" or ""
-    void runUpdate(Cli cli, std::shared_ptr<State> s);
+    void runUpdate(Cli cli, std::shared_ptr<State> s, std::string password = "");  // password: for installAsRoot, after a try without
 
     slint::ComponentHandle<AppWindow> ui_;
     const Cli& cli_;

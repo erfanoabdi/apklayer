@@ -81,14 +81,14 @@ export component AppWindow inherits MaterialWindow {
     changed installed-serial => { installed-dialog.show(); }
     property <int> binder-serial: Backend.binder-serial;
     changed binder-serial => { binder-dialog.show(); }
-    property <int> car-usb-password-serial: Backend.car-usb-password-serial;
-    changed car-usb-password-serial => { car-usb-dialog.show(); }
+    property <int> password-serial: Backend.password-serial;
+    changed password-serial => { password-dialog.show(); }
 
     public function toggle-theme() { Palette.color-scheme = root.is-dark ? ColorScheme.light : ColorScheme.dark; }
     public function show-dialog(name: string) {
         if name == "install" { install-dialog.show(); }
         if name == "instance" { instance-dialog.show(); }
-        if name == "car-usb" { car-usb-dialog.show(); }
+        if name == "password" { password-dialog.show(); }
         if name == "prop" { root.editing = { key: "", value: "", source: "", live: "" }; root.editing-new = true; prop-dialog.show(); }
         if name == "uninstall" && Backend.has-current-app { root.ask("uninstall", Backend.current-app.package); }
     }
@@ -320,20 +320,23 @@ export component AppWindow inherits MaterialWindow {
         action-clicked => { self.close(); }
     }
 
-    car-usb-dialog := PageDialog {
+    password-dialog := PageDialog {
         x: 0; y: 0; width: root.width; height: root.height; full: !root.wide;
         icon: AppIcons.admin;
         title: "Your password";
-        default-action-text: "Turn on";
+        default-action-text: Backend.password-purpose == "update" ? "Install" : "Turn on";
         actions: ["Cancel"];
         VerticalLayout {
             spacing: MaterialStyleMetrics.spacing_12;
             MaterialText { max-width: 400px; wrap: word-wrap; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant;
-                           text: "Android Auto over USB needs an administrator. The password goes to sudo and is not kept."; }
-            car-password := TextField { changed has-focus => { Backend.text-focus(self.has-focus); } min-width: 280px; max-height: 64px; label: "Password"; accessible-label: "Password"; input-type: password; }
+                           text: (Backend.password-purpose == "update" ? "Installing the update" : "Android Auto over USB") + " needs an administrator. The password goes to sudo (on Sailfish OS devel-su: the developer mode password) and is not kept."; }
+            admin-password := TextField { changed has-focus => { Backend.text-focus(self.has-focus); } min-width: 280px; max-height: 64px; label: "Password"; accessible-label: "Password"; input-type: password; }
         }
-        default-action-clicked => { Backend.car-usb-password(car-password.text); car-password.text = ""; self.close(); }
-        action-clicked => { car-password.text = ""; self.close(); }
+        default-action-clicked => {
+            if Backend.password-purpose == "update" { Backend.update-password(admin-password.text); } else { Backend.car-usb-password(admin-password.text); }
+            admin-password.text = ""; self.close();
+        }
+        action-clicked => { admin-password.text = ""; self.close(); }
     }
 
     prop-dialog := PageDialog {

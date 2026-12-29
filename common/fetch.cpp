@@ -268,10 +268,30 @@ Result installPackage(const std::string& path) {
     const bool rpm = path.size() > 4 && path.compare(path.size() - 4, 4, ".rpm") == 0;
     if (runProgram({"sh", "-c", "command -v pkcon"}).status == 0) {
         Result r = runProgram({"pkcon", "-y", "--allow-untrusted", "install-local", path});
-        if (r.status == 0) return r;
+        // Sailfish OS has neither dnf nor pacman to fall back to: PackageKit's answer is the answer
+        if (r.status == 0 || runProgram({"sh", "-c", rpm ? "command -v dnf" : "command -v pacman"}).status != 0) return r;
     }
     if (rpm) return runProgram({"pkexec", "dnf", "install", "-y", path});
     return runProgram({"pkexec", "pacman", "-U", "--noconfirm", path});
+}
+
+bool needsPassword(const Result& r) {
+    const std::string all = r.out + r.err;
+    for (const char* sign : {"Failed to obtain authentication", "authentication agent", "controlling terminal"})
+        if (all.find(sign) != std::string::npos) return true;
+    return false;
+}
+
+Result installAsRoot(const std::string& path, const std::string& password) {
+    std::vector<std::string> argv = {"sudo", "-S", "-p", ""};
+    if (runProgram({"sh", "-c", "command -v devel-su"}).status == 0) argv = {"devel-su"};  // Sailfish OS has no sudo
+    auto ends = [&](const std::string& x) { return path.size() > x.size() && path.compare(path.size() - x.size(), x.size(), x) == 0; };
+    auto has = [](const char* program) { return runProgram({"sh", "-c", std::string("command -v ") + program}).status == 0; };
+    if (ends(".deb")) argv.insert(argv.end(), {"apt-get", "install", "-y", path});
+    else if (ends(".rpm") && has("dnf")) argv.insert(argv.end(), {"dnf", "install", "-y", path});
+    else if (ends(".rpm")) argv.insert(argv.end(), {"pkcon", "-y", "--allow-untrusted", "install-local", path});
+    else argv.insert(argv.end(), {"pacman", "-U", "--noconfirm", path});
+    return runProgram(argv, password + "\n");
 }
 
 Result installClick(const std::string& path) {
