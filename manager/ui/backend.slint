@@ -138,6 +138,12 @@ export global Backend {
     callback set-idle-stop(bool);
     callback set-autostart(string, bool);  // always-on mode (`apklayer instance autostart`): the instance starts at login and its hub never exits when idle
     callback set-binder(bool);             // kernel or not: `apklayer binder kernel|userspace`, then the instance's stack restarts
+    in property <bool> car-usb-available;  // this computer has a USB device port: Android Auto over a cable (`apklayer car usb`, root)
+    in property <bool> car-usb-on;
+    in property <int> car-usb-serial;      // bumped when car-usb-on is read again: the switch takes it (a tap alone leaves it where the finger put it)
+    in property <int> car-usb-password-serial;  // no pkexec and sudo wants a password: the manager's own dialog asks
+    callback set-car-usb(bool);
+    callback car-usb-password(string);
     callback set-gpu(int);                 // index into gpus: `apklayer gpu set`, then the instance's stack restarts
     callback set-prop(string, string);
     callback unset-prop(string);

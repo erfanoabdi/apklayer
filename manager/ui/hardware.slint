@@ -95,6 +95,29 @@ component BinderRow {
                 }
             }
         }
+        if Backend.car-usb-available : HorizontalLayout {
+            spacing: MaterialStyleMetrics.spacing_16;
+            MaterialText {
+                horizontal-stretch: 1;
+                text: "Android Auto over USB: plug this device into the car. Asks for your password; file transfer over USB stops while it is on. Needs an app that speaks Android Auto, such as AARE.";
+                style: MaterialTypography.body_medium;
+                color: MaterialPalette.on_surface_variant;
+                wrap: word-wrap;
+            }
+            VerticalLayout {
+                alignment: start;
+                car := Switch {
+                    property <int> serial: Backend.car-usb-serial;
+                    changed serial => { self.checked = Backend.car-usb-on; }
+                    init => { self.checked = Backend.car-usb-on; }
+                    width: MaterialStyleMetrics.size_52;
+                    height: MaterialStyleMetrics.size_32;
+                    enabled: !Backend.busy;
+                    accessible-label: "Android Auto over USB";
+                    checked-state-changed(on) => { Backend.set-car-usb(on); }
+                }
+            }
+        }
         if Backend.binder-kernel && Backend.binder-kernel-setup != "" : MaterialText {
             text: "Its kernel binder devices are missing. An administrator makes them with:";
             style: MaterialTypography.body_small;

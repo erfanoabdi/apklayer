@@ -460,9 +460,10 @@ static void socket_make(void) {
     snprintf(a.sun_path, sizeof a.sun_path, "%s", sockpath);
     unlink(sockpath);
     listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    mode_t mask = umask(0177);  // 0600 from the start: no chmod after, which would follow a link put in the socket's place
     if (listen_fd < 0 || bind(listen_fd, (void *)&a, sizeof a) < 0 || listen(listen_fd, 4) < 0) die("socket");
-    if (owner >= 0 && chown(sockpath, owner, -1) < 0) die("chown");
-    chmod(sockpath, 0600);
+    umask(mask);
+    if (owner >= 0 && lchown(sockpath, owner, -1) < 0) die("chown");
 }
 
 static void hello(int slot) {  // shortcut: the first word arrives in one read ("events\n" or "data\n"), as the hub writes it
@@ -473,6 +474,7 @@ static void hello(int slot) {  // shortcut: the first word arrives in one read (
     if (n > 0 && !strncmp(word, "events\n", 7)) {
         for (int i = 0; i < MAXC; i++) if (events[i] < 0) { events[i] = fd; if (enabled && accessory_mode) attach(); return; }
     } else if (n > 0 && !strncmp(word, "data\n", 5) && accessory_mode) { data_start(fd); return; }
+    else if (n > 0 && !strncmp(word, "quit\n", 5)) quit = 1;  // `car usb off`: the socket is its owner's alone, so no password to turn it off
     close(fd);
 }
 
@@ -487,6 +489,16 @@ int main(int argc, char **argv) {
         else usage();
     }
     if (!sockpath) usage();
+    // through pkexec (org.apklayer.car-usb.policy) the password is for this switch alone: the socket only in the caller's own runtime directory,
+    // which it cannot lead elsewhere (no further directory), and the socket the caller's
+    const char *caller = getenv("PKEXEC_UID");
+    if (caller) {
+        char dir[64];
+        int len = snprintf(dir, sizeof dir, "/run/user/%d/", atoi(caller));
+        if (strncmp(sockpath, dir, len) || strchr(sockpath + len, '/')) { fprintf(stderr, "apklayer-aoa: through pkexec the socket is one in %s\n", dir); return 2; }
+        owner = atoi(caller);
+    }
+    if (udc && strchr(udc, '/')) usage();
     if (!udc) {  // the first controller; a kernel's dummy_udc (dummy_hcd, no cable) only when it is the only one (apklayer patch: the Halium kernel lists it before the real dwc3)
         static char first[64];
         DIR *d = opendir("/sys/class/udc");

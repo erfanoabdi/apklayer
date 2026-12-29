@@ -42,23 +42,26 @@ Rows parseRows(const std::string& tsv) {
     return rows;
 }
 
-Result runProgram(const std::vector<std::string>& argv) {
+Result runProgram(const std::vector<std::string>& argv, const std::string& input) {
     Result r;
     int out[2], err[2];
     if (pipe2(out, O_CLOEXEC) != 0) return r;
     if (pipe2(err, O_CLOEXEC) != 0) { close(out[0]); close(out[1]); return r; }
+    int in[2] = {-1, -1};
+    if (!input.empty() && (pipe2(in, O_CLOEXEC) != 0 || write(in[1], input.data(), input.size()) != static_cast<ssize_t>(input.size()))) { close(out[0]); close(out[1]); close(err[0]); close(err[1]); return r; }
+    if (in[1] >= 0) close(in[1]);
     pid_t pid = fork();
     if (pid == 0) {
         dup2(out[1], 1);
         dup2(err[1], 2);
-        int devnull = open("/dev/null", O_RDONLY);
-        dup2(devnull, 0);
+        dup2(in[0] >= 0 ? in[0] : open("/dev/null", O_RDONLY), 0);
         std::vector<char*> c = cArgs(argv);
         execvp(c[0], c.data());
         _exit(127);
     }
     close(out[1]);
     close(err[1]);
+    if (in[0] >= 0) close(in[0]);
     pollfd fds[2] = {{out[0], POLLIN, 0}, {err[0], POLLIN, 0}};
     std::string* sinks[2] = {&r.out, &r.err};
     for (int open = 2; open > 0;) {

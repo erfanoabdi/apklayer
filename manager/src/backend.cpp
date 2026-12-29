@@ -40,10 +40,10 @@ std::string Cli::locate() {
     return "apklayer";
 }
 
-Result Cli::run(const std::vector<std::string>& args) const {
+Result Cli::run(const std::vector<std::string>& args, const std::string& input) const {
     std::vector<std::string> argv = {exe_, "--instance", instance};
     argv.insert(argv.end(), args.begin(), args.end());
-    return runProgram(argv);
+    return runProgram(argv, input);
 }
 
 namespace {

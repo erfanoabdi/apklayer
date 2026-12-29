@@ -18,7 +18,7 @@ public:
 
     std::string instance = "default";
     // `apklayer --instance <instance> args...` to completion
-    Result run(const std::vector<std::string>& args) const;
+    Result run(const std::vector<std::string>& args, const std::string& input = "") const;
     Rows rows(const std::vector<std::string>& args) const { return parseRows(run(args).out); }
     // the same, each output line (stdout and stderr) to onLine as it comes (the first run's `setup` progress); returns the exit status
     int runLines(const std::vector<std::string>& args, const std::function<void(const std::string&)>& onLine) const;

@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <optional>
@@ -58,10 +59,16 @@ struct Detail {
 };
 
 struct Snapshot {
-    Rows apps, instances, props, settings, status, gpus, providers, binder, config, vpn, autofillServices, credentialProviders;
+    Rows apps, instances, props, settings, status, gpus, providers, binder, config, vpn, carUsb, autofillServices, credentialProviders;
     std::optional<Detail> detail;
     std::string error;  // the first CLI call that failed: the snackbar shows it instead of leaving its page empty
 };
+
+// a USB device controller (a phone, a board), and root within reach (not from inside a Flatpak)
+bool carUsbAvailable() {
+    std::error_code e;
+    return !std::filesystem::is_empty("/sys/class/udc", e) && !e && access("/.flatpak-info", F_OK) != 0;
+}
 
 // the rows of one CLI call; its failure into error (the first one kept)
 Rows rows(const Cli& cli, const std::vector<std::string>& args, std::string& error) {
@@ -91,6 +98,7 @@ Snapshot load(const Cli& cli, const std::string& current) {
     s.binder = rows(cli, {"binder"}, s.error);
     s.vpn = rows(cli, {"vpn", "status"}, s.error);  // one VPN row, or "no VPN"
     s.config = rows(cli, {"config", "list"}, s.error);
+    if (carUsbAvailable()) s.carUsb = rows(cli, {"car", "usb", "status"}, s.error);  // car-usb <on|off>
     s.autofillServices = rows(cli, {"services", "autofill"}, s.error);
     s.credentialProviders = rows(cli, {"services", "credential"}, s.error);
     if (!current.empty()) s.detail = loadDetail(cli, current);
@@ -245,6 +253,9 @@ public:
             if (field(r, 0) == "kernel" && field(r, 1) == "missing") setup = field(r, 2);
         }
         b.set_binder_kernel(kernel);
+        b.set_car_usb_available(carUsbAvailable());
+        b.set_car_usb_on(!s.carUsb.empty() && field(s.carUsb[0], 1) == "on");
+        b.set_car_usb_serial(b.get_car_usb_serial() + 1);
         b.set_binder_kernel_setup(slint::SharedString(setup));
         if (hardware_) hardware_->show(s.providers);
         if (addons_) addons_->show(s.apps);
@@ -717,6 +728,28 @@ private:
             // as the GPU: from the stack's next start, so stop it (the next app launch starts it on the new binder)
             later([cli = cli_, kernel] { Result r = cli.run({"binder", kernel ? "kernel" : "userspace"}); if (r.status == 0) cli.run({"stop"}); return r; },
                   [this](const Result& r) { ui_->global<Backend>().set_busy(false); message(summary(r)); refresh(); });
+        });
+        // --take: a phone's port is held by its own USB gadget (file transfer, adb), which is borrowed and given back
+        b.on_set_car_usb([this](bool on) {
+            auto& b = ui_->global<Backend>();
+            if (!on) { action("Turning Android Auto over USB off", {"car", "usb", "off"}); return; }
+            b.set_busy(true);
+            b.set_busy_text("Turning Android Auto over USB on");
+            // no pkexec (Ubuntu Touch) and sudo asking: the password comes from the manager's dialog
+            later([] { return manager::runProgram({"sh", "-c", "command -v pkexec || sudo -n true"}).status == 0; }, [this](const bool& prompts) {
+                if (prompts) { action("Turning Android Auto over USB on", {"car", "usb", "on", "--take"}); return; }
+                auto& b = ui_->global<Backend>();
+                b.set_busy(false);
+                b.set_car_usb_serial(b.get_car_usb_serial() + 1);  // off until the password is in
+                b.set_car_usb_password_serial(b.get_car_usb_password_serial() + 1);
+            });
+        });
+        b.on_car_usb_password([this](slint::SharedString password) {
+            auto& b = ui_->global<Backend>();
+            b.set_busy(true);
+            b.set_busy_text("Turning Android Auto over USB on");
+            later([cli = cli_, input = std::string(password) + "\n"] { return cli.run({"car", "usb", "on", "--take", "--password-stdin"}, input); },
+                  [this](const Result& r) { ui_->global<Backend>().set_busy(false); message(r.status == 0 ? "Android Auto over USB is on" : summary(r)); refresh(); });
         });
         b.on_set_prop([this](slint::SharedString k, slint::SharedString v) { action("Saving", {"prop", "set", std::string(k), std::string(v)}); });
         b.on_unset_prop([this](slint::SharedString k) { action("Saving", {"prop", "unset", std::string(k)}); });

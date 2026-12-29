@@ -81,6 +81,8 @@ export component AppWindow inherits MaterialWindow {
     changed installed-serial => { installed-dialog.show(); }
     property <int> binder-serial: Backend.binder-serial;
     changed binder-serial => { binder-dialog.show(); }
+    property <int> car-usb-password-serial: Backend.car-usb-password-serial;
+    changed car-usb-password-serial => { car-usb-dialog.show(); }
 
     public function toggle-theme() { Palette.color-scheme = root.is-dark ? ColorScheme.light : ColorScheme.dark; }
     public function show-dialog(name: string) {
@@ -315,6 +317,22 @@ export component AppWindow inherits MaterialWindow {
         }
         default-action-clicked => { Backend.setup-binder(Backend.binder-instance); self.close(); }
         action-clicked => { self.close(); }
+    }
+
+    car-usb-dialog := PageDialog {
+        x: 0; y: 0; width: root.width; height: root.height; full: !root.wide;
+        icon: AppIcons.admin;
+        title: "Your password";
+        default-action-text: "Turn on";
+        actions: ["Cancel"];
+        VerticalLayout {
+            spacing: MaterialStyleMetrics.spacing_12;
+            MaterialText { max-width: 400px; wrap: word-wrap; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant;
+                           text: "Android Auto over USB needs an administrator. The password goes to sudo and is not kept."; }
+            car-password := TextField { changed has-focus => { Backend.text-focus(self.has-focus); } min-width: 280px; max-height: 64px; label: "Password"; accessible-label: "Password"; input-type: password; }
+        }
+        default-action-clicked => { Backend.car-usb-password(car-password.text); car-password.text = ""; self.close(); }
+        action-clicked => { car-password.text = ""; self.close(); }
     }
 
     prop-dialog := PageDialog {

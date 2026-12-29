@@ -18,7 +18,7 @@ using Rows = std::vector<std::vector<std::string>>;
 Rows parseRows(const std::string& tsv);
 
 // Any program with arguments to completion (the portal's file chooser, pkexec for the binder setup)
-Result runProgram(const std::vector<std::string>& argv);
+Result runProgram(const std::vector<std::string>& argv, const std::string& input = "");  // input: its stdin (a pipe buffer at most)
 // exit status of a child (128+signal when killed), -1 on failure; argv as the NULL-terminated pointers execvp wants
 int exitStatus(pid_t pid);
 std::vector<char*> cArgs(const std::vector<std::string>& argv);

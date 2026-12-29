@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Android Auto over a USB cable (docs/ANDROID-AUTO.md "Wired"): `apklayer car usb on` from the manager's switch. The daemon makes this computer's
+     USB device port an Android accessory and relays it to the caller's socket, nothing else. -->
+<policyconfig>
+  <vendor>apklayer</vendor>
+  <action id="org.apklayer.car-usb">
+    <description>Use the USB port for Android Auto</description>
+    <message>Authentication is required to use this device's USB port for Android Auto. File transfer over USB stops while it is on.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@HELPER@</annotate>
+  </action>
+</policyconfig>
