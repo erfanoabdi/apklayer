@@ -61,6 +61,12 @@ int systemctl(std::vector<std::string> args) {
 
 bool autostartOn(const Instance& inst) { return exists(join(inst.stateDir, "autostart")); }
 
+void stopAutostartUnit(const Instance& inst) {
+    // returns once the unit is down, its ExecStopPost stop included: that one, still running, ended the stack of the launch that followed
+    // `apklayer stop` (an app with no window, Phone 22). Not from inside the unit: it would wait for itself
+    if (autostartOn(inst) && currentUnit() != unitName(inst.id)) systemctl({"stop", unitName(inst.id)});
+}
+
 bool startAutostartUnit(const Instance& inst) {
     if (!autostartOn(inst)) return false;
     int lock = open(join(inst.stateDir, "hub.lock").c_str(), O_RDWR | O_CLOEXEC);

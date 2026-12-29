@@ -6,13 +6,15 @@
 - Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
 - The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
 
+## 2026-12-29: `apklayer stop` waits for the always-on unit
+- The unit's ExecStopPost stop ran on after `apklayer stop` returned and tore down the next launch's stack: the window process aborted at /dev/binder and the app had no window (Phone 22: the 5th cold start, twice; 10 of 10 had a window when the unit was stopped first).
+
 ## 2026-12-29: Android Auto on the X23 (cable) and the Quintus (Bluetooth)
 - X23: wired Android Auto works over a real cable; `apklayer-aoa` now gives the borrowed gadget back with its interfaces in their old order.
 - Quintus: the wireless handover works on real radios (Wi-Fi join in test mode) once `rfcomm` is loaded and `media` = apklayer. Details: docs/ANDROID-AUTO.md "Phone runs".
 
 ## 2026-12-29: Sailfish 5.2 rotation fixed; checks on the Phone 22's screen
 - No window turned on Sailfish 5.2: it offers xdg_wm_base, and Lipstick's turns were followed only on wl_shell. Now followed there by turning the content (builds 52430510837 and 52434577943 were wrong: under the cutout, then half a screen). Checked on the screen: landscape, a tap in it, back to portrait, 3 cycles.
-- A cold start could leave an app with no window: `run` read the binder choice before the stack was up, and the window process aborted at /dev/binder.
 - Checked on the screen: launcher icons, manager, F-Droid (app list, search), Files, the notification permission prompt.
 
 ## 2026-12-29: Phone 22 reflashed with /home on userdata; apklayer installed

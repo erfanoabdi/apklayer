@@ -281,7 +281,7 @@ int main(int argc, char** argv) {
     if (cmd == "screenshot" && n == 3) return screenshot(layout, inst, args[1], args[2]);
     if (cmd == "adb") return adbCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "ui") return uiCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
-    if (cmd == "stop") { stopStack(layout, inst); return 0; }
+    if (cmd == "stop") { stopAutostartUnit(inst); stopStack(layout, inst); return 0; }
     if (cmd == "stack-daemon") return runStackDaemon(layout, inst);
     // test harness: the services plus one tool in the foreground (ends with the tool); exec: one library under the environment
     if (cmd == "stack" && n >= 2) return runStackDaemon(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
