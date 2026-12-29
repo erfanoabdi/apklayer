@@ -6,6 +6,10 @@
 - Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
 - The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
 
+## 2026-12-29: Phone 22 reflashed with /home on userdata; apklayer installed
+- A live move of /home (format userdata, copy home.img, bind it in the unlock step) left the unlock failing ("encryption failed"; cause not found). Reflashed with the image change in docs/HALIUM.md: /home 98 GB, / 5 GB free.
+- apklayer 0.5.29 (run 52402913082) installed; `setup --fdroid` passes; Android's Settings shows 98.71 GB free.
+
 ## 2026-12-28: Phone 22 repaired
 - After the full partition: a `fsfreeze` aborted /home's journal (read-only). Repaired with the user session stopped and /home unmounted: e2fsck, then the image's free blocks punched out of /userdata/home.img (5039 -> 1282 MB; / from 152 MB to 3.4 GB free). The phone restarted around then (cause not known; the repair's log was in /tmp). /home clean and writable after; apklayer and the packages it pulled in removed.
 - The same punch is what would let apklayer live on such a system: `fstrim` does nothing there (the loop device has no discard).
