@@ -6,6 +6,10 @@
 - Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
 - The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
 
+## 2026-12-29: Sailfish 5.2 rotation fixed; checks on the Phone 22's screen
+- No window turned on Sailfish 5.2: it offers xdg_wm_base, and Lipstick's turns were followed only on wl_shell. Now followed there by turning the content (builds 52430510837 and 52434577943 were wrong: under the cutout, then half a screen). Checked on the screen: landscape, a tap in it, back to portrait, 3 cycles.
+- Checked on the screen: launcher icons, manager, F-Droid (app list, search), Files, the notification permission prompt.
+
 ## 2026-12-29: Phone 22 reflashed with /home on userdata; apklayer installed
 - A live move of /home (format userdata, copy home.img, bind it in the unlock step) left the unlock failing ("encryption failed"; cause not found). Reflashed with the image change in docs/HALIUM.md: /home 98 GB, / 5 GB free.
 - apklayer 0.5.29 (run 52402913082) installed; `setup --fdroid` passes; Android's Settings shows 98.71 GB free.

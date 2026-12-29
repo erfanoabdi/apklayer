@@ -18,7 +18,9 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - First response to a touch is about 60-85 ms (UBports 31 ms): every frame is GPU-composed (the composer cannot copy device gralloc buffers).
 
 ## Bugs
-- Sailfish 5.2 (Phone 22): manager, launcher icons, the Lipstick screen, rotation, notifications untested.
+- Sailfish 5.2 (Phone 22): notifications untested.
+- Sailfish 5.2: a cold start of Files can leave the app running with no window (1 of 5); relaunching does not help.
+- Sailfish 5.2: launching an app that already runs may not bring its window forward (no xdg-activation).
 
 - Sailfish: on a small system partition the packages alone can fill it; only the runtime's room check counts the space behind /home (not run on a phone).
 - Sailfish 5.2 (Phone 22): the phone rebooted while Android's Files was starting; cause unknown.
