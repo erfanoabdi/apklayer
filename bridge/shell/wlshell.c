@@ -68,7 +68,9 @@ void wlshell_destroy(struct window *w)
  * the window's buffer turned back, so the buffer is in the panel's own (portrait) frame: the app's landscape content goes into it turned, as
  * on Lomiri (geometry.c want_turn, the display's ROTATION_90/270); the window stays the output's size. Lipstick tells the output's orientation
  * (wl_output transform 3 or 1: the sensor, or the user's lock). The window follows the output; a fixed activity (lock: 1 landscape, 2
- * portrait) turns it to its own shape: a landscape-locked app on a portrait phone is shown turned, not letterboxed. */
+ * portrait) turns it to its own shape: a landscape-locked app on a portrait phone is shown turned, not letterboxed.
+ * On xdg_wm_base (Sailfish 5.2) only the content is turned, as on Lomiri: a buffer transform there made Lipstick resize the window
+ * (half the screen black, Phone 22); its own bars and keyboard stay as they are. */
 static int want_tf(const struct window *w)
 {
     int tf = output_tf == 2 ? 0 : output_tf;  /* upside down: shown upright (no turn of 180) */
@@ -82,7 +84,7 @@ void wlshell_orient(struct window *w)
     int tf = want_tf(w);
     if (tf == w->tf || !w->configured) return;
     w->tf = tf;
-    wl_surface_set_buffer_transform(w->surface, tf);  /* applies with the commit of the next frame */
+    if (w->shell_surface) wl_surface_set_buffer_transform(w->surface, tf);  /* applies with the commit of the next frame */
     fprintf(stderr, "[shell] %s: turned, content orientation transform %d\n", w->title, tf);
     window_layout(w);
     wl_surface_commit(w->surface);
@@ -93,7 +95,7 @@ void wlshell_first_turn(struct window *w)
 {
     w->tf = want_tf(w);
     if (!w->tf) return;
-    wl_surface_set_buffer_transform(w->surface, w->tf);
+    if (w->shell_surface) wl_surface_set_buffer_transform(w->surface, w->tf);
     fprintf(stderr, "[shell] %s: turned, content orientation transform %d\n", w->title, w->tf);
 }
 
