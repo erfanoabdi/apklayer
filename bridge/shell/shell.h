@@ -293,7 +293,8 @@ extern struct wp_cursor_shape_manager_v1 *cursor_mgr;
 extern struct wl_shm *shm;
 extern struct zwp_linux_dmabuf_v1 *dmabuf_mgr;  /* dmabuf.c */
 extern struct xdg_wm_base *wm_base;
-extern struct wl_shell *wl_shell_global;  /* wlshell.c: what Lipstick is driven with */
+extern struct wl_shell *wl_shell_global;  /* wlshell.c: Lipstick up to Sailfish 5.0 has only it */
+#define LIPSTICK (wl_shell_global && qt_surface_ext)  /* with xdg_wm_base too (Sailfish 5.2): its screen turns are followed either way */
 extern struct qt_surface_extension *qt_surface_ext;  /* wlshell.c */
 extern struct wl_seat *seat;
 extern struct wp_viewporter *viewporter;                     /* registry.c */
@@ -457,6 +458,7 @@ void window_dmabuf_release(struct window *w, int buf);  /* dmabuf.c: DMABUF_RELE
 void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int nfds);  /* dmabuf.c */
 void wlshell_create(struct window *w, const char *label, const char *app_id);  /* wlshell.c */
 void wlshell_first_configure(struct window *w);
+void wlshell_first_turn(struct window *w);  /* the turn a new window starts with */
 void wlshell_orient(struct window *w);  /* turn to the output's orientation or the app's lock */
 void wlshell_lower(struct window *w);
 void wlshell_raise(struct window *w);

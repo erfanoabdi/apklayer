@@ -74,8 +74,6 @@ int main(int argc, char **argv)
     if (query_display) return print_display_info();
     decor_setup(compositor, subcompositor, shm, viewporter);
     navbar_setup(compositor, subcompositor, shm, viewporter);
-    /* Lipstick (Sailfish 5.2 adds xdg_wm_base): its screen turns follow the window only through the wl_shell route (wlshell.c) */
-    if (wl_shell_global && qt_surface_ext) wm_base = NULL;
     if (!compositor || !shm || (!wm_base && !wl_shell_global)) { fprintf(stderr, "[shell] missing Wayland globals\n"); return 1; }
 
     clipboard_init();

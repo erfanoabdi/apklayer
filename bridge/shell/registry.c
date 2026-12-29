@@ -61,7 +61,7 @@ static void outputs_changed(void)
     output_mode_w = mw;
     output_mode_h = mh;
     for (int i = 0; i < MAX_WINDOWS; i++)
-        if (windows[i].client && windows[i].shell_surface) wlshell_orient(&windows[i]);
+        if (windows[i].client && LIPSTICK) wlshell_orient(&windows[i]);
     for (int i = 0; i < MAX_WINDOWS; i++)   /* style (auto), density, scale (without a per-surface preferred one) follow the outputs */
         if (windows[i].client && !windows[i].parked) window_display_changed(&windows[i]);
     display_refresh_changed();

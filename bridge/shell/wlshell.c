@@ -89,14 +89,18 @@ void wlshell_orient(struct window *w)
     window_send_configure(w);
 }
 
+void wlshell_first_turn(struct window *w)
+{
+    w->tf = want_tf(w);
+    if (!w->tf) return;
+    wl_surface_set_buffer_transform(w->surface, w->tf);
+    fprintf(stderr, "[shell] %s: turned, content orientation transform %d\n", w->title, w->tf);
+}
+
 /* The configure an xdg compositor would send first: maximized to the output, then activated (Lipstick tells a client nothing of focus). */
 void wlshell_first_configure(struct window *w)
 {
-    w->tf = want_tf(w);
-    if (w->tf) {
-        wl_surface_set_buffer_transform(w->surface, w->tf);
-        fprintf(stderr, "[shell] %s: turned, content orientation transform %d\n", w->title, w->tf);
-    }
+    wlshell_first_turn(w);
     window_inject_maximize(w, 1, output_mode_w, output_mode_h);
     window_inject_configure(w, 0, 0, 1);
 }
