@@ -49,6 +49,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Video with ANGLE on NVIDIA: fixed, to be run on arm64.
 - arm32 on x86_64: gamepads, large video.
 - Clipboard: no paste in manager on Lomiri; UT copies HTML/images as text.
+- `car usb` on the Volla Quintus (Droidian): the phone hard reset once while turning it on and off; cause unknown.
 - Android Auto: usb-moded handover, the wireless Wi-Fi join of a car's access point (not run).
 - Droidian (Quintus): the RFCOMM kernel module is not loaded and cannot autoload, so Bluetooth serial profiles fail (wireless Android Auto).
 - Droidian (Quintus): with `media` = device the hardware encoder gives no input surface (Android Auto has no video).

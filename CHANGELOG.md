@@ -11,6 +11,8 @@
 - A runtime older than the package's (the package updated outside the manager) is announced once.
 - Download bars show the percentage and the size.
 - Where nothing of the system's asks for a password (Sailfish OS; no polkit agent), the manager asks itself and gives it to devel-su or sudo, for updates and the car USB switch.
+- Checked with dry-run packages 0.5.30 -> 0.5.31 through the manager's Update button: Ubuntu Touch, Droidian, Sailfish OS. The PC (noble amd64): first setup, F-Droid and the manager from the unpacked deb.
+- Car USB on/off: Ubuntu Touch and Sailfish OS fine. On the Volla Quintus (Droidian) the phone hard reset during the test (the host saw its MediaTek preloader); not repeated.
 
 ## 2026-12-29: a switch for Android Auto over USB
 - Manager, Hardware page, on a device with a USB device port: turns `car usb` on with a password prompt (polkit, else the manager's dialog for sudo) and off without one. `car usb on` from a terminal also works without `sudo` set up beforehand.
