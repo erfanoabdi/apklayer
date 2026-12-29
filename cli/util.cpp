@@ -32,15 +32,19 @@ namespace apklayer {
 
 bool dieNotifies;
 
+void notifyDesktop(const std::string& title, const std::string& message) {
+    Spawn s;
+    s.argv = {"gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method",
+              "org.freedesktop.Notifications.Notify", "apklayer", "0", "apklayer", title, message, "[]", "{}", "10000"};
+    s.env = currentEnv();
+    runAndWait(s);
+}
+
 void die(const std::string& message, int code) {
     std::cerr << "apklayer: " << message << std::endl;
     if (dieNotifies) {
         dieNotifies = false;
-        Spawn s;
-        s.argv = {"gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method",
-                  "org.freedesktop.Notifications.Notify", "apklayer", "0", "apklayer", "The app could not be opened", message, "[]", "{}", "10000"};
-        s.env = currentEnv();
-        runAndWait(s);
+        notifyDesktop("The app could not be opened", message);
     }
     std::exit(code);
 }

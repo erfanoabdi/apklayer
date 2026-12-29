@@ -117,6 +117,8 @@ bool Layout::setUpBundle(bool fatal) const {
         fprintf(stderr, "apklayer: %s\n", why.c_str());
         return false;
     }
+    // an icon's launch after an update waits on this with nothing but the launcher's spinner
+    if (fatal && !isatty(2)) notifyDesktop("Updating the Android runtime", "Apps open when this is done, in a few minutes.");
     Spawn setup;
     setup.argv = {"sh", join(root, "tools/setup-runtime.sh"), native, join(build, "native")};
     setup.env = currentEnv();

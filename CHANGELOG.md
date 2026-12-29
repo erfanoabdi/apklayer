@@ -6,6 +6,9 @@
 - Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
 - The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
 
+## 2026-12-29: the first launch after an update is much shorter
+- The JDK image step started two JVMs per module (the helper compiled each time): 259 s for the 69 modules on the Phone 22, now one JVM, 15 s, same jar sizes. An icon's launch that runs setup says so in a notification (before: only the launcher's spinner; a second tap stacked up behind the lock).
+
 ## 2026-12-29: JVM crash reports go to the logs
 - `-XX:ErrorFile` in the instance's logs: three reports (340 KB each) had landed in the installed-apps folder on the Phone 22. The crash itself (the startup-cache recording spare, memcpy under NativeLibraries_load while loading libandroid_runtime.so, same bad pointer each time) is open.
 

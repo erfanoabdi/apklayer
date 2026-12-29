@@ -11,6 +11,7 @@ namespace apklayer {
 using Env = std::map<std::string, std::string>;
 
 [[noreturn]] void die(const std::string& message, int code = 1);
+void notifyDesktop(const std::string& title, const std::string& message);
 extern bool dieNotifies;  // no terminal to read die()'s line (an .apk opened from the desktop): it is a notification too
 
 std::string join(const std::string& dir, const std::string& name);
