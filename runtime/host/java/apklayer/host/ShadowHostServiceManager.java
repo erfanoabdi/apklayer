@@ -99,7 +99,11 @@ public class ShadowHostServiceManager extends ShadowServiceManager {
             // answers its configuration: null means "not attached", and an IME's initializeInternal throws on it
             if (android.content.Context.WINDOW_SERVICE.equals(name) && method.getName().startsWith("attachWindowContextTo")) {
                 int display = method.getName().endsWith("ToDisplayArea") ? (Integer) args[3] : method.getName().endsWith("ToDisplayContent") ? (Integer) args[2] : android.view.Display.DEFAULT_DISPLAY;  // the display asked for
-                return new android.window.WindowContextInfo(new android.content.res.Configuration(org.robolectric.RuntimeEnvironment.getApplication().getResources().getConfiguration()), display);
+                android.content.Context context = org.robolectric.RuntimeEnvironment.getApplication();
+                // another display's configuration is its own: a Presentation on a car's 160 dpi display was laid out at the phone's density
+                android.view.Display other = display == android.view.Display.DEFAULT_DISPLAY ? null : context.getSystemService(android.hardware.display.DisplayManager.class).getDisplay(display);
+                if (other != null) context = context.createDisplayContext(other);
+                return new android.window.WindowContextInfo(new android.content.res.Configuration(context.getResources().getConfiguration()), display);
             }
             // a window context's WindowMetrics: the insets of the app's windows (bars, IME), not an empty state
             if (android.content.Context.WINDOW_SERVICE.equals(name) && method.getName().equals("getWindowInsets") && args.length == 3 && args[2] instanceof android.view.InsetsState state) {

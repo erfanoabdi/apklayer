@@ -38,6 +38,11 @@ public class Main extends Activity {
         VirtualDisplay vd = dm.createVirtualDisplay("vdtest", W, H, 160, reader.getSurface(),
             DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY);
         System.out.println("[vdisplay] display " + vd.getDisplay().getDisplayId() + " " + vd.getDisplay().getWidth() + "x" + vd.getDisplay().getHeight());
+        android.util.DisplayMetrics m = new android.util.DisplayMetrics();
+        vd.getDisplay().getRealMetrics(m);
+        Context dc = createDisplayContext(vd.getDisplay());
+        System.out.println("[vdisplay] display metrics " + m.densityDpi + " " + m.widthPixels + "x" + m.heightPixels + ", display context " + dc.getResources().getDisplayMetrics().densityDpi
+            + " " + dc.getResources().getConfiguration().screenWidthDp + "dp");
         runOnUiThread(() -> {
             Presentation p = new Presentation(this, vd.getDisplay());
             FrameLayout root = new FrameLayout(p.getContext());
@@ -49,6 +54,8 @@ public class Main extends Activity {
             root.addView(t);
             p.setContentView(root);
             p.show();
+            int dpi = p.getContext().getResources().getDisplayMetrics().densityDpi;  // the display's own (160), not the phone's: else a car screen drawn 2.5x
+            System.out.println("[vdisplay] " + (dpi == 160 ? "PASS" : "FAIL") + " Presentation density " + dpi + " (the app's " + getResources().getDisplayMetrics().densityDpi + ")");
             System.out.println("[vdisplay] presentation shown on display " + p.getDisplay().getDisplayId() + ", its context's " + p.getContext().getDisplay().getDisplayId() + ", window manager " + p.getContext().getSystemService(Context.WINDOW_SERVICE));
         });
         System.out.println("[vdisplay] " + (check(reader, 0x20, 0x60, 0xE0) ? "PASS" : "FAIL") + " blue Presentation frame read back");

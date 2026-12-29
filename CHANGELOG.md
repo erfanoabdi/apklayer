@@ -6,6 +6,9 @@
 - Deleted files stay allocated in /home's image (no discard through dm-crypt and the loop device): 4.8 GB of the 7.8 GB system partition held by it for 63 MB of files.
 - The phone stopped answering (Wi-Fi gone, every port refused over USB, no USB re-enumeration) during the screen unlock and Lipstick screenshot; cause unknown. Memory was short before it (2.7 GB of tmpfs, about 9 idle component JVMs right after setup, 1.5 GB swapped).
 
+## 2026-12-29: a Presentation is laid out at its own display's density
+- A window context (`Presentation`, Android Auto's car screen) got the app's configuration for any display: 400 dpi on the Quintus for a display created at 160, so everything was 2.5 times too large. `hello-vdisplay` checks the density.
+
 ## 2026-12-29: Sailfish 5.2: icon tap and banner tap checked
 - Phone 22 on the screen: tapping the running F-Droid's icon brought it forward (`activate ...: raise`); a tap on a notification banner of hello.notify sent its content intent.
 
