@@ -1,3 +1,8 @@
+## 2026-12-30: Feather measured on a Vega 8 (mp100, Mesa 26.3.2)
+- `sharpen-test`, 1280x720 CSGO footage, three alternating rounds of about a second a run, GPU idle otherwise. GPU ms a picture at 1 / 2 / 3 pictures a pair: ZeroFG alone (the default there) 2.11 / 1.54 / 1.32, Feather 1.32 / 0.91 / 0.77 (1.6x / 1.7x / 1.7x faster). At 1 a pair: our full motion pass 6.06, the hybrid 8.13.
+- Upscaler from 1280x720: to 2560x1440 SGSR 1 0.82 -> Feather 0.44 ms, to 3840x2160 1.77 -> 0.89 ms.
+- Feather's pictures there score as on the RTX (CSGO 19.21, RTX 19.27). No ring reset. Not run: an app or game, Intel, a phone.
+
 ## 2026-12-29: Feather, cheap frame generation and a cheap upscaler of our own (prototypes, off by default)
 - `APKLAYER_FRAMEGEN_ENGINE=feather` (`sharpen_feather.c`): our own small motion engine, one pass a picture, 3 reads for most pixels, no small-object repair. RTX 5060 Ti, 1280x720 footage of CSGO and Fallout 4, GPU ms a picture at 1 / 2 / 3 pictures a pair: ZeroFG alone 0.284 / 0.205 / 0.179, the default (hybrid) 1.17 / 0.70 / 0.55, Feather 0.166 / 0.098 / 0.075.
 - Footage score, six games (30 / 15 / 10 fps, lower is better): hybrid 14.14 / 22.81 / 29.06, ZeroFG alone 14.68 / 23.36 / 29.66, Feather 14.69 / 23.03 / 29.96. `fg-cuts.py` passes; `fg-hud.py feather` 0.88 % of the HUD wrong (ZeroFG 0.00, limit 1). `fgmoving` on CSGO, mean error: about ZeroFG alone's, better on lists (16.5 -> 9.5), worse on plates (16.4 -> 19.9) and a fast turn of the camera (30 -> 49).
