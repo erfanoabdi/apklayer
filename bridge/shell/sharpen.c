@@ -215,6 +215,7 @@ struct sharpen *sharpen_open(void)
     if (s) { for (int i = 0; i < MIDS; i++) s->zmid[i].fd = s->zrd[i] = -1; s->omid.fd = -1; s->zfg_hybw = -1; }
     if (s) for (int i = 0; i < BUFS; i++) { s->zin[i].fd = -1; s->zst[i].fd = -1; s->zst_id[i] = -2; }
 #endif
+    sharpen_set_feather(s, 0);  /* what the environment asks for */
     return s;
 }
 
@@ -300,6 +301,38 @@ void sh_discard(struct sharpen *s)
 /* render-sharpness (RCAS's 0..1: off 0, low 0.5, medium 0.87, high 1) as SGSR 1's EdgeSharpness 1..2: medium is the reference's default 2.0, its most */
 float sh_sgsr_sharpness(float v) { v /= 0.87f; return 1.0f + (v < 0 ? 0 : v > 1 ? 1 : v); }
 
+static void up_drop(struct sharpen *s)
+{
+    if (s->fast_prog) glDeleteProgram(s->fast_prog);
+    if (s->fast31_prog) glDeleteProgram(s->fast31_prog);
+    if (s->fast2d_prog) glDeleteProgram(s->fast2d_prog);
+    s->fast_prog = s->fast31_prog = s->fast2d_prog = 0;
+}
+
+/* the filter's programs, SGSR 1's or Feather's (render-filter feather): an app buffer as an external image, by textureGather (GLES 3.1), and frame generation's picture at
+ * the game's size (sharpen_fg.c). fast_prog 0 if it does not build: an upscale fails, the window is shown unfiltered; Feather's that does not build: SGSR 1's */
+static void up_programs(struct sharpen *s)
+{
+    s->up_feather = s->feather_want & FEATHER_UP;
+    for (int f = s->up_feather; ; f = 0) {
+        s->fast_prog = program(f ? FS_FEATHER_UP : FS_FAST);
+        s->fast31_prog = s->gather ? program_vs(VS_FAST31, f ? FS_FEATHER_UP31 : FS_FAST31) : 0;
+        s->fast2d_prog = s->plain ? 0 : program_2d(f ? FS_FEATHER_UP : FS_FAST);
+        if (!f) break;
+        if (s->fast_prog && (s->plain || s->fast2d_prog)) { fprintf(stderr, "[sharpen] upscaling: Feather\n"); break; }
+        fprintf(stderr, "[sharpen] Feather's upscaler does not build here: SGSR 1\n");
+        up_drop(s);
+    }
+}
+
+/* the programs follow sharpen_set_feather; the context is current */
+void sh_up_sync(struct sharpen *s)
+{
+    if (s->up_feather == (s->feather_want & FEATHER_UP)) return;
+    up_drop(s);
+    up_programs(s);
+}
+
 /* binds app buffer buf for SGSR 1 and returns the program that reads it: textureGather where the image can be a plain 2D texture (not a modifier the
  * driver takes as external only), else the external one */
 GLuint sh_fast_bind(struct sharpen *s, int buf)
@@ -315,7 +348,7 @@ GLuint sh_fast_bind(struct sharpen *s, int buf)
         s->image_target(GL_TEXTURE_2D, (GLeglImageOES)s->in[buf].image);
         if (glGetError() != GL_NO_ERROR) { glDeleteTextures(1, &s->in[buf].tex2d); s->in[buf].tex2d = 0; s->in[buf].no2d = 1; }
         static int said;
-        if (!said++) fprintf(stderr, "[sharpen] SGSR 1 reads the app's buffer %s\n", s->in[buf].tex2d ? "with textureGather" : "as an external image (point fetches)");
+        if (!said++) fprintf(stderr, "[sharpen] %s reads the app's buffer %s\n", s->up_feather ? "Feather" : "SGSR 1", s->in[buf].tex2d ? "with textureGather" : "as an external image (point fetches)");
     }
     if (s->fast31_prog && s->in[buf].tex2d) { glBindTexture(GL_TEXTURE_2D, s->in[buf].tex2d); return s->fast31_prog; }
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, s->in[buf].tex);
@@ -343,12 +376,9 @@ int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, con
             continue;
         }
         s->destroy_image(s->dpy, probe);
-        const char *up = getenv("APKLAYER_SHARPEN_UP");
-        int feather = up && !strcmp(up, "feather");  /* Feather's upscaler in SGSR 1's place (sharpen_feather_up.h) */
-        if (feather) fprintf(stderr, "[sharpen] Feather's upscaler (a prototype) in SGSR 1's place\n");
-        s->fast_prog = program(feather ? FS_FEATHER_UP : FS_FAST);  /* 0 if it does not build: an upscale fails, the window is shown unfiltered */
         { const char *v = (const char *)glGetString(GL_VERSION), *g = getenv("APKLAYER_SHARPEN_GATHER"); int ma = 0, mi = 0;  /* APKLAYER_SHARPEN_GATHER=0: FS_FAST only (a test knob) */
-          if (v && sscanf(v, "OpenGL ES %d.%d", &ma, &mi) == 2 && ma * 10 + mi >= 31 && !(g && !strcmp(g, "0"))) s->fast31_prog = program_vs(VS_FAST31, feather ? FS_FEATHER_UP31 : FS_FAST31);
+          s->gather = v && sscanf(v, "OpenGL ES %d.%d", &ma, &mi) == 2 && ma * 10 + mi >= 31 && !(g && !strcmp(g, "0"));
+          up_programs(s);
           s->discard = ma >= 3 ? (void *)eglGetProcAddress("glInvalidateFramebuffer") : strstr((const char *)glGetString(GL_EXTENSIONS), "GL_EXT_discard_framebuffer") ? (void *)eglGetProcAddress("glDiscardFramebufferEXT") : NULL; }
         s->down_prog = program(FS_DOWN);  /* 0 if it does not build: a larger source is shown unfiltered */
         if (s->plain) goto made;
@@ -360,7 +390,6 @@ int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, con
 #ifdef HAVE_SHARPEN_ZFG
         s->zcas_prog = program(FS_ZCAS);  /* 0 if it does not build: ZeroFG's picture goes into the slot unsharpened */
 #endif
-        s->fast2d_prog = program_2d(feather ? FS_FEATHER_UP : FS_FAST);  /* the same on frame generation's picture at the game's size (sharpen_fg.c) */
         s->mix_prog = program(FS_MIX);  /* framegen's blends; 0 if one does not build, framegen_impl just declines then */
         s->mix2d_prog = program(FS_MIX2D);
         s->tmpl_nn = s->tmp_off ? NULL : tmpl_create(program);
@@ -607,6 +636,17 @@ static void post_run(struct sharpen *s, GLuint out_fbo, int w, int h, float rati
 void sharpen_set_neural(struct sharpen *s, int on)
 {
     if (s) s->nn_want = on || s->nn_want_env;
+}
+
+static int feather_env(void)
+{
+    const char *up = getenv("APKLAYER_SHARPEN_UP"), *fg = getenv("APKLAYER_FRAMEGEN_ENGINE");
+    return (up && !strcmp(up, "feather") ? FEATHER_UP : 0) | (fg && !strcmp(fg, "feather") ? FEATHER_FG : 0);
+}
+
+void sharpen_set_feather(struct sharpen *s, int what)
+{
+    if (s) s->feather_want = what | feather_env();
 }
 
 /* the weights: $APKLAYER_NN_WEIGHTS, the installed copy, or beside the shell in a build tree */
@@ -938,6 +978,7 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
     flt_size(s, ow, oh);
     if (s->flt_slow >= 12) return -1;
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
+    sh_up_sync(s);
     int iw = s->in[buf].w, ih = s->in[buf].h;
     int shrink = iw > ow || ih > oh;  /* render scale above 100 */
     int neural = ow > iw && oh > ih && nn_available(s);

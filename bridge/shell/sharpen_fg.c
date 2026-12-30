@@ -35,6 +35,19 @@ static void fg_end(struct sharpen *s)
     else sh_gpu_end(s);
 }
 
+/* Feather (framegen-engine feather) draws the pictures: made when one first needs it. 0: not wanted, or this GPU cannot (no half-float targets): ZeroFG, as without the setting */
+static int feather_on(const struct sharpen *s) { return s->feather && (s->feather_want & FEATHER_FG); }
+static int feather_ready(struct sharpen *s)
+{
+    if (!(s->feather_want & FEATHER_FG)) return 0;
+    if (!s->feather_tried) {
+        s->feather_tried = 1;
+        s->feather = sfeather_create(sh_program_start, sh_program_start_2d, sh_program_built);
+        if (!s->feather) fprintf(stderr, "[sharpen] frame generation: Feather cannot run on this GPU\n");
+    }
+    return s->feather != NULL;
+}
+
 /* our motion pass, made when a picture first needs it (framegen_prepare's, on the helper thread: its ~35 GL
  * programs take NVIDIA's driver 2 s the first time; ZeroFG alone never uses it): NULL without */
 static struct sflow *flow_ensure(struct sharpen *s)
@@ -42,7 +55,6 @@ static struct sflow *flow_ensure(struct sharpen *s)
     if (!s->flow_tried) {  /* APKLAYER_FRAMEGEN_FLOW=0: the plain blend (a test knob) */
         const char *e = getenv("APKLAYER_FRAMEGEN_FLOW");
         s->flow_tried = 1;
-        if (sfeather_wanted() && (s->feather = sfeather_create(sh_program_start, sh_program_start_2d, sh_program_built))) return NULL;
         if (!(e && !strcmp(e, "0"))) { s->flow = sflow_create(sh_program_start, sh_program_start_2d, sh_program_built); if (!s->flow) fprintf(stderr, "[sharpen] frame generation: no motion pass (a shader did not build): plain blends\n"); }
     }
     return s->flow;
@@ -186,7 +198,7 @@ static void both_start(struct sharpen *s, int b, const struct slot *o, int src_s
     struct zfg_buf probe = slot_zbuf(o);
     int w, h;
     uint32_t fourcc = zfg_source(s, b, src_slots, &w, &h);
-    if (s->zfg_tried || probe.fd < 0) return;
+    if (feather_ready(s) || s->zfg_tried || probe.fd < 0) return;
     s->zfg_tried = 1;
     s->zfg = zfg_start(&probe, w, h, fourcc);
     if (zfg_device(s->zfg) < 0 || hybrid_weight(s) > 0) flow_ensure(s);  /* no ZeroFG: our motion pass alone */
@@ -366,7 +378,7 @@ static int fg_into(struct sharpen *s, int a, int b, float t, struct slot *o, int
     static float ag = -1;
     if (ag < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_ANTIGHOST"); ag = e && *e ? (float)atof(e) : 1.0f; ag = ag < 0 ? 0 : ag > 1 ? 1 : ag; }
 #ifdef HAVE_SHARPEN_ZFG
-    int zw = zfg_want(s, b, o, src_slots);
+    int zw = feather_ready(s) ? -1 : zfg_want(s, b, o, src_slots);
     if (zw == -5) return -1;
     int lit = s->fg_light && zw > 0 && s->zfg_hyb && s->flow;  /* framegen_set_light: the hybrid's own half of the picture, its programs and this pair's motion are there */
     s->fg_lit = lit;
@@ -381,12 +393,11 @@ static int fg_into(struct sharpen *s, int a, int b, float t, struct slot *o, int
     if (lit) sharp = sharp ? -4 : -3;
 #endif
     int mid = a != b && t > 0.0f && t < 1.0f;
-    struct sflow *flow = mid ? flow_ensure(s) : NULL;
-    if (mid && s->feather && sfeather_draw(s->feather, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ow, oh, o->fbo) == 0) {
+    if (mid && feather_ready(s) && sfeather_draw(s->feather, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ow, oh, o->fbo) == 0) {
         fg_end(s);
         return 0;
     }
-    if (flow &&
+    if (mid && flow_ensure(s) &&
         sflow_draw(s->flow, sh_rt_ensure, !src_slots, src_slots ? s->out[a].tex : s->in[a].tex, src_slots ? s->out[b].tex : s->in[b].tex, s->fg_ida, s->fg_idb, t, ag, sharp, ow, oh, o->fbo) == 0) {
         fg_end(s);
         return 0;
@@ -441,7 +452,7 @@ static int framegen_async(struct sharpen *s, int a, int b, float t, int ow, int 
 static double fg_gpu_us(struct sharpen *s)
 {
 #ifdef HAVE_SHARPEN_ZFG
-    if (s && s->zfg && !s->fg_lit && zfg_name(s->zfg)[0]) {  /* (no name yet: still being made) ZeroFG's own timestamps (its work is on its Vulkan queue); the hybrid's: plus our pass's GL time (zfg_impl) */
+    if (s && s->zfg && !feather_on(s) && !s->fg_lit && zfg_name(s->zfg)[0]) {  /* (no name yet: still being made) ZeroFG's own timestamps (its work is on its Vulkan queue); the hybrid's: plus our pass's GL time (zfg_impl) */
         double g = gt_take(&s->fg_time), z = zfg_gpu_us(s->zfg);
         return s->zfg_hyb && g > 0 && z >= 0 ? z + g : z;
     }
@@ -494,7 +505,7 @@ void framegen_set_window_only(struct sharpen *s, int on) { if (s) s->fg_window_o
 int framegen_set_light(struct sharpen *s, int on)
 {
 #ifdef HAVE_SHARPEN_ZFG
-    if (s) { s->fg_light = on; return s->zfg && s->zfg_hyb; }
+    if (s) { s->fg_light = on; return s->zfg && s->zfg_hyb && !feather_on(s); }
 #endif
     (void)s; (void)on;
     return 0;
@@ -554,10 +565,11 @@ static void gl_wait_fence(struct sharpen *s)
 static int up_impl(struct sharpen *s, int a, int b, float t, int ow, int oh, float sharp, int *slot, int *fresh)
 {
     if (!s || !s->ready || a < 0 || a >= BUFS || b < 0 || b >= BUFS || !s->in[a].image || !s->in[b].image || ow <= 0 || oh <= 0 || !s->mix_prog) return -1;
-    if (!s->fast_prog || !s->fast2d_prog) return -1;
     int gw = s->in[a].w, gh = s->in[a].h;
     if (s->in[b].w != gw || s->in[b].h != gh) return -1;
     eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
+    sh_up_sync(s);
+    if (!s->fast_prog || !s->fast2d_prog) return -1;
     int k = sh_pick_slot(s, ow, oh, fresh);
     if (k < 0) return k;
     struct slot *o = &s->out[k];

@@ -91,6 +91,10 @@ int framegen_still_async(struct sharpen *s, int a, int b, int slots, int *fence)
 double framegen_still_take(struct sharpen *s);
 /* The neural upscaler (sharpen_nn.c) instead of SGSR 1 on an upscale; SGSR 1 where it cannot run (ES 3.1 compute or the weights missing). Before sharpen_render, every frame. */
 void sharpen_set_neural(struct sharpen *s, int on);
+/* Feather, the cheap choice (render-filter feather, framegen-engine feather): its upscaler in SGSR 1's place, its motion engine in ZeroFG's. Best before sharpen_prepare, else the
+ * programs are made at the next draw. APKLAYER_SHARPEN_UP=feather and APKLAYER_FRAMEGEN_ENGINE=feather want them for every window */
+enum { FEATHER_UP = 1, FEATHER_FG = 2 };
+void sharpen_set_feather(struct sharpen *s, int what);
 /* 1: the pass gave up for this window (no output buffer at its size, or SGSR 1 over its time budget): its frames are shown as they are */
 int sharpen_gave_up(struct sharpen *s, int out_w, int out_h);
 /* The neural pass without holding the app's buffer: snapshot `snap` (0 or 1) takes a copy of app buffer `buf` (0: the GPU has made it, `buf` may go back at once; -1: the neural pass cannot
@@ -113,7 +117,7 @@ int sharpen_jobs(void);
 void sharpen_close_later(struct sharpen *s);               /* sharpen_close as a job (40 to 500 ms on NVIDIA) */
 /* An app with frame generation is being launched: an instance is prepared on the worker (gpu: the compositor's, NULL unknown; mods as sharpen_accept), with an empty
  * shader cache 2 s of the driver's compiler that a window would have waited for. One at a time; not taken for a minute, it goes. */
-void sharpen_ahead(const dev_t *gpu, const uint64_t *mods, int n, int neural);
+void sharpen_ahead(const dev_t *gpu, const uint64_t *mods, int n, int neural, int feather);
 void sharpen_main_wake(void (*fn)(void));                  /* how the worker wakes the main loop, which then calls sharpen_ahead_tick */
 int sharpen_ahead_busy(void);                              /* 1: it is being made */
 struct sharpen *sharpen_ahead_take(void);                  /* the instance (the caller's now), or NULL */

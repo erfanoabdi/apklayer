@@ -438,7 +438,7 @@ static int engine_mode(void)
     int mode = 1;  // ReallyZero unless asked: on 1080p60 game recordings (Xiph's, every other frame as the truth) it beats Zero on 5 of 6 games and costs less (CHANGELOG 2026-12-09)
     if (e && *e) {
         if (!strcmp(e, "zero") || !strcmp(e, "zerofg")) mode = 0;
-        else if (!strcmp(e, "reallyzero")) mode = 1;
+        else if (!strcmp(e, "reallyzero") || !strcmp(e, "feather")) mode = 1;  // feather: where Feather cannot run (sharpen_fg.c)
         else return -1;  // apklayer (ours), or a name we do not know
     }
     return mode;

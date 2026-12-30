@@ -161,17 +161,19 @@ export global Backend {
     in property <string> app-window-mode-setting;  // the selected app's window style override (window-mode.<package>): "" follows the instance, "mobile", "desktop"
     in property <string> app-resolution-text;  // the selected app's window pixels and the fullscreen render resolution at its scale
     in property <string> app-render-sharpness-setting;  // the selected app's sharpness (render-sharpness.<package>): "" the instance's, "off", "low", "medium", "high"
-    in property <string> app-render-filter-setting;  // the selected app's render filter (render-filter.<package>): "" the instance's, "sgsr1", "neural", "off" the compositor's plain stretch
+    in property <string> app-render-filter-setting;  // the selected app's render filter (render-filter.<package>): "" the instance's, "sgsr1", "feather", "neural", "off" the compositor's plain stretch
     in property <string> app-framegen-setting;  // the selected app's frame generation (framegen.<package>): "" the instance's, "off", else the multiplier "2" / "4" / "6"
+    in property <string> app-framegen-engine-setting;  // the selected app's frame generation engine (framegen-engine.<package>): "" the instance's, "zerofg", "feather"
     in property <string> app-render-scale-setting;  // the selected app's render scale (render-scale.<package>, percent): "" the instance's; a fullscreen game renders at that share of the window
     in-out property <float> app-render-scale-pct: 100;  // the render scale as a number for the slider
     callback preview-render-scale(int);  // the slider moves: the resolution text follows without saving
     in property <float> render-scale-min: 30;  // the slider's minimum for every filter
     in-out property <float> render-scale-pct: 100;  // the instance's render scale (`apklayer settings` render-scale, percent), for the slider
     in property <bool> app-render-own;  // the selected app's render-own.<package>: false (the default), its own graphics values are not used and not offered
-    in property <string> render-filter-setting: "off";  // render-filter: "sgsr1", "neural", "off" the compositor's plain stretch (also when nothing is stored)
+    in property <string> render-filter-setting: "off";  // render-filter: "sgsr1", "feather", "neural", "off" the compositor's plain stretch (also when nothing is stored)
     in property <string> render-sharpness-setting;  // render-sharpness: "" medium, "off", "low", "high"
     in property <string> framegen-setting: "off";  // framegen: "off", else the multiplier "2" / "4" / "6"
+    in property <string> framegen-engine-setting: "zerofg";  // framegen-engine: "zerofg" (also when nothing is stored), "feather"
     callback set-setting(string, string);  // key, value ("" unsets): applied at once in a running instance
     in property <[ConfigEntry]> config;         // the Settings page
     in property <[ConfigEntry]> app-config;     // the selected app's own (those a setting can be given per app)

@@ -1,3 +1,9 @@
+## 2026-12-30: Feather is a setting
+- `apklayer settings`: `render-filter[.<package>] feather` and `framegen-engine[.<package>] zerofg|feather`; the manager's Graphics tab and an app's Upscale tab have both. Defaults unchanged (off, SGSR 1 and ZeroFG).
+- The choice is per window: the app's flags word (bits 20 and 21) and MSG_PREPARE carry it, so the instance made ahead at the app's launch is already the right one. Where Feather cannot run (no half-float targets) ZeroFG draws.
+- RTX 5060 Ti, hidden KWin: `framegen-window.py` with four new cases (Feather x2 at 30 fps, x4 at 15 fps, at the window's own pixels, the upscaler alone): 59 to 60 pictures/s, picture, HUD, order and age pass. An empty shader cache still starts with the stand-in's SGSR 1.
+- Real apps by the settings alone, an instance of its own: UiBench's GlTextureView (the same rates as with ZeroFG) and Crossy Road's start screen (mostly still: 29.4 fps, no late picture in the first 10 s) run with Feather. Not looked at: a moving scene of a game.
+
 ## 2026-12-30: Feather measured on a Vega 8 (mp100, Mesa 26.3.2)
 - `sharpen-test`, 1280x720 CSGO footage, three alternating rounds of about a second a run, GPU idle otherwise. GPU ms a picture at 1 / 2 / 3 pictures a pair: ZeroFG alone (the default there) 2.11 / 1.54 / 1.32, Feather 1.32 / 0.91 / 0.77 (1.6x / 1.7x / 1.7x faster). At 1 a pair: our full motion pass 6.06, the hybrid 8.13.
 - Upscaler from 1280x720: to 2560x1440 SGSR 1 0.82 -> Feather 0.44 ms, to 3840x2160 1.77 -> 0.89 ms.

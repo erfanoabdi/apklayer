@@ -62,7 +62,7 @@ static void shellMessage(const std::string& path, uint32_t type, uint32_t value)
 }
 
 void shellGameMode(const std::string& path, bool on) { shellMessage(path, 22 /* MSG_GAMEMODE, bridge/shell/shell.h */, on); }
-void shellPrepare(const std::string& path, bool neural) { shellMessage(path, 23 /* MSG_PREPARE */, neural); }
+void shellPrepare(const std::string& path, uint32_t what) { shellMessage(path, 23 /* MSG_PREPARE, bridge/shell/shell.h */, what); }
 
 // The manager is the Flatpak's command, `apklayer-manager` beside the CLI otherwise.
 int gamemodeManager() {

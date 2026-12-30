@@ -48,7 +48,7 @@ struct swin {
     int p_mods;
     uint64_t p_mod[DMABUF_MODS_MAX];
     struct kept sample;             /* the first buffer, for the helper (its own dups) */
-    int p_fg, p_neural, p_ow, p_oh; /* the helper prepares frame generation too, for this window's way and size */
+    int p_fg, p_neural, p_feather, p_ow, p_oh; /* the helper prepares frame generation too, for this window's way and size */
     enum framegen_how p_how;
     float p_sh;
     int said_ok, said_fail, said_skip, ok_n, fail_n;
@@ -231,6 +231,7 @@ static void prepare(void *arg)
     if (__atomic_load_n(&sw->thread_done, __ATOMIC_ACQUIRE) == 2) { kept_close(k); swin_free(sw); return; }  /* closed while it waited for its turn */
     if (sw->p_fg && stand_knob(2, 0) > 0) usleep((unsigned)stand_knob(2, 0) * 1000);
     if (sw->p_fg) adopt(sw);
+    sharpen_set_feather(sw->s, sw->p_feather);
     sw->thread_rc = sharpen_prepare(sw->s, k->fourcc, k->w, k->h, k->n, k->fd, k->stride, k->offset, k->modifier);
     if (sw->thread_rc == 0 && sw->p_fg && __atomic_load_n(&sw->thread_done, __ATOMIC_ACQUIRE) == 0) {
         sharpen_set_neural(sw->s, sw->p_neural);
@@ -488,7 +489,7 @@ static void prepare_start(struct window *w, struct swin *sw, int buf, int ow, in
 {
     struct kept *k = &sw->kept[buf], *s = &sw->sample;
     int fits = k->w <= ow && k->h <= oh, own = !w->filter || sharpen_win_own_pixels(w, k->w, k->h, ow, oh);
-    sw->p_fg = fgwin_want(w); sw->p_neural = w->neural; sw->p_sh = sharpen_win_sharpness(w);
+    sw->p_fg = fgwin_want(w); sw->p_neural = w->neural; sw->p_feather = w->feather; sw->p_sh = sharpen_win_sharpness(w);
     sw->p_how = own ? FRAMEGEN_RAW : fits && fgwin_upscales(w) ? FRAMEGEN_UP : FRAMEGEN_SLOTS;  /* as sharpen_win_show and fgwin_frame will */
     sw->p_ow = own && fits ? k->w : ow; sw->p_oh = own && fits ? k->h : oh;
     *s = kept_dup(k);
@@ -826,6 +827,7 @@ int sharpen_win_show(struct window *w, int buf)
         sw->pending = -1;
     }
     float sh = sharpen_win_sharpness(w);
+    sharpen_set_feather(sw->s, w->feather);
     if (w->neural && worker_start(sw) == 0) {  /* the neural pass: off the main thread. The pass itself falls back to SGSR 1 where the network is unavailable. */
         sharpen_set_neural(sw->s, 1);
         if (sw->wstate != 0) {  /* a job is running: only the newest frame waits */
@@ -862,11 +864,11 @@ int sharpen_win_show(struct window *w, int buf)
 void sharpen_win_new_frame(struct window *w, int buf) { (void)w; (void)buf; }
 
 /* MSG_PREPARE: an app that uses frame generation starts; its window comes in a second or more */
-void sharpen_win_ahead(int neural)
+void sharpen_win_ahead(int what)
 {
     if (!dmabuf_mgr) return;
     wake_open();
-    sharpen_ahead(dmabuf_have_main_device ? &dmabuf_main_device : NULL, dmabuf_xrgb_mods, dmabuf_xrgb_n, neural);
+    sharpen_ahead(dmabuf_have_main_device ? &dmabuf_main_device : NULL, dmabuf_xrgb_mods, dmabuf_xrgb_n, what & 1, what >> 1 & (FEATHER_UP | FEATHER_FG));
 }
 
 void sharpen_win_forget(struct window *w, int buf)
@@ -909,7 +911,7 @@ int sharpen_win_timeout(void) { return -1; }
 int sharpen_win_fd(void) { return -1; }
 int sharpen_win_show(struct window *w, int buf) { (void)w; (void)buf; return 0; }
 void sharpen_win_new_frame(struct window *w, int buf) { (void)w; (void)buf; }
-void sharpen_win_ahead(int neural) { (void)neural; }
+void sharpen_win_ahead(int what) { (void)what; }
 void sharpen_win_forget(struct window *w, int buf) { (void)w; (void)buf; }
 void sharpen_win_destroy(struct window *w) { (void)w; }
 struct sharpen *sharpen_win_ready(struct window *w, int a, int b) { (void)w; (void)a; (void)b; return 0; }

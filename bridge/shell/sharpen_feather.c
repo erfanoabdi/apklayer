@@ -30,12 +30,6 @@ struct sfeather {
     struct { long long a, b; struct rt mf; int ok; } c[2];  /* the last two pairs */
 };
 
-int sfeather_wanted(void)
-{
-    const char *e = getenv("APKLAYER_FRAMEGEN_ENGINE");
-    return e && !strcmp(e, "feather");
-}
-
 static void rt_drop(struct rt *r)
 {
     if (r->fbo) glDeleteFramebuffers(1, &r->fbo);
@@ -75,7 +69,7 @@ struct sfeather *sfeather_create(GLuint (*prog)(const char *fs), GLuint (*prog_2
     for (int i = 0; i < P_N; i++) if (!(l->p[i] = built(l->p[i]))) ok = 0;  /* after all were started: the driver builds them side by side */
     if (!ok) { rt_drop(&l->gk); free(l); return NULL; }  /* programs stay with the context */
     for (int i = 0; i < 3; i++) l->py[i].id = -1;
-    fprintf(stderr, "[sharpen] frame generation: Feather, the cheap motion engine (a prototype)\n");
+    fprintf(stderr, "[sharpen] frame generation: Feather, the cheap motion engine\n");
     return l;
 }
 

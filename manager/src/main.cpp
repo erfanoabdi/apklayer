@@ -41,7 +41,8 @@ namespace {
 
 // a stored render-filter value as the buttons name it: "neural", "sgsr1" (also for its old name, fast, and the removed filters sharp, nis, sgsr, lanczos, anime4k, auto) or "off" (also when unset: the default)
 std::string framegenName(const std::string& v) { return v.empty() ? "off" : v == "3" || v == "max" ? "4" : v; }  // 3 and max are gone (2026-12-23): where stored they run as 4
-std::string filterName(const std::string& v) { return v.empty() ? "off" : v == "off" || v == "neural" ? v : "sgsr1"; }
+std::string filterName(const std::string& v) { return v.empty() ? "off" : v == "off" || v == "neural" || v == "feather" ? v : "sgsr1"; }
+std::string engineName(const std::string& v) { return v == "feather" ? v : "zerofg"; }  // framegen-engine: unset is ZeroFG
 
 std::string ownName(std::string (*name)(const std::string&), const std::string& v) { return v.empty() ? v : name(v); }  // an app's own value: "" follows the instance's
 
@@ -210,7 +211,7 @@ public:
         appSharp_.clear();  // render-sharpness.<package>
         for (const auto& r : s.settings) if (field(r, 0).rfind("render-sharpness.", 0) == 0) appSharp_[field(r, 0).substr(17)] = field(r, 1);
         b.set_app_render_sharpness_setting(slint::SharedString(appSharp_[current_]));
-        for (const char* key : {"render-scale", "render-filter", "render-sharpness", "framegen"}) {  // the Graphics tab: every app without a value of its own
+        for (const char* key : {"render-scale", "render-filter", "render-sharpness", "framegen", "framegen-engine"}) {  // the Graphics tab: every app without a value of its own
             std::string value;
             for (const auto& r : s.settings) if (field(r, 0) == key) value = field(r, 1);
             showGraphics(key, value);
@@ -221,6 +222,9 @@ public:
         appFramegen_.clear();  // framegen.<package>
         for (const auto& r : s.settings) if (field(r, 0).rfind("framegen.", 0) == 0) appFramegen_[field(r, 0).substr(9)] = field(r, 1);
         b.set_app_framegen_setting(slint::SharedString(ownName(framegenName, appFramegen_[current_])));
+        appEngine_.clear();  // framegen-engine.<package>
+        for (const auto& r : s.settings) if (field(r, 0).rfind("framegen-engine.", 0) == 0) appEngine_[field(r, 0).substr(16)] = field(r, 1);
+        b.set_app_framegen_engine_setting(slint::SharedString(ownName(engineName, appEngine_[current_])));
         b.set_status(info(s.status));
         auto gpus = std::make_shared<slint::VectorModel<MenuItem>>();
         gpuIds_.clear();
@@ -279,6 +283,7 @@ public:
     std::map<std::string, std::string> appScales_;  // render-scale.<package>
     std::map<std::string, std::string> appFilters_;  // render-filter.<package>
     std::map<std::string, std::string> appSharp_;    // render-sharpness.<package>
+    std::map<std::string, std::string> appEngine_;   // framegen-engine.<package> ("" the instance's, "zerofg", "feather")
     std::map<std::string, std::string> appFramegen_; // framegen.<package> ("" the instance's, "off", "2"/"4"/"6"; an old "3"/"max" is shown as "4")
     std::map<std::string, std::string> appOwn_;      // render-own.<package> ("on": the app's own values above are used)
     int globalScale_ = 100;  // the instance's render-scale
@@ -441,6 +446,7 @@ private:
         } else if (key == "render-filter") b.set_render_filter_setting(slint::SharedString(filterName(value)));
         else if (key == "render-sharpness") b.set_render_sharpness_setting(slint::SharedString(value == "medium" ? "" : value));
         else if (key == "framegen") b.set_framegen_setting(slint::SharedString(framegenName(value)));
+        else if (key == "framegen-engine") b.set_framegen_engine_setting(slint::SharedString(engineName(value)));
     }
 
     void showResolution(int preview = -1) {
@@ -647,6 +653,7 @@ private:
             b.set_app_render_filter_setting(slint::SharedString(ownName(filterName, appFilters_[current_])));
             b.set_app_render_sharpness_setting(slint::SharedString(appSharp_[current_]));
             b.set_app_framegen_setting(slint::SharedString(ownName(framegenName, appFramegen_[current_])));
+            b.set_app_framegen_engine_setting(slint::SharedString(ownName(engineName, appEngine_[current_])));
             b.set_app_render_own(appOwn_[current_] == "on");
             showDetail({});
             later([cli = cli_, p = current_] { return loadDetail(cli, p); }, [this, p = current_](const Detail& d) {
@@ -762,6 +769,7 @@ private:
             if (std::string(k).rfind("render-filter.", 0) == 0) { appFilters_[std::string(k).substr(14)] = std::string(v); ui_->global<Backend>().set_app_render_filter_setting(v); }
             if (std::string(k).rfind("render-sharpness.", 0) == 0) { appSharp_[std::string(k).substr(17)] = std::string(v); ui_->global<Backend>().set_app_render_sharpness_setting(v); }
             if (std::string(k).rfind("framegen.", 0) == 0) { appFramegen_[std::string(k).substr(9)] = std::string(v); ui_->global<Backend>().set_app_framegen_setting(v); }
+            if (std::string(k).rfind("framegen-engine.", 0) == 0) { appEngine_[std::string(k).substr(16)] = std::string(v); ui_->global<Backend>().set_app_framegen_engine_setting(v); }
             if (std::string(k).rfind("render-own.", 0) == 0) { appOwn_[std::string(k).substr(11)] = std::string(v); ui_->global<Backend>().set_app_render_own(v == "on"); }
             if (std::string(k).rfind("render-scale.", 0) == 0) { appScales_[std::string(k).substr(13)] = std::string(v); ui_->global<Backend>().set_app_render_scale_setting(v); showResolution(); }
             showGraphics(std::string(k), std::string(v));

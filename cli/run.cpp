@@ -310,7 +310,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
             }
             if (!specific.empty() || !general.empty()) ne.env["APKLAYER_WINDOW_MODE"] = nj.env["APKLAYER_WINDOW_MODE"] = specific.empty() ? general : specific;
             ne.env["APKLAYER_WINDOW_OPEN"] = nj.env["APKLAYER_WINDOW_OPEN"] = !openOwn.empty() ? openOwn : !open.empty() ? open : "auto";  // always: not the one of the app that started this one
-            std::string scale, scaleOwn, filter, filterOwn, shS, shOwn, fgS, fgOwn;  // render-filter (sgsr1|neural|off, the app's own render-filter.<package> first): the shell's upscale pass  // the render scale (render-scale, the app's own render-scale.<package> first): a fullscreen game's share of the window's pixels  // framegen (off|2|4|6, the app's own framegen.<package> first): the shell's frame generation
+            std::string scale, scaleOwn, filter, filterOwn, shS, shOwn, fgS, fgOwn, feS, feOwn;  // render-filter (sgsr1|neural|off, the app's own render-filter.<package> first): the shell's upscale pass  // the render scale (render-scale, the app's own render-scale.<package> first): a fullscreen game's share of the window's pixels  // framegen (off|2|4|6, the app's own framegen.<package> first): the shell's frame generation
             bool own = false;  // render-own.<package> (off by default: owner, 2026-12-23): the app's own values below are used
             for (const std::string& line : split(readFile(join(inst.root, "settings")).value_or(""), '\n')) {  // the navigation bar on desktop windows (navbar auto|on|off)
                 if (line.compare(0, 7, "navbar=") == 0) ne.env["APKLAYER_NAVBAR"] = nj.env["APKLAYER_NAVBAR"] = line.substr(7);
@@ -323,16 +323,20 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
                 else if (line.compare(0, 18 + package.size(), "render-sharpness." + package + "=") == 0) shOwn = line.substr(18 + package.size());
                 if (line.compare(0, 9, "framegen=") == 0) fgS = line.substr(9);
                 else if (line.compare(0, 10 + package.size(), "framegen." + package + "=") == 0) fgOwn = line.substr(10 + package.size());
+                if (line.compare(0, 16, "framegen-engine=") == 0) feS = line.substr(16);  // zerofg (the default) or feather, the cheap one (the app's own framegen-engine.<package> first)
+                else if (line.compare(0, 17 + package.size(), "framegen-engine." + package + "=") == 0) feOwn = line.substr(17 + package.size());
             }
-            if (!own) { scaleOwn.clear(); filterOwn.clear(); shOwn.clear(); fgOwn.clear(); }
+            if (!own) { scaleOwn.clear(); filterOwn.clear(); shOwn.clear(); fgOwn.clear(); feOwn.clear(); }
             if (!scaleOwn.empty() || !scale.empty()) ne.env["APKLAYER_RENDER_SCALE"] = nj.env["APKLAYER_RENDER_SCALE"] = scaleOwn.empty() ? scale : scaleOwn;
             std::string chosen = filterOwn.empty() ? filter : filterOwn;
             if (!shOwn.empty() || !shS.empty()) ne.env["APKLAYER_RENDER_SHARPNESS"] = nj.env["APKLAYER_RENDER_SHARPNESS"] = shOwn.empty() ? shS : shOwn;
             { std::string fg = fgOwn.empty() ? fgS : fgOwn; if (fg == "3" || fg == "max") fg = "4";  /* gone from the choices (2026-12-23), still stored for some apps */ if (!fg.empty() && fg != "off") ne.env["APKLAYER_FRAMEGEN"] = nj.env["APKLAYER_FRAMEGEN"] = fg; }
             if (chosen.empty()) chosen = "off";  // default: no upscaling and no sharpening, the compositor stretches a scaled window (owner, 2026-12-22)
-            else if (chosen != "off" && chosen != "neural") chosen = "fast";  // sgsr1, "fast" in the HAL's APKLAYER_RENDER_FILTER (display.c); the old values (fast, sharp, nis, sgsr, lanczos, anime4k, auto) read as sgsr1
+            else if (chosen != "off" && chosen != "neural" && chosen != "feather") chosen = "fast";  // sgsr1, "fast" in the HAL's APKLAYER_RENDER_FILTER (display.c); the old values (fast, sharp, nis, sgsr, lanczos, anime4k, auto) read as sgsr1
             ne.env["APKLAYER_RENDER_FILTER"] = nj.env["APKLAYER_RENDER_FILTER"] = chosen;
-            if (mode == RunMode::App && ne.env.count("APKLAYER_FRAMEGEN")) shellPrepare(appShell.empty() ? l.shellSocket() : appShell, chosen == "neural");
+            const bool feather = (feOwn.empty() ? feS : feOwn) == "feather";
+            if (feather) ne.env["APKLAYER_FRAMEGEN_ENGINE"] = nj.env["APKLAYER_FRAMEGEN_ENGINE"] = "feather";
+            if (mode == RunMode::App && ne.env.count("APKLAYER_FRAMEGEN")) shellPrepare(appShell.empty() ? l.shellSocket() : appShell, (chosen == "neural" ? 1 : 0) | (chosen == "feather" ? 2 : 0) | (feather ? 4 : 0));
             {  // the render scale's minimum is 30 for every filter (SGSR 1, neural, off)
                 std::string rs = scaleOwn.empty() ? scale : scaleOwn;
                 int pct = rs.empty() ? 100 : std::atoi(rs.c_str());

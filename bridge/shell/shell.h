@@ -145,7 +145,7 @@ enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, T
 #define MSG_TEXT_INPUT 6
 /* app -> shell uses type 5 for MSG_CLIPBOARD_SET (text); shell -> app 109 pushes the selection */
 #define MSG_CLIPBOARD_SET 5
-#define MSG_PREPARE 23       /* `apklayer run` -> shell: {i32 neural}: an app with frame generation starts, prepare it now (sharpen_win_ahead) */
+#define MSG_PREPARE 23       /* `apklayer run` -> shell: {i32 bit 0 neural, bit 1 Feather upscales, bit 2 Feather generates}: an app with frame generation starts, prepare it now (sharpen_win_ahead) */
 #define MSG_CLIPBOARD_SET_RICH 60  /* app -> shell: text, HTML and an image by files (clipboard_rich.c) */
 #define MSG_DRAG_OUT 61         /* app -> shell: the body of 60: the app's own drag left its window with the button held, it goes on as a desktop drag */
 #define MSG_DRAG_ICON 62        /* app -> shell, before 61: {i32 w, h, hot x, hot y} + path of premultiplied RGBA pixels (dragicon.c) */
@@ -257,6 +257,7 @@ struct window {
     struct fgwin *fg;           /* the frame-generation scheduler of this window (framegen.c), NULL until APKLAYER_FRAMEGEN engages it */
     int filter;                 /* the app wants the render filter (DMABUF_FRAME flags word, bit 0): SGSR 1 */
     int neural;                 /* ... or the neural upscaler (bit 18) */
+    int feather;                /* Feather instead of SGSR 1 (bit 20: FEATHER_UP) and of ZeroFG (bit 21: FEATHER_FG) */
     int fg_said;                /* the framegen value the app's refresh rate was last told for (client.c: a change re-sends the rate, vsync.c) */
     int framegen;               /* the app's frame-generation multiplier (DMABUF_FRAME flags bits 14-16: 0 off, else 2, 4 or 6); APKLAYER_FRAMEGEN overrides it (framegen.c) */
     uint32_t dbuf_held;         /* the app's buffers (bits) that came with a frame and did not go back yet (window_dmabuf_release) */
@@ -474,7 +475,7 @@ int sharpen_win_show(struct window *w, int buf);
 void sharpen_win_new_frame(struct window *w, int buf);
 void sharpen_win_poll(void);     /* the main loop: a helper may have prepared the pass */
 int sharpen_stand_main(int argc, char **argv);  /* the render filter's other process (sharpen_stand.c) */
-void sharpen_win_ahead(int neural);  /* frame generation is prepared for a window to come (MSG_PREPARE) */
+void sharpen_win_ahead(int what);  /* frame generation is prepared for a window to come (MSG_PREPARE) */
 int sharpen_win_timeout(void);   /* ms the poll may wait while one prepares, -1 */
 int sharpen_win_fd(void);        /* readable when a render-filter job has news for sharpen_win_poll (-1: none, the timeout polls instead) */
 void sharpen_win_forget(struct window *w, int buf);

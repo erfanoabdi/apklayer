@@ -41,7 +41,7 @@ component AppDetail {
     property <bool> rows: root.section == "Perms" || root.section == "Info";
     property <int> per-page: max(1, Math.floor((body.height - (root.section == "Config" ? (root.tight ? 0px : 70px) : root.rows ? 16px : 0px)) / (root.rows ? 72px : root.section == "Config" ? (root.tight ? 150px : 220px) : (root.tight ? 160px : 280px))));
     property <int> count: root.section == "Perms" ? Backend.app-permissions.length : root.section == "Info" ? Backend.app-info.length
-                        : root.section == "Config" ? Backend.app-config.length : root.section == "General" ? 0 : (root.section == "Display" && root.graphics) || (root.section == "Upscale" && root.tight) ? 3 : 2;
+                        : root.section == "Config" ? Backend.app-config.length : root.section == "General" ? 0 : root.section == "Upscale" && root.tight ? 4 : root.section == "Display" && root.graphics ? 3 : 2;
     function card(k: int) -> bool { k >= pager.first && k < pager.first + root.per-page; }
 
 holder := Rectangle {
@@ -234,10 +234,10 @@ Overlay {
                     if root.card(0) : SettingCard {
                         tight: root.tight;
                         title: "Upscaling";
-                        help: "Sharpens a scaled picture instead of a soft stretch. Global: " + (Backend.render-filter-setting == "neural" ? "Neural" : Backend.render-filter-setting == "sgsr1" ? "SGSR 1" : "Off") + ". On the next start.";
+                        help: "Sharpens a scaled picture instead of a soft stretch; Feather is the lightest. Global: " + (Backend.render-filter-setting == "neural" ? "Neural" : Backend.render-filter-setting == "feather" ? "Feather" : Backend.render-filter-setting == "sgsr1" ? "SGSR 1" : "Off") + ". On the next start.";
                         ChoiceRow {
-                            labels: root.tight ? ["Global", "Off", "SGSR 1", "Neural"] : ["Global", "Off", "SGSR 1", "Neural (beta)"];
-                            values: ["", "off", "sgsr1", "neural"];
+                            labels: root.tight ? ["Global", "Off", "Feather", "SGSR 1", "Neural"] : ["Global", "Off", "Feather", "SGSR 1", "Neural (beta)"];
+                            values: ["", "off", "feather", "sgsr1", "neural"];
                             current: Backend.app-render-filter-setting;
                             enabled: !Backend.busy;
                             reserve: root.reserve;
@@ -286,6 +286,33 @@ Overlay {
                             cap: 1201px;
                             min-cell: root.tight ? 64px : 104px;
                             chosen(v) => { Backend.set-setting("framegen." + root.app.package, v); }
+                        }
+                        if !root.tight : MaterialText { text: "Engine: Feather is lighter on a slow GPU, ZeroFG is better in fast camera turns. Global: " + (Backend.framegen-engine-setting == "feather" ? "Feather" : "ZeroFG") + "."; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
+                        if !root.tight : VerticalLayout {
+                        ChoiceRow {
+                            labels: ["Global", "ZeroFG", "Feather"];
+                            values: ["", "zerofg", "feather"];
+                            current: Backend.app-framegen-engine-setting;
+                            enabled: !Backend.busy && (Backend.app-framegen-setting == "" ? Backend.framegen-setting : Backend.app-framegen-setting) != "off";
+                            reserve: root.reserve;
+                            cap: 1201px;
+                            min-cell: root.tight ? 64px : 104px;
+                            chosen(v) => { Backend.set-setting("framegen-engine." + root.app.package, v); }
+                        }
+                        }
+                    }
+                    if root.tight && root.card(3) : SettingCard {  // little height: the engine has its own card
+                        tight: root.tight;
+                        title: "Frame generation engine";
+                        ChoiceRow {
+                            labels: ["Global", "ZeroFG", "Feather"];
+                            values: ["", "zerofg", "feather"];
+                            current: Backend.app-framegen-engine-setting;
+                            enabled: !Backend.busy && (Backend.app-framegen-setting == "" ? Backend.framegen-setting : Backend.app-framegen-setting) != "off";
+                            reserve: root.reserve;
+                            cap: 1201px;
+                            min-cell: root.tight ? 64px : 104px;
+                            chosen(v) => { Backend.set-setting("framegen-engine." + root.app.package, v); }
                         }
                     }
                 }

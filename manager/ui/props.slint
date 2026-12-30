@@ -44,7 +44,7 @@ export component PropsPage {
     property <bool> intro: root.height >= 560px;
     property <int> per-col: max(1, Math.floor(body.height / (root.rows ? 72px : root.svc ? 56px : Metrics.short ? 150px : root.view == "Graphics" && root.width >= 700px ? 132px : 260px)));  // wide, a Graphics card is two lines and a row
     property <int> per-page: root.per-col * (root.rows ? Metrics.list-cols : 1);
-    property <int> cards: root.view == "Window" ? 3 : root.view == "Graphics" ? 4 : 1;
+    property <int> cards: root.view == "Window" ? 3 : root.view == "Graphics" ? 5 : 1;
     property <[ServiceEntry]> services: root.view == "Autofill" ? Backend.autofill-services : Backend.credential-providers;
     changed view => { pager.page = 0; }
     function card(k: int) -> bool { k >= pager.first && k < pager.first + root.per-page; }
@@ -145,8 +145,8 @@ Overlay {
                         }
                         if root.view == "Graphics" && root.card(1) : TextCard {
                             tight: root.tight;
-                            text: "Upscaling: sharpens a scaled picture instead of a soft stretch. On an app's next start.";
-                            ChoiceRow { labels: root.tight ? ["Off","SGSR 1","Neural"] : ["Off","SGSR 1","Neural (beta)"]; values: ["off","sgsr1","neural"]; current: Backend.render-filter-setting; enabled: !Backend.busy; cap: Metrics.col-width; min-cell: root.tight ? 64px : 104px; chosen(v) => { Backend.set-setting("render-filter", v); } }
+                            text: "Upscaling: sharpens a scaled picture instead of a soft stretch; Feather is the lightest. On an app's next start.";
+                            ChoiceRow { labels: root.tight ? ["Off","Feather","SGSR 1","Neural"] : ["Off","Feather","SGSR 1","Neural (beta)"]; values: ["off","feather","sgsr1","neural"]; current: Backend.render-filter-setting; enabled: !Backend.busy; cap: Metrics.col-width; min-cell: root.tight ? 64px : 104px; chosen(v) => { Backend.set-setting("render-filter", v); } }
                         }
                         if root.view == "Graphics" && root.card(2) : TextCard {
                             tight: root.tight;
@@ -157,6 +157,11 @@ Overlay {
                             tight: root.tight;
                             text: "Frame generation (beta): adds in-between frames (at least 2, 4 or 6 pictures a frame; fewer where the screen or the GPU cannot keep up). About one frame more latency. On an app's next start.";
                             ChoiceRow { labels: ["Off","2x","4x","6x"]; values: ["off","2","4","6"]; current: Backend.framegen-setting; enabled: !Backend.busy; cap: Metrics.col-width; min-cell: root.tight ? 64px : 104px; chosen(v) => { Backend.set-setting("framegen", v); } }
+                        }
+                        if root.view == "Graphics" && root.card(4) : TextCard {
+                            tight: root.tight;
+                            text: "Frame generation engine: Feather is lighter on a slow GPU, ZeroFG is better in fast camera turns. On an app's next start.";
+                            ChoiceRow { labels: ["ZeroFG","Feather"]; values: ["zerofg","feather"]; current: Backend.framegen-engine-setting; enabled: !Backend.busy && Backend.framegen-setting != "off"; cap: Metrics.col-width; min-cell: root.tight ? 64px : 104px; chosen(v) => { Backend.set-setting("framegen-engine", v); } }
                         }
                     }
                 }

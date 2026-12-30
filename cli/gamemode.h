@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 namespace apklayer {
 int steamShortcut(const std::string& package);
@@ -7,5 +8,5 @@ void steamShortcutFields(const std::string& package, std::string& target, std::s
 int addToSteam(const std::string& package, const std::string& name, const std::string& steamDir);  // steam_shortcut.cpp
 void shellGameMode(const std::string& path, bool on);
 // An app with frame generation starts: the shell prepares it before the window is there.
-void shellPrepare(const std::string& path, bool neural);
+void shellPrepare(const std::string& path, uint32_t what);
 }

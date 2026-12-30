@@ -328,6 +328,9 @@ int apklayer_display_present(struct apklayer_display *d, int slot, const struct 
      * it (len 80) ignores it, one that does resamples a buffer that is not the window's pixels with the upscale pass (bridge/shell/sharpen.c) */
     { static int filter = -1; if (filter < 0) { const char *e = getenv("APKLAYER_RENDER_FILTER"); filter = !e || !*e || !strcmp(e, "off") ? 0 : !strcmp(e, "neural") ? 1 | (1 << 18) : 1 | (1 << 19);  /* bit 0: the filter on (off when unset or empty, the default), SGSR 1 (sharpen_fast.h) for every value but neural; bit 18: the neural upscaler (sharpen_nn.c); bit 19: SGSR 1 for an older shell, which ran FSR 1 without it (today's does not read it);
          * bits 1-10 and bit 17 are unused (once render-text, render-aa, render-calm: those settings are gone, anti-aliasing is always CMAA2 ultra) and bits 3-6 too (the mode and the phases) */
+        if (e && !strcmp(e, "feather")) filter |= 1 << 20;  /* bit 20: Feather's upscaler in SGSR 1's place (an older shell: SGSR 1); bit 21: Feather generates the frames, not ZeroFG */
+        const char *en = getenv("APKLAYER_FRAMEGEN_ENGINE");
+        if (en && !strcmp(en, "feather")) filter |= 1 << 21;
         const char *sh = getenv("APKLAYER_RENDER_SHARPNESS");  /* bits 11-13: 1 off, 2 low, 3 medium, 4 high (0: medium) */
         if (sh) filter |= (!strcmp(sh, "off") ? 1 : !strcmp(sh, "low") ? 2 : !strcmp(sh, "medium") ? 3 : !strcmp(sh, "high") ? 4 : 0) << 11;
         const char *fg = getenv("APKLAYER_FRAMEGEN");  /* bits 14-16: frame-generation multiplier (2, 4, 6; 3 and 7, the old max, run as 4; 0 off; bridge/shell/framegen.c) */

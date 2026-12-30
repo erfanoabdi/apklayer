@@ -70,7 +70,8 @@ struct sharpen {
     struct cmaa *cmaa;                            /* CMAA2 (ultra), NULL without an ES 3.1 context (then SMAA ultra runs) */
     struct smaa *smaa;                            /* SMAA 1x (sharpen_smaa.c), NULL when its tables or shaders failed */
     GLuint blit_prog;                             /* a copy (FS_BLIT), where SMAA / CMAA2 fail */
-    struct sfeather *feather;                           /* APKLAYER_FRAMEGEN_ENGINE=feather: the cheap motion engine (sharpen_feather.c), in flow's place */
+    struct sfeather *feather; int feather_tried;        /* Feather, the cheap motion engine (sharpen_feather.c), in ZeroFG's and flow's place where FEATHER_FG is wanted */
+    int feather_want, up_feather, gather;                       /* sharpen_set_feather; the filter's three programs below are Feather's upscaler, not SGSR 1 */
     struct sflow *flow; int flow_tried;           /* the motion pass of frame generation (sharpen_flow.c); NULL: blends without motion */
     int fg_window_only;                           /* the hybrid's small objects (sharpen_obj.c) not searched for, new windows still shown whole: for a full GPU; taken per pair */
     int fg_untimed;                               /* framegen_set_timed(0): this picture goes without timer queries */
@@ -128,6 +129,7 @@ struct sharpen {
 GLuint sh_program(const char *fs);                                 /* a fragment shader on the fullscreen triangle; 0 if it does not build */
 void sh_discard(struct sharpen *s);
 GLuint sh_fast_bind(struct sharpen *s, int buf);
+void sh_up_sync(struct sharpen *s);
 float sh_sgsr_sharpness(float v);
 GLuint sh_program_2d(const char *fs);                              /* the same, its samplerExternalOES made sampler2D */
 GLuint sh_program_start(const char *fs);                           /* sh_program and _2d without waiting: sh_program_built */

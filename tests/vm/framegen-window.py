@@ -48,6 +48,10 @@ CASES = [('off',         'sgsr1',  None,     60,      (768, 480)),
          ('native-x2-30', 'sgsr1', 2,        30,      (W, H)),
          ('sgsr1-x2-60', 'sgsr1',  2,        60,      (768, 480)),
          ('integrated-x2-30', 'sgsr1', 2,    30,      (768, 480)),   # ZeroFG alone, as on an integrated GPU (it never started on NVIDIA until 2026-12-26)
+         ('feather-x2-30', 'feather', 2,     30,      (768, 480)),   # Feather for both, as render-filter feather and framegen-engine feather set it
+         ('feather-x4-15', 'feather', 4,     15,      (768, 480)),
+         ('feather-native-x2-30', 'sgsr1', 2, 30,     (W, H)),
+         ('feather-filter', 'feather', None, 60,      (768, 480)),
          ('reset-x2-30', 'sgsr1',  2,        30,      (768, 480)),   # the GL context is lost after a few seconds (injected: bridge/shell/sharpen_reset.c)
          ('reset-filter', 'sgsr1', None,     60,      (768, 480))]
 RESET = os.environ.get('RESET', '250')  # APKLAYER_GPU_RESET_TEST of the reset cases
@@ -156,6 +160,7 @@ def run(name, filt, fg, fps, size, cache):
     try:
         env = dict(session.env, APKLAYER_WINDOW_OPEN='fullscreen', APKLAYER_NAVBAR='off', APKLAYER_RENDER_FILTER=filt)
         if fg: env['APKLAYER_FRAMEGEN'] = str(fg)
+        if fg and name.startswith('feather'): env['APKLAYER_FRAMEGEN_ENGINE'] = 'feather'
         client_log = session.run / 'client.log'
         with open(client_log, 'w') as out:
             client = subprocess.Popen([str(CLIENT), 'fg.test', str(fps), '40', *map(str, size), str(BUFFERS), str(STEP)], env=env, stdout=out, stderr=subprocess.STDOUT)
@@ -166,6 +171,10 @@ def run(name, filt, fg, fps, size, cache):
         case(name + ' runs', client.poll() is None and session.shell.poll() is None, 'client %s, shell %s %s' % (client.poll(), session.shell.poll(), ''.join(re.findall('error.*', text))))
         if client.poll() is not None or session.shell.poll() is not None: return
         if reset: case(name + ' reset', 'the GPU was reset: shown unfiltered' in session.log(), 'seen by the shell' if 'context is lost' in session.log() else 'not noticed')
+        if name.startswith('feather'):  # what the app's flags word asked for is what draws (SGSR 1 in a first run: the stand-in while the shaders compile, sharpen_stand.c)
+            said = [m for m in ('frame generation: Feather', 'upscaling: Feather', 'frame generation: ZeroFG', 'SGSR 1 reads') if m in session.log()]
+            want = (['frame generation: Feather'] if fg else []) + (['upscaling: Feather'] if filt == 'feather' else [])
+            case(name + ' engine', set(want) <= set(said) and 'frame generation: ZeroFG' not in said and not (filt == 'feather' and 'SGSR 1 reads' in said and not name.endswith(' first')), ', '.join(said) or 'nothing said')
         times = [float(t) for t in re.findall(r'^frame \d+ ([\d.]+)$', text, re.M)]
         waits = [(float(ms), float(t) - times[0]) for t, ms in re.findall(r'^wait ([\d.]+) ([\d.]+)$', text, re.M)] if times else []
         idle = (time.monotonic() - times[-1]) * 1000 if times else 0  # waiting right now

@@ -115,7 +115,7 @@ static pthread_mutex_t amu = PTHREAD_MUTEX_INITIALIZER;
 static struct sharpen *ahead;        /* amu */
 static double ahead_until;           /* amu */
 static int building;                 /* atomic: its job waits or runs */
-struct plan { dev_t dev; int have_dev, neural, n; uint64_t mods[64]; };
+struct plan { dev_t dev; int have_dev, neural, feather, n; uint64_t mods[64]; };
 
 /* the render node of the compositor's GPU, where the apps' buffers come from; without one named, the only node there is */
 static int node_open(const struct plan *p)
@@ -160,6 +160,7 @@ static void build(void *arg)
         uint32_t stride = gbm_bo_get_stride(bo), offset = gbm_bo_get_offset(bo, 0);
         uint64_t mod = gbm_bo_get_modifier(bo);
         sharpen_accept(s, p->mods, p->n);
+        sharpen_set_feather(s, p->feather);
         ok = fd >= 0 && sharpen_prepare(s, GBM_FORMAT_XRGB8888, 640, 360, 1, &fd, &stride, &offset, mod) == 0;
         if (ok) {
             sharpen_set_neural(s, p->neural);
@@ -179,12 +180,13 @@ static void build(void *arg)
     free(p);
 }
 
-void sharpen_ahead(const dev_t *gpu, const uint64_t *mods, int n, int neural)
+void sharpen_ahead(const dev_t *gpu, const uint64_t *mods, int n, int neural, int feather)
 {
     struct plan *p = __atomic_exchange_n(&building, 1, __ATOMIC_ACQ_REL) ? NULL : calloc(1, sizeof *p);
     if (!p) return;
     if (gpu) { p->dev = *gpu; p->have_dev = 1; }
     p->neural = neural;
+    p->feather = feather;
     p->n = n < 0 ? 0 : n > 64 ? 64 : n;
     memcpy(p->mods, mods, (size_t)p->n * sizeof *mods);
     sharpen_job(build, p);

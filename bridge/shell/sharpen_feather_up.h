@@ -1,4 +1,4 @@
-/* Feather's upscaler (apklayer patch, a prototype: APKLAYER_SHARPEN_UP=feather puts it in SGSR 1's place; included by sharpen.c alone). Written here, no other project's
+/* Feather's upscaler (apklayer patch: render-filter feather, in SGSR 1's place; included by sharpen.c alone). Written here, no other project's
  * code. One pass, one colour sample: the four texels round the pixel say across which direction the picture changes, and the sample moves along that direction away
  * from the edge's middle. An edge gets narrower, its line stays smooth (nothing moves along it), and no value can leave the source's range (no ringing). Where
  * the four have no common direction (a flat area, a checkerboard) the sample stays: bilinear. Two forms as SGSR 1's (sharpen_fast.h), the same uniforms:
