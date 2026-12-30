@@ -1,3 +1,6 @@
+## 2026-12-30: release 0.5.31 (runtime 0.5.28)
+Tagged `v0.5.31`, `prebuilts-v0.5.31` = 48590d32 (as 0.5.30: the runtime is unchanged). New: Feather as a setting (below).
+
 ## 2026-12-30: Feather is a setting
 - `apklayer settings`: `render-filter[.<package>] feather` and `framegen-engine[.<package>] zerofg|feather`; the manager's Graphics tab and an app's Upscale tab have both. Defaults unchanged (off, SGSR 1 and ZeroFG).
 - The choice is per window: the app's flags word (bits 20 and 21) and MSG_PREPARE carry it, so the instance made ahead at the app's launch is already the right one. Where Feather cannot run (no half-float targets) ZeroFG draws.
