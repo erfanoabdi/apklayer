@@ -1,6 +1,140 @@
 {
-  "latest": "0.5.31",
+  "latest": "0.5.32",
   "releases": [
+    {
+      "version": "0.5.32",
+      "date": "2026-12-30",
+      "notes_url": "https://github.com/erfanoabdi/apklayer/releases/tag/v0.5.32",
+      "converter_abi": 17,
+      "data_format": 1,
+      "runtime": {
+        "version": "0.5.28",
+        "prebuilts": "48590d3290352eb22b74f96ce8c2816d230b1e9d",
+        "assets": {
+          "arm64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer-runtime-arm64-0.5.28.tar.zst",
+            "sha256": "e8d0698e5ea7ca579c816114ceedde3300ad2ac521a281f3b1d57f9ecd1daab6",
+            "size": 558108604,
+            "unpacked_size": 1020958720
+          },
+          "amd64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer-runtime-x86_64-0.5.28.tar.zst",
+            "sha256": "506c346a65d5f207aaba0eb8f2bfa9b32524b527b6d3e0978a9c7f833e527d80",
+            "size": 662547291,
+            "unpacked_size": 1381355520
+          }
+        }
+      },
+      "debs": {
+        "noble": {
+          "amd64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer_0.5.32-1.noble1_amd64.deb",
+            "sha256": "ad438c946b420f556c31da618227bfdf5755bd3d1a5939dc3b9372ecb461ff9d",
+            "size": 27418030
+          },
+          "arm64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer_0.5.32-1.noble1_arm64.deb",
+            "sha256": "abbb96978bbac28eec8ba1dd446d4fa6dfe9184f070ed6acf4a230b09c4ba00d",
+            "size": 24111694
+          }
+        },
+        "resolute": {
+          "amd64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer_0.5.32-1.resolute1_amd64.deb",
+            "sha256": "f0f001063b96ed23a24e440380368984cb33c4a2fc209c751eb4c586ff13a461",
+            "size": 27657344
+          },
+          "arm64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer_0.5.32-1.resolute1_arm64.deb",
+            "sha256": "8719f38a6e51d12f9be13b30200df497ac0d9124f62229f622b2b0e8850c2e99",
+            "size": 24270092
+          }
+        },
+        "trixie": {
+          "amd64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer_0.5.32-1.trixie1_amd64.deb",
+            "sha256": "c5484e54e9f39ba17122bed6cdfaa1e54e2feaff65e0c5ee574fadfdf0c39391",
+            "size": 26677340
+          },
+          "arm64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer_0.5.32-1.trixie1_arm64.deb",
+            "sha256": "1103ce43b29595f2dbfc15f4779a640880b49e5b152b815772a69f4ad4176dea",
+            "size": 22044944
+          }
+        },
+        "": {
+          "amd64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer_0.5.32-1.trixie1_amd64.deb",
+            "sha256": "c5484e54e9f39ba17122bed6cdfaa1e54e2feaff65e0c5ee574fadfdf0c39391",
+            "size": 26677340
+          },
+          "arm64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer_0.5.32-1.trixie1_arm64.deb",
+            "sha256": "1103ce43b29595f2dbfc15f4779a640880b49e5b152b815772a69f4ad4176dea",
+            "size": 22044944
+          }
+        }
+      },
+      "packages": {
+        "arch": {
+          "x86_64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer-0.5.32-1-x86_64.pkg.tar.zst",
+            "sha256": "5f5d21952534ccf3fcbcd3dc701779466d186e5ce3ad105653f0448f7e23d906",
+            "size": 34531297
+          }
+        },
+        "sailfish": {
+          "aarch64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer-0.5.32-1.aarch64.rpm",
+            "sha256": "ff0b9c6340b5ff18d86b916f97745f408bbfda26c8771c624ab1037409018731",
+            "size": 11473354
+          }
+        },
+        "fc44": {
+          "aarch64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer-0.5.32-1.fc44.aarch64.rpm",
+            "sha256": "38dd7c42f9bf86273f7812d1dc7bcd6fce287ef6f37d9e5fb6cae2e08dfec970",
+            "size": 24135700
+          },
+          "x86_64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer-0.5.32-1.fc44.x86_64.rpm",
+            "sha256": "fa9642a938474d0a5cba1b11e6e816ef8b3646fa919be61121b005b676f9bc08",
+            "size": 27630372
+          }
+        },
+        "fc45": {
+          "aarch64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer-0.5.32-1.fc45.aarch64.rpm",
+            "sha256": "fc5558a7a5b1258d2bfa3c02b16d2b2fce25866eb4d78bf93d872865faa2c620",
+            "size": 24136012
+          },
+          "x86_64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer-0.5.32-1.fc45.x86_64.rpm",
+            "sha256": "0617a938725b0a675338cf5af42a5fef4bc8d0622f22b2a09ffeafc91dd4c935",
+            "size": 27627061
+          }
+        },
+        "fc46": {
+          "aarch64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer-0.5.32-1.fc46.aarch64.rpm",
+            "sha256": "53786750548e3d3ddc9a9bfdfcb700f2d1956ca208fbfa39181c12929c5a8038",
+            "size": 24138249
+          },
+          "x86_64": {
+            "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer-0.5.32-1.fc46.x86_64.rpm",
+            "sha256": "b8be3e310bf1a10bc553a45813e1d9f40122470d329e46b0de9243fefcf71930",
+            "size": 27630380
+          }
+        }
+      },
+      "clicks": {
+        "arm64": {
+          "url": "https://github.com/erfanoabdi/apklayer/releases/download/v0.5.32/apklayer.erfanoabdi_0.5.32_arm64.click",
+          "sha256": "37ddf2108a04cd9990a62e0135cba5162890f02740b3c3655875b51c31031584",
+          "size": 109776980
+        }
+      }
+    },
     {
       "version": "0.5.31",
       "date": "2026-12-30",
