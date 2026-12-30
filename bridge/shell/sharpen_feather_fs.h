@@ -32,18 +32,36 @@ static const char *FS_LGAIN =
     "    vec2 o = abs(p - 0.5) + abs(h); s += max(o.x, o.y) > 0.5 ? 0.06 : e.r + 2.0 * (e.g + e.b); }\n" \
     "  return s / 9.0; }\n"
 
+/* the whole picture's displacement (a fast turn of the camera, beyond the search below), once a pair: 46 x 24 displacements, each the mean difference at 10 x 6 points of the part
+ * that both frames show; then the least of them. A step is one texel of 1/32, or more where that would not reach half the picture */
+#define GLOB_D "vec2 st = max(lpx, vec2(1.0 / 40.0, 1.0 / 23.0)); "
+static const char *FS_LTURN =
+    HP
+    "uniform sampler2D la; uniform sampler2D lb; uniform sampler2D gk; uniform vec2 lpx;\n"
+    "void main() { " GLOB_D "vec2 d = (floor(gl_FragCoord.xy) - vec2(23.0, 12.0)) * st, h = 0.5 * d, r = 1.0 - abs(d); vec3 k = vec3(texture2D(gk, vec2(0.5)).r, 1.0, 1.0); float s = 0.0;\n"
+    "  for (int y = 0; y < 6; y++) for (int x = 0; x < 10; x++) { vec2 p = 0.5 + ((vec2(float(x), float(y)) + 0.5) / vec2(10.0, 6.0) - 0.5) * r; vec3 e = abs(texture2D(lb, p + h).rgb - k * texture2D(la, p - h).rgb); s += min(e.r + 2.0 * (e.g + e.b), 0.3); }\n"
+    "  gl_FragColor = vec4(d, s / 60.0 + 0.01 * length(d), 1.0); }\n";
+static const char *FS_LTURNMIN =  /* the least of the n texels along st: each column's, then theirs (one pixel reading all 1104 takes longer) */
+    HP
+    "uniform sampler2D cn; uniform vec2 st; uniform float n; varying vec2 uv;\n"
+    "void main() { vec2 o = uv * (1.0 - sign(st)); vec4 m = vec4(0.0, 0.0, 1e3, 1.0); for (int i = 0; i < 46; i++) { if (float(i) >= n) break; vec4 e = texture2D(cn, o + (float(i) + 0.5) * st); if (e.z < m.z) m = e; } gl_FragColor = m; }\n";
+
 /* 1/32: every whole-texel displacement within +-R, a's window read once; a small cost for length keeps flat areas still */
 static const char *FS_LSEARCH =
     HP
     "uniform sampler2D la; uniform sampler2D lb; uniform sampler2D gk; uniform vec2 px; varying vec2 uv;\n"
-    "vec3 A[9];\n"
+    "uniform sampler2D gl; vec3 A[9], kk;\n"
+    "float sym(vec2 d) { float s = 0.0; vec2 h = 0.5 * d;\n"
+    "  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { vec2 p = uv + vec2(float(x), float(y)) * px, o = abs(p - 0.5) + abs(h); vec3 e = abs(texture2D(lb, p + h).rgb - kk * texture2D(la, p - h).rgb); s += max(o.x, o.y) > 0.5 ? 0.06 : e.r + 2.0 * (e.g + e.b); }\n"
+    "  return s / 9.0; }\n"
     "float costf(vec2 d) { float s = 0.0;\n"
     "  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { vec3 e = abs(texture2D(lb, uv + vec2(float(x), float(y)) * px + d).rgb - A[(y + 1) * 3 + x + 1]); s += e.r + 2.0 * (e.g + e.b); }\n"
     "  return s / 9.0; }\n"
-    "void main() { vec3 k = vec3(texture2D(gk, vec2(0.5)).r, 1.0, 1.0);\n"
+    "void main() { vec3 k = vec3(texture2D(gk, vec2(0.5)).r, 1.0, 1.0); kk = k;\n"
     "  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) A[(y + 1) * 3 + x + 1] = k * texture2D(la, uv + vec2(float(x), float(y)) * px).rgb;\n"
     "  vec2 best = vec2(0.0); float bc = costf(best);\n"
     "  for (int y = -6; y <= 6; y++) for (int x = -6; x <= 6; x++) { vec2 o = vec2(float(x), float(y)); float l = 0.002 * length(o); if (l >= bc) continue; float c = costf(o * px) + l; if (c < bc) { bc = c; best = o * px; } }\n"
+    "  vec2 g = texture2D(gl, vec2(0.5)).xy, n = abs(g / px); if (max(n.x, n.y) > 4.5) { bc = min(bc, sym(best)); for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { vec2 o = g + vec2(float(x), float(y)) * px; float c = sym(o) + 0.002; if (c < bc) { bc = c; best = o; } } }\n"
     "  gl_FragColor = vec4(best, 0.0, 0.0); }\n";
 
 /* 1/16 and 1/8: the vectors of the level above round the texel and none at all, then the steps of one texel round the best one */
@@ -94,13 +112,13 @@ static const char *FS_LCUTN =
     "    float p = texture2D(la, o - h).r, q = texture2D(lb, o + h).r; a += p; b += q; aa += p * p; bb += q * q; ab += p * q; }\n"
     "  a /= 25.0; b /= 25.0; float va = max(aa / 25.0 - a * a, 0.0), vb = max(bb / 25.0 - b * b, 0.0), c = ab / 25.0 - a * b;\n"
     "  return vec3(clamp(c / sqrt(max(va, 1.5e-5) * max(vb, 1.5e-5)), 0.0, 1.0), max(va, vb) > 0.00025 ? 1.0 : 0.0, abs(a - b)); }\n"
-    "void main() { vec3 m = fit(0.5 * texture2D(mv, uv).xy); gl_FragColor = vec4(max(m.x, fit(vec2(0.0)).x), m.yz, 1.0); }\n";
+    "void main() { vec2 h = 0.5 * texture2D(mv, uv).xy, o = abs(uv - 0.5) + abs(h); vec3 m = fit(h); gl_FragColor = vec4(max(m.x, fit(vec2(0.0)).x), m.yz, max(o.x, o.y) > 0.5 ? 0.0 : 1.0); }\n";
 static const char *FS_LCUT =
     HP
     "uniform sampler2D cn; uniform sampler2D gk;\n"
-    "void main() { float n = 0.0, g = 0.0, c = 0.0;\n"
-    "  for (int y = 0; y < 18; y++) for (int x = 0; x < 32; x++) { vec4 e = texture2D(cn, (vec2(float(x), float(y)) + 0.5) / vec2(32.0, 18.0)); float k = step(0.5, e.r); n += e.g; g += e.g * k; c += e.g * (1.0 - k) * step(0.15, e.b); }\n"
-    "  gl_FragColor = vec4(texture2D(gk, vec2(0.5)).r, n >= 29.0 && (g < 0.4 * n || c > 46.0) ? 1.0 : 0.0, 0.0, 1.0); }\n";
+    "void main() { float n = 0.0, g = 0.0, c = 0.0, x0 = 0.0;\n"
+    "  for (int y = 0; y < 18; y++) for (int x = 0; x < 32; x++) { vec4 e = texture2D(cn, (vec2(float(x), float(y)) + 0.5) / vec2(32.0, 18.0)); float k = step(0.5, e.r); if (e.a < 0.5 && k < 0.5) { x0 += e.g; continue; } n += e.g; g += e.g * k; c += e.g * (1.0 - k) * step(0.15, e.b); }\n"
+    "  gl_FragColor = vec4(texture2D(gk, vec2(0.5)).r, n + x0 >= 29.0 && (g < 0.4 * n || c > 46.0 || n < 0.25 * x0) ? 1.0 : 0.0, 0.0, 1.0); }\n";
 
 /* what the picture reads, in one texel of the field: the vector, the static mark (a HUD over a moving world: any 2 x 2 pixels about the same in a and b that the motion does not
  * explain, 16 of them looked at), the gain (0: a cut) */
