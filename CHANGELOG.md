@@ -1,4 +1,7 @@
-## 2026-12-30: Feather's weak spots: camera turns, small moving things, text (after 0.5.31, not released)
+## 2026-12-30: release 0.5.32 (runtime 0.5.28)
+Tagged `v0.5.32`, `prebuilts-v0.5.32` = 48590d32 (as 0.5.31: the runtime is unchanged). New: Feather's better version (below).
+
+## 2026-12-30: Feather's weak spots: camera turns, small moving things, text (released in 0.5.32)
 - Fast camera turns: one vector for the whole picture from the 1/32 level (three small passes), offered to the search; the cut test skips blocks that such a turn moves off the picture. `fgmoving` turn, mean error: 27.0 -> 14.0 (ZeroFG 17.4).
 - Small moving things: the median keeps a vector that matches clearly better, neighbours further out are tried in the picture. Plates 17.0 -> 14.0 (ZeroFG 13.5), numbers 28.6 -> 22.2 (28.7), markers 24.9 -> 20.9 (26.6), swords 21.5 -> 18.4, dialog 35.2 -> 30.5. Worse: menu-fast 6.0 -> 7.8, menu-close-fast 18.0 -> 19.2. A second search at 1/16 and 8 neighbours were a bit better but cost 50 % and 8 % more.
 - Footage score (30 / 15 / 10 fps): 14.69 / 23.03 / 29.96 -> 14.55 / 22.90 / 29.41. HUD 0.88 -> 0.98 % wrong (limit 1).

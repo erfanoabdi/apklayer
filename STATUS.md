@@ -3,7 +3,7 @@
 Read first: `CLAUDE.md` (rules), `goal.md`, this file. Open work: `docs/PLAN.md`. History: `CHANGELOG.md`.
 
 ## Next task (2026-12-25)
-- Released v0.5.31 (2026-12-30, runtime 0.5.28): Feather, a light frame generation engine and upscaler, as settings. Open: #18 (not reproduced), #26, #14 (reporter).
+- Released v0.5.32 (2026-12-30, runtime 0.5.28): Feather better in camera turns, on small moving things and on text. Open: #18 (not reproduced), #26, #14 (reporter).
 - Droidian lag: frames mostly in step now (CHANGELOG 2026-12-24); left: about 85 ms from a touch to the first frame, no single cause in the profile.
 - Server builds are allowed again (owner, 2026-12-26).
 - Owner's goal, still open: Halium apps as fast and smooth as they should be (cold start, stalls on screen changes; docs/PLAN.md).
