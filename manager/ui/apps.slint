@@ -287,7 +287,7 @@ Overlay {
                             min-cell: root.tight ? 64px : 104px;
                             chosen(v) => { Backend.set-setting("framegen." + root.app.package, v); }
                         }
-                        if !root.tight : MaterialText { text: "Engine: Feather is lighter on a slow GPU, ZeroFG is better in fast camera turns. Global: " + (Backend.framegen-engine-setting == "feather" ? "Feather" : "ZeroFG") + "."; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
+                        if !root.tight : MaterialText { text: "Engine: Feather is lighter on a slow GPU, ZeroFG draws slightly better pictures. Global: " + (Backend.framegen-engine-setting == "feather" ? "Feather" : "ZeroFG") + "."; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; wrap: word-wrap; }
                         if !root.tight : VerticalLayout {
                         ChoiceRow {
                             labels: ["Global", "ZeroFG", "Feather"];

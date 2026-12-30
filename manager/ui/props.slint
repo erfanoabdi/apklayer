@@ -160,7 +160,7 @@ Overlay {
                         }
                         if root.view == "Graphics" && root.card(4) : TextCard {
                             tight: root.tight;
-                            text: "Frame generation engine: Feather is lighter on a slow GPU, ZeroFG is better in fast camera turns. On an app's next start.";
+                            text: "Frame generation engine: Feather is lighter on a slow GPU, ZeroFG draws slightly better pictures. On an app's next start.";
                             ChoiceRow { labels: ["ZeroFG","Feather"]; values: ["zerofg","feather"]; current: Backend.framegen-engine-setting; enabled: !Backend.busy && Backend.framegen-setting != "off"; cap: Metrics.col-width; min-cell: root.tight ? 64px : 104px; chosen(v) => { Backend.set-setting("framegen-engine", v); } }
                         }
                     }

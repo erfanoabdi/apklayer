@@ -1,3 +1,12 @@
+## 2026-12-30: Feather's weak spots: camera turns, small moving things, text (after 0.5.31, not released)
+- Fast camera turns: one vector for the whole picture from the 1/32 level (three small passes), offered to the search; the cut test skips blocks that such a turn moves off the picture. `fgmoving` turn, mean error: 27.0 -> 14.0 (ZeroFG 17.4).
+- Small moving things: the median keeps a vector that matches clearly better, neighbours further out are tried in the picture. Plates 17.0 -> 14.0 (ZeroFG 13.5), numbers 28.6 -> 22.2 (28.7), markers 24.9 -> 20.9 (26.6), swords 21.5 -> 18.4, dialog 35.2 -> 30.5. Worse: menu-fast 6.0 -> 7.8, menu-close-fast 18.0 -> 19.2. A second search at 1/16 and 8 neighbours were a bit better but cost 50 % and 8 % more.
+- Footage score (30 / 15 / 10 fps): 14.69 / 23.03 / 29.96 -> 14.55 / 22.90 / 29.41. HUD 0.88 -> 0.98 % wrong (limit 1).
+- Cost, RTX 5060 Ti, 1280x720, GPU ms a picture at 1 / 2 / 3 pictures a pair: 0.166 / 0.098 / 0.075 -> 0.192 / 0.112 / 0.085. Not measured again on the Vega 8.
+- Upscaler rewritten: two samples across an edge instead of moving the one sample. `evalfilter.py`, text PSNR bilinear / SGSR 1 / before / now: 50 % 19.4 / 20.6 / 19.6 / 20.9, 60 % 20.3 / 21.4 / 20.3 / 21.7, 75 % 21.9 / 23.7 / 22.5 / 24.1; UI and 3D are above SGSR 1's at 50 to 75 % too. 1280x720 -> 3840x2160: about 0.025 ms more than before, about 0.09 ms less than SGSR 1.
+- Vulkan apps: the shell filters finished frames, so nothing was missing. UiBench with HWUI on Vulkan (`debug.hwui.renderer=skiavk`) in an instance of its own: Feather's upscaler and engine run as with OpenGL. It ran faster than the display, so hardly any picture was generated; not a Vulkan game at 30 fps.
+- The search's reads are written out: with an array in a loop NVIDIA's Vulkan compiler made that pass five times slower (the standalone library shares the shaders).
+
 ## 2026-12-30: release 0.5.31 (runtime 0.5.28)
 Tagged `v0.5.31`, `prebuilts-v0.5.31` = 48590d32 (as 0.5.30: the runtime is unchanged). New: Feather as a setting (below).
 

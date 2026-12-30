@@ -141,9 +141,9 @@ static int field(struct sfeather *l, int ext, GLuint a, GLuint b, long long ida,
     match(l, P_SEARCH, &la[3], &lb[3], NULL, &l->mv32);
     match(l, P_REF, &la[2], &lb[2], &l->mv32, &l->mv16);
     match(l, P_REF, &la[1], &lb[1], &l->mv16, &l->t0);
-    p = begin(l, P_SMOOTH, &l->t1); tex2(p, "la", 0, &la[1]); tex2(p, "lb", 1, &lb[1]); tex2(p, "mv", 2, &l->t0); tex2(p, "gk", 3, &l->gk); glUniform1f(glGetUniformLocation(p, "sp"), 4.0f); tri();
+    p = begin(l, P_SMOOTH, &l->t1); tex2(p, "la", 0, &la[1]); tex2(p, "lb", 1, &lb[1]); tex2(p, "mv", 2, &l->t0); tex2(p, "gk", 3, &l->gk); glUniform1f(glGetUniformLocation(p, "sp"), 3.0f); tri();
     p = begin(l, P_LK, &l->t0); tex2(p, "la", 0, &la[0]); tex2(p, "lb", 1, &lb[0]); tex2(p, "mv", 2, &l->t1); tex2(p, "gk", 3, &l->gk); tri();
-    p = begin(l, P_CUTN, &l->cn); tex2(p, "la", 0, &la[0]); tex2(p, "lb", 1, &lb[0]); tex2(p, "mv", 2, &l->t0); size2(p, "lpx", w[0], h[0]); tri();
+    p = begin(l, P_CUTN, &l->cn); tex2(p, "la", 0, &la[0]); tex2(p, "lb", 1, &lb[0]); tex2(p, "mv", 2, &l->t0); tex2(p, "gv", 3, &l->gl); size2(p, "lpx", w[0], h[0]); tri();
     p = begin(l, P_CUT, &l->ct); tex2(p, "cn", 0, &l->cn); tex2(p, "gk", 1, &l->gk); tri();
     p = begin(l, ext ? P_PACK1 : P_PACK0, &l->c[k].mf); tex(p, "texA", 0, tgt, a); tex(p, "texB", 1, tgt, b); tex2(p, "mv", 2, &l->t0); tex2(p, "ct", 3, &l->ct); size2(p, "opx", ow, oh); tri();
     l->c[k].a = ida; l->c[k].b = idb; l->c[k].ok = 1;

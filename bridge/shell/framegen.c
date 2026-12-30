@@ -741,7 +741,7 @@ int fgwin_frame(struct window *w, int buf)
     }
     if (ow != fg->ow || oh != fg->oh || up != fg->up || (up && (uw != fg->uw || uh != fg->uh))) {  /* a new size: no blend across it */
         release_all(fg, buf); fg->ow = ow; fg->oh = oh;
-        if (up != fg->up) fprintf(stderr, "[shell] %s: frame generation at %dx%d%s\n", w->title, ow, oh, up ? ", SGSR 1 after it" : "");
+        if (up != fg->up) fprintf(stderr, "[shell] %s: frame generation at %dx%d%s\n", w->title, ow, oh, up ? ", the render filter after it" : "");
         fg->up = up; fg->uw = uw; fg->uh = uh;
     }
     fg->up_sharp = sharpen_win_sharpness(w);

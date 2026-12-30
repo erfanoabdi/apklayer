@@ -41,7 +41,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Frame generation on NVIDIA: no in-between pictures behind a game whose frame is one long draw, or one long pass without ANGLE; the 32-bit ANGLE 0009 to be run in an app.
 - Frame generation: a game of about 40 fps that fills the GPU in one submission a frame on 60 Hz often stays about 100 ms old.
 - Frame generation: on a full GPU a 144 or 180 Hz display misses part of its pictures behind a slow or Vulkan game (check with a real game).
-- Feather (cheap frame generation and upscaler): not measured on Intel or a phone, no moving scene of a real game looked at; fast camera turns are worse.
+- Feather (cheap frame generation and upscaler): not measured on Intel or a phone, no moving scene of a real game looked at; small things that move on their own are still often wrong.
 - Frame generation on integrated GPUs: a translucent HUD still smears in part; cost not measured on one.
 - GPU reset, hang or lost device: noticing and recovery never seen with a real one.
 - AMD integrated, full GPU: frame generation in an app is old and makes no pictures in between; `APKLAYER_FRAME_PACE=1` does not help there (SurfaceFlinger's copy waits behind the game); a full load can reset the compute ring.
