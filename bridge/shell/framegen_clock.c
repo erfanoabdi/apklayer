@@ -419,12 +419,12 @@ void fgc_gpu_measure(struct fgwin *fg, double us)
     fg->gpu_us = fg->gpu_us <= 0 ? us : 0.9 * fg->gpu_us + 0.1 * us;
 }
 
-/* refreshes per new picture for r refreshes per app frame: the largest that still gives the multiplier n of pictures a frame, r / n.
+/* refreshes per new picture for r refreshes per app frame: the largest that still gives two pictures a frame.
  * The pictures are on every stride-th refresh of the grid whatever r is, each at its own time, so they are evenly spaced also where r is no multiple
- * of the stride (30 fps on 144 Hz, r = 4.8: x2 is every 2nd refresh). Until 2026-12-23 a whole r pulled the stride down to a divisor of it: r = 4.8
- * jittering to 5 changed x2 between every refresh and every 2nd one all the time (fgsim: interval 9.1 ms, sd 3.2), at up to twice the GPU work.
+ * of the stride (30 fps on 144 Hz, r = 4.8: every 2nd refresh). Until 2026-12-23 a whole r pulled the stride down to a divisor of it: r = 4.8
+ * jittering to 5 changed between every refresh and every 2nd one all the time (fgsim: interval 9.1 ms, sd 3.2), at up to twice the GPU work.
  * With hysteresis (a quarter of a picture), a finer stride after two app frames, a coarser one after FG_COARSE_MS: each change is seen as a stutter.
- * The back-off (fgc_backoff) may ask for fewer pictures than n. */
+ * The back-off (fgc_backoff) may ask for fewer. */
 int fgc_pick_stride(struct fgwin *fg, double r)
 {
     double raw = r;
@@ -432,10 +432,10 @@ int fgc_pick_stride(struct fgwin *fg, double r)
     fg->stride_slow = r > fg->stride_r * (1 + FG_RATE_SLOW) ? fg->stride_slow + 1 : 0;
     if (fg->stride_r <= 0 || fg->stride_far > 2 * r || fg->stride_slow * fgc_period_us(fg) > FG_RATE_SLOW_MS * 1000.0) { fg->stride_r = r; fg->stride_far = fg->stride_slow = 0; }  /* the first, or a game really faster for two frames, slower for longer */
     else fg->stride_r += (r - fg->stride_r) * fmin(1, fgc_period_us(fg) / (FG_RATE_MS * 1000.0));
-    if (fg->n == 2) r = fg->stride_r;  /* x2 only (x4 and x6 hardly change stride, and lose pictures in 18-30 fps combat): the median of 9 of an uneven game (10 %) wanders over the limits below: 20 changes in 100 s at 30 fps, x2, 240 Hz (fgsim) */
-    int stride = (int)floor(r / fg->n + 0.1);
+    r = fg->stride_r;  /* the median of 9 of an uneven game (10 %) wanders over the limits below: 20 changes in 100 s at 30 fps, x2, 240 Hz (fgsim) */
+    int stride = (int)floor(r / 2 + 0.1);
     if (stride < 1) stride = 1;
-    if (stride < fg->stride_b && r / fg->n + 0.25 >= fg->stride_b) stride = fg->stride_b;  /* a short dip of the median */
+    if (stride < fg->stride_b && r / 2 + 0.25 >= fg->stride_b) stride = fg->stride_b;  /* a short dip of the median */
     double wait = stride > fg->stride_b ? fmax(2 * r, FG_COARSE_MS * 1000.0 / fgc_period_us(fg)) : 2 * r;
     if (!fg->stride_b || stride == fg->stride_b || ++fg->stride_new > wait) { fg->stride_b = stride; fg->stride_new = 0; }
     fg->stride_k = fg->stride_b;
@@ -528,9 +528,9 @@ void fgc_stats_picture(struct fgwin *fg, long long now)
     double secs = (double)(now - fg->st_t0) / 1e6, n = fg->st_draw > 1 ? fg->st_draw - 1 : 1, avg = fg->st_sum / n;
     double sd = sqrt(fmax(0, fg->st_sum2 / n - avg * avg));
     fprintf(stderr, "[shell] %s: framegen: app %.1f fps (median %.2f ms), %.1f pictures/s, %ld repeats, %ld holds (waiting for a late frame), %ld late pictures, %ld redrawn, motion %ld stills %ld skips, "
-            "picture interval avg %.2f ms sd %.2f max %.2f, refresh %.2f ms, margin %.2f ms, GPU %.2f ms a picture, a pair's first done in %.2f ms (dev %.2f), drawn %d ahead, %ld frames still, x%d, a picture every %d refreshes\n",
+            "picture interval avg %.2f ms sd %.2f max %.2f, refresh %.2f ms, margin %.2f ms, GPU %.2f ms a picture, a pair's first done in %.2f ms (dev %.2f), drawn %d ahead, %ld frames still, a picture every %d refreshes\n",
             fg->w->title, fg->st_app / secs, fg->app_us / 1000.0, fg->st_draw / secs, fg->st_repeat, fg->st_hold, fg->st_miss, fg->st_redraw, fg->st_still, fg->st_skip, avg, sd, fg->st_max,
-            fgc_period_us(fg) / 1000.0, fg->margin_s / 1000.0, fg->gpu_us / 1000.0, fg->lat_us / 1000.0, fg->lat_dev / 1000.0, fg->depth, fg->st_calm, fg->n, fg->stride_k);
+            fgc_period_us(fg) / 1000.0, fg->margin_s / 1000.0, fg->gpu_us / 1000.0, fg->lat_us / 1000.0, fg->lat_dev / 1000.0, fg->depth, fg->st_calm, fg->stride_k);
     fg->st_t0 = now; fg->st_calm = fg->st_app = fg->st_draw = fg->st_repeat = fg->st_hold = fg->st_miss = fg->st_redraw = fg->st_still = fg->st_skip = 0; fg->st_sum = fg->st_sum2 = fg->st_max = 0;
 }
 #endif

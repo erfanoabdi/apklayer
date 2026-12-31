@@ -42,7 +42,7 @@ static int feather_ready(struct sharpen *s)
     if (!(s->feather_want & FEATHER_FG)) return 0;
     if (!s->feather_tried) {
         s->feather_tried = 1;
-        s->feather = sfeather_create(sh_program_start, sh_program_start_2d, sh_program_built);
+        s->feather = sfeather_create(sh_program_start, sh_program_start_2d, sh_program_start_vs, sh_program_built);
         if (!s->feather) fprintf(stderr, "[sharpen] frame generation: Feather cannot run on this GPU\n");
     }
     return s->feather != NULL;

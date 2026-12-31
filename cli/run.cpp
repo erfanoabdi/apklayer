@@ -330,7 +330,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
             if (!scaleOwn.empty() || !scale.empty()) ne.env["APKLAYER_RENDER_SCALE"] = nj.env["APKLAYER_RENDER_SCALE"] = scaleOwn.empty() ? scale : scaleOwn;
             std::string chosen = filterOwn.empty() ? filter : filterOwn;
             if (!shOwn.empty() || !shS.empty()) ne.env["APKLAYER_RENDER_SHARPNESS"] = nj.env["APKLAYER_RENDER_SHARPNESS"] = shOwn.empty() ? shS : shOwn;
-            { std::string fg = fgOwn.empty() ? fgS : fgOwn; if (fg == "3" || fg == "max") fg = "4";  /* gone from the choices (2026-12-23), still stored for some apps */ if (!fg.empty() && fg != "off") ne.env["APKLAYER_FRAMEGEN"] = nj.env["APKLAYER_FRAMEGEN"] = fg; }
+            { std::string fg = fgOwn.empty() ? fgS : fgOwn; if (!fg.empty() && fg != "off") ne.env["APKLAYER_FRAMEGEN"] = nj.env["APKLAYER_FRAMEGEN"] = "2"; }  // on, or a multiplier of before 2026-12-31 (2, 3, 4, 6, max)
             if (chosen.empty()) chosen = "off";  // default: no upscaling and no sharpening, the compositor stretches a scaled window (owner, 2026-12-22)
             else if (chosen != "off" && chosen != "neural" && chosen != "feather") chosen = "fast";  // sgsr1, "fast" in the HAL's APKLAYER_RENDER_FILTER (display.c); the old values (fast, sharp, nis, sgsr, lanczos, anime4k, auto) read as sgsr1
             ne.env["APKLAYER_RENDER_FILTER"] = nj.env["APKLAYER_RENDER_FILTER"] = chosen;

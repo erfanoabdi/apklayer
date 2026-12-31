@@ -43,13 +43,13 @@ BUFFERS = 6        # what the vdisplay HAL keeps acquired at most (aosp/hals/gra
 #        name            filter    framegen  app fps  app's size
 CASES = [('off',         'sgsr1',  None,     60,      (768, 480)),
          ('sgsr1-x2-30', 'sgsr1',  2,        30,      (768, 480)),
-         ('sgsr1-x4-15', 'sgsr1',  4,        15,      (768, 480)),
+         ('sgsr1-x2-15', 'sgsr1',  2,        15,      (768, 480)),
          ('neural-x2-30', 'neural', 2,       30,      (768, 480)),
          ('native-x2-30', 'sgsr1', 2,        30,      (W, H)),
          ('sgsr1-x2-60', 'sgsr1',  2,        60,      (768, 480)),
          ('integrated-x2-30', 'sgsr1', 2,    30,      (768, 480)),   # ZeroFG alone, as on an integrated GPU (it never started on NVIDIA until 2026-12-26)
          ('feather-x2-30', 'feather', 2,     30,      (768, 480)),   # Feather for both, as render-filter feather and framegen-engine feather set it
-         ('feather-x4-15', 'feather', 4,     15,      (768, 480)),
+         ('feather-x2-15', 'feather', 2,     15,      (768, 480)),
          ('feather-native-x2-30', 'sgsr1', 2, 30,     (W, H)),
          ('feather-filter', 'feather', None, 60,      (768, 480)),
          ('reset-x2-30', 'sgsr1',  2,        30,      (768, 480)),   # the GL context is lost after a few seconds (injected: bridge/shell/sharpen_reset.c)

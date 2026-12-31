@@ -28,28 +28,26 @@ MORE = {"pics", "game"}  # more is better
 def cases():
     """(group, name, variables)"""
     out = []
-    # x4: ~33 fps with the GPU always full; else 45 fps with GPU to spare, 1.5 s of every 5 s 2.5 times as dear, or growing to that over the run.
-    # x2: a slower game, 22 and 30 fps (at 33 fps and more x2 and x4 draw the same pictures on most displays)
+    # ~33 fps with the GPU always full; else 45 fps with GPU to spare, 1.5 s of every 5 s 2.5 times as dear, or growing to that over the run; and a slower game, 22 and 30 fps
     for kind in ("constant", "burst", "rise"):
         for hz in (60, 120, 144):
-            for n, full, spare, cap in ((2, 38, 17, 30), (4, 25, 12, 45)):
+            for name, full, spare, cap in (("slow", 38, 17, 30), ("fast", 25, 12, 45)):
                 v = f"SIM_GAME={full}" if kind == "constant" else f"SIM_GAME={spare} SIM_GCAP={cap} SIM_GKIND={kind} SIM_GX=2.5"
-                out.append(("overload", f"{kind} {hz} Hz x{n}", f"{v} SIM_HZ={hz} APKLAYER_FRAMEGEN={n}"))
+                out.append(("overload", f"{kind} {hz} Hz {name}", f"{v} SIM_HZ={hz}"))
     for name, v in (("game in 1 job", "SIM_GJOBS=1"), ("fifo", "SIM_SCHED=fifo"), ("preempt 1 ms", "SIM_SCHED=preempt"), ("slices 2 ms", "SIM_SCHED=slice SIM_GRAN=2")):
-        for hz, n in ((60, 2), (120, 4)):
-            out.append(("other GPUs", f"{name} {hz} Hz x{n}", f"SIM_GAME=25 {v} SIM_HZ={hz} APKLAYER_FRAMEGEN={n}"))
+        for hz in (60, 120):
+            out.append(("other GPUs", f"{name} {hz} Hz", f"SIM_GAME=25 {v} SIM_HZ={hz}"))
     # pictures too dear for the GPU: mp100 with an upscaled 3440x1440 picture; the UHD 630 at 1080p (CHANGELOG 2026-12-12, 2026-12-15)
-    out.append(("other GPUs", "dear pictures 100 Hz x4", "SIM_GAME=13.3 SIM_GCPU=22.9 SIM_GCJ=0.12 SIM_FIRST=7.5 SIM_OTHER=6.25 SIM_HZ=100 APKLAYER_FRAMEGEN=4"))
-    out.append(("other GPUs", "slow GPU 60 Hz x2", "SIM_GAME=45 SIM_GJOBS=4 SIM_FIRST=22 SIM_OTHER=11 SIM_HZ=60 APKLAYER_FRAMEGEN=2"))
+    out.append(("other GPUs", "dear pictures 100 Hz", "SIM_GAME=13.3 SIM_GCPU=22.9 SIM_GCJ=0.12 SIM_FIRST=7.5 SIM_OTHER=6.25 SIM_HZ=100"))
+    out.append(("other GPUs", "slow GPU 60 Hz", "SIM_GAME=45 SIM_GJOBS=4 SIM_FIRST=22 SIM_OTHER=11 SIM_HZ=60"))
     # full from the first frame on, before a refresh was ever seen: a group of its own, it can be 30 times worse than the rest
     for sched in ("ring", "fifo"):
-        for hz, n in ((60, 2), (120, 4)):
-            out.append(("full at start", f"{sched} {hz} Hz x{n}", f"SIM_GAME=25 SIM_GWARM=0 SIM_SCHED={sched} SIM_HZ={hz} APKLAYER_FRAMEGEN={n}"))
+        for hz in (60, 120):
+            out.append(("full at start", f"{sched} {hz} Hz", f"SIM_GAME=25 SIM_GWARM=0 SIM_SCHED={sched} SIM_HZ={hz}"))
     for hz in (60, 120, 144):
-        for n in (2, 4):
-            out.append(("free", f"30 fps {hz} Hz x{n}", f"SIM_GAME=10 SIM_GCAP=30 SIM_HZ={hz} APKLAYER_FRAMEGEN={n}"))
-        out.append(("free", f"uneven 40 fps {hz} Hz x4", f"SIM_GAME=8 SIM_GCPU=25 SIM_GCJ=0.15 SIM_HZ={hz} APKLAYER_FRAMEGEN=4"))
-    out.append(("free", "60 fps 120 Hz x2", "SIM_GAME=6 SIM_GCAP=60 SIM_HZ=120 APKLAYER_FRAMEGEN=2"))
+        out.append(("free", f"30 fps {hz} Hz", f"SIM_GAME=10 SIM_GCAP=30 SIM_HZ={hz}"))
+        out.append(("free", f"uneven 40 fps {hz} Hz", f"SIM_GAME=8 SIM_GCPU=25 SIM_GCJ=0.15 SIM_HZ={hz}"))
+    out.append(("free", "60 fps 120 Hz", "SIM_GAME=6 SIM_GCAP=60 SIM_HZ=120"))
     return out
 
 def build(path, out, inc):
@@ -69,7 +67,7 @@ def headers(inc):
 def run(job):
     exe, extra, var, seed, secs = job
     env = {k: v for k, v in os.environ.items() if not k.startswith(("SIM_", "APKLAYER_FRAMEGEN"))}
-    env.update({"APKLAYER_FRAMEGEN_DEBUG": "0", "SIM_SEED": str(seed), "SIM_SECS": str(secs), **dict(x.split("=", 1) for x in var.split() + extra)})
+    env.update({"APKLAYER_FRAMEGEN": "2", "APKLAYER_FRAMEGEN_DEBUG": "0", "SIM_SEED": str(seed), "SIM_SECS": str(secs), **dict(x.split("=", 1) for x in var.split() + extra)})
     r = subprocess.run([exe], env=env, capture_output=True, text=True)
     m = re.search(r"holds ([\d.]+)/10s, jumps ([\d.]+)/10s, judder ([\d.]+), latency p50 ([\d.]+) ms p95 ([\d.]+)", r.stdout)
     g = re.search(r"game: ([\d.]+) fps, new pictures ([\d.]+)/s, unsteady ([\d.]+).* held although ready ([\d.]+)", r.stdout)

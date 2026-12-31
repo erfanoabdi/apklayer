@@ -14,12 +14,12 @@
 # SIM_STEPS=60,30 or 60@120,60@240 (the game's rate and the display's, in turn, SIM_STEP_S = 8 s each; per phase its first second and the rest, and when the stride settled),
 # SIM_GAME (ms: a game that fills the GPU and that our pictures share it with, in place of SIM_MODE's; its knobs SIM_SCHED, SIM_G*, SIM_RING: gpu.h; old against new over a table of cases: overload.py),
 # SIM_PROMPT (ms: a compositor with nothing to show takes a commit at once and calls back so long after it, as KWin does),
-# SIM_SAYS (the rate the output claims, where the display runs at another), SIM_TRACE (a file: the content's place on screen per refresh); APKLAYER_FRAMEGEN (2, 4 or 6, default 4). Prints stills and skips of the motion on screen, then the work: pictures drawn, never shown, late, commits.
+# SIM_SAYS (the rate the output claims, where the display runs at another), SIM_TRACE (a file: the content's place on screen per refresh); Prints stills and skips of the motion on screen, then the work: pictures drawn, never shown, late, commits.
 set -e
 B=$1; shift
 D=$(cd "$(dirname "$0")/../../.." && pwd)
 OUT=${TMPDIR:-/tmp}/fgsim.$$
 cc -O1 -DHAVE_SHARPEN -I"$D/bridge/shell" -I"$B/bridge/shell" $(pkg-config --cflags wayland-client) -o "$OUT" "$D/tests/bench/fgsim/fgsim.c" \
    "$D/bridge/shell/framegen.c" "$D/bridge/shell/framegen_clock.c" -lm
-env APKLAYER_FRAMEGEN=${APKLAYER_FRAMEGEN:-4} APKLAYER_FRAMEGEN_DEBUG=0 "$@" "$OUT"
+env APKLAYER_FRAMEGEN=2 APKLAYER_FRAMEGEN_DEBUG=0 "$@" "$OUT"
 rm -f "$OUT"

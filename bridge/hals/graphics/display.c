@@ -333,8 +333,8 @@ int apklayer_display_present(struct apklayer_display *d, int slot, const struct 
         if (en && !strcmp(en, "feather")) filter |= 1 << 21;
         const char *sh = getenv("APKLAYER_RENDER_SHARPNESS");  /* bits 11-13: 1 off, 2 low, 3 medium, 4 high (0: medium) */
         if (sh) filter |= (!strcmp(sh, "off") ? 1 : !strcmp(sh, "low") ? 2 : !strcmp(sh, "medium") ? 3 : !strcmp(sh, "high") ? 4 : 0) << 11;
-        const char *fg = getenv("APKLAYER_FRAMEGEN");  /* bits 14-16: frame-generation multiplier (2, 4, 6; 3 and 7, the old max, run as 4; 0 off; bridge/shell/framegen.c) */
-        if (fg) { int fn = !strcmp(fg, "max") ? 7 : atoi(fg); if ((fn >= 2 && fn <= 4) || fn == 6 || fn == 7) filter |= fn << 14; }
+        const char *fg = getenv("APKLAYER_FRAMEGEN");  /* bits 14-16: frame generation, 2 on, 0 off (once a multiplier; bridge/shell/framegen.c) */
+        if (fg && (!strcmp(fg, "max") || atoi(fg) >= 2)) filter |= 2 << 14;
     } m[20] = filter; }
     m[0] = WINDOW_ID;
     m[1] = slot;

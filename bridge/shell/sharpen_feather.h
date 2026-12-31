@@ -6,7 +6,7 @@
 
 struct sfeather;
 /* the program builders as sflow_create's. NULL: no half-float targets (GLES 3 with EXT_color_buffer_half_float or _float), or a shader did not build */
-struct sfeather *sfeather_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs), GLuint (*built)(GLuint prog));
+struct sfeather *sfeather_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs), GLuint (*prog_vs)(const char *vs, const char *fs, int is2d), GLuint (*built)(GLuint prog));
 /* sflow_draw's contract: the picture at t of a and b into fbo (ow x oh), the pair's motion made at its first picture. 0, or -1: nothing drawn */
 int sfeather_draw(struct sfeather *l, int ext, GLuint a, GLuint b, long long ida, long long idb, float t, int ow, int oh, GLuint fbo);
 void sfeather_trim(struct sfeather *l);  /* its pictures go back, the programs stay */

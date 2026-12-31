@@ -259,7 +259,7 @@ struct window {
     int neural;                 /* ... or the neural upscaler (bit 18) */
     int feather;                /* Feather instead of SGSR 1 (bit 20: FEATHER_UP) and of ZeroFG (bit 21: FEATHER_FG) */
     int fg_said;                /* the framegen value the app's refresh rate was last told for (client.c: a change re-sends the rate, vsync.c) */
-    int framegen;               /* the app's frame-generation multiplier (DMABUF_FRAME flags bits 14-16: 0 off, else 2, 4 or 6); APKLAYER_FRAMEGEN overrides it (framegen.c) */
+    int framegen;               /* the app's frame generation (DMABUF_FRAME flags bits 14-16: 2 or more is on); APKLAYER_FRAMEGEN overrides it (framegen.c) */
     uint32_t dbuf_held;         /* the app's buffers (bits) that came with a frame and did not go back yet (window_dmabuf_release) */
     int plain_buf;              /* the app buffer on screen as it is (dmabuf.c), -1: none: the filter shows it again once the pass is ready */
     int pending_dbuf;           /* dmabuf frame received before the first configure (committing a buffer earlier is an xdg-shell error) */

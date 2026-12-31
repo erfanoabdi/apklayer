@@ -1,10 +1,11 @@
 /* Feather, the cheap motion engine (apklayer patch; sharpen_feather.h). Fewer passes than sharpen_flow.c for GPUs that have little to spare. Per frame, once: Y, Cb, Cr at 1/4, 1/8,
  * 1/16 and 1/32 of the size. Per pair (prev a, next b), once:
- *   1. the brightness gain (a flash is no motion);
+ *   1. the brightness gain (a flash is no motion) and how far the whole picture turned;
  *   2. at 1/32 a full search, at 1/16 and 1/8 the vectors round the texel, then single steps;
  *   3. a weighted vector median;
- *   4. two least-squares steps on the 1/4 level (a fraction of a pixel);
- *   5. the cut test, then all the picture needs in one texel: vector, static share (a HUD), gain or cut.
+ *   4. the cut test's blocks;
+ *   5. two least-squares steps on the 1/4 level (a fraction of a pixel), and all the picture needs in one texel: vector, static share (a HUD), gain or cut.
+ * Seven passes: what is one value for the whole picture is found in the vertex shader of the pass that needs it (a pass costs a phone's GPU about 1 ms however small).
  * Per picture: one pass, three reads for most pixels (FS_LPIC). The fields are half floats: no encoding, and the picture's one read is filtered. */
 #include "sharpen_feather.h"
 #include "sharpen_smaa.h"  /* struct rt */
@@ -21,12 +22,12 @@
 #define GL_HALF_FLOAT 0x140B
 #endif
 
-enum { P_DOWN0, P_DOWN1, P_HALF, P_GAIN, P_TURN, P_TURNMIN, P_SEARCH, P_REF, P_LK, P_SMOOTH, P_CUTN, P_CUT, P_PACK0, P_PACK1, P_PIC0, P_PIC1, P_N };  /* 0: 2D sources, 1: external */
+enum { P_DOWN0, P_DOWN1, P_HALF, P_TURN, P_SEARCH, P_REF, P_SMOOTH, P_CUTN, P_PACK0, P_PACK1, P_PIC0, P_PIC1, P_N };  /* 0: 2D sources, 1: external */
 struct sfeather {
     GLuint p[P_N];
     struct { long long id; struct rt l[4]; int used; } py[3];
     int tick, next;
-    struct rt gk, tn, tc, gl, mv32, mv16, t0, t1, cn, ct;
+    struct rt tn, mv32, mv16, t0, t1, cn;
     struct { long long a, b; struct rt mf; int ok; } c[2];  /* the last two pairs */
 };
 
@@ -57,17 +58,19 @@ static int target(struct rt *r, int w, int h, int half)
     return 1;
 }
 
-struct sfeather *sfeather_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs), GLuint (*built)(GLuint prog))
+struct sfeather *sfeather_create(GLuint (*prog)(const char *fs), GLuint (*prog_2d)(const char *fs), GLuint (*prog_vs)(const char *vs, const char *fs, int is2d), GLuint (*built)(GLuint prog))
 {
     struct sfeather *l = calloc(1, sizeof *l);
     if (!l) return NULL;
-    if (!target(&l->gk, 1, 1, 1)) { free(l); return NULL; }
-    l->p[P_DOWN0] = prog_2d(FS_LDOWN); l->p[P_DOWN1] = prog(FS_LDOWN); l->p[P_HALF] = prog(FS_LHALF); l->p[P_GAIN] = prog(FS_LGAIN);
-    l->p[P_TURN] = prog(FS_LTURN); l->p[P_TURNMIN] = prog(FS_LTURNMIN); l->p[P_SEARCH] = prog(FS_LSEARCH); l->p[P_REF] = prog(FS_LREF); l->p[P_LK] = prog(FS_LLK); l->p[P_SMOOTH] = prog(FS_LSMOOTH);
-    l->p[P_CUTN] = prog(FS_LCUTN); l->p[P_CUT] = prog(FS_LCUT); l->p[P_PACK0] = prog_2d(FS_LPACK); l->p[P_PACK1] = prog(FS_LPACK); l->p[P_PIC0] = prog_2d(FS_LPIC); l->p[P_PIC1] = prog(FS_LPIC);
+    GLint units = 0;
+    glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, &units);
+    if (units < 2 || !target(&l->tn, 46, 24, 1)) { free(l); return NULL; }
+    l->p[P_DOWN0] = prog_2d(FS_LDOWN); l->p[P_DOWN1] = prog(FS_LDOWN); l->p[P_HALF] = prog(FS_LHALF);
+    l->p[P_TURN] = prog_vs(VS_LTURN, FS_LTURN, 0); l->p[P_SEARCH] = prog_vs(VS_LGLOB, FS_LSEARCH, 0); l->p[P_REF] = prog(FS_LREF); l->p[P_SMOOTH] = prog(FS_LSMOOTH);
+    l->p[P_CUTN] = prog_vs(VS_LGLOB, FS_LCUTN, 0); l->p[P_PACK0] = prog_vs(VS_LCUT, FS_LPACK, 1); l->p[P_PACK1] = prog_vs(VS_LCUT, FS_LPACK, 0); l->p[P_PIC0] = prog_2d(FS_LPIC); l->p[P_PIC1] = prog(FS_LPIC);
     int ok = 1;
     for (int i = 0; i < P_N; i++) if (!(l->p[i] = built(l->p[i]))) ok = 0;  /* after all were started: the driver builds them side by side */
-    if (!ok) { rt_drop(&l->gk); free(l); return NULL; }  /* programs stay with the context */
+    if (!ok) { rt_drop(&l->tn); free(l); return NULL; }  /* programs stay with the context */
     for (int i = 0; i < 3; i++) l->py[i].id = -1;
     fprintf(stderr, "[sharpen] frame generation: Feather, the cheap motion engine\n");
     return l;
@@ -112,9 +115,9 @@ static int pyramid(struct sfeather *l, int ext, GLuint src, long long id, const 
 static void match(struct sfeather *l, int prog, const struct rt *la, const struct rt *lb, const struct rt *cmv, const struct rt *dst)
 {
     GLuint p = begin(l, prog, dst);
-    tex2(p, "la", 0, la); tex2(p, "lb", 1, lb); tex2(p, "gk", 2, &l->gk);
-    if (prog == P_SEARCH) tex2(p, "gl", 3, &l->gl);
-    if (cmv) { tex2(p, "cmv", 3, cmv); size2(p, "cpx", cmv->w, cmv->h); }
+    tex2(p, "la", 0, la); tex2(p, "lb", 1, lb);
+    if (prog == P_SEARCH) tex2(p, "tn", 2, &l->tn);
+    if (cmv) { tex2(p, "cmv", 2, cmv); size2(p, "cpx", cmv->w, cmv->h); }
     tri();
 }
 
@@ -128,24 +131,20 @@ static int field(struct sfeather *l, int ext, GLuint a, GLuint b, long long ida,
     int k = l->next;
     l->next ^= 1;
     l->c[k].ok = 0;
-    if (!target(&l->gk, 1, 1, 1) || !target(&l->tn, 46, 24, 1) || !target(&l->tc, 46, 1, 1) || !target(&l->gl, 1, 1, 1) || !target(&l->mv32, w[3], h[3], 1) || !target(&l->mv16, w[2], h[2], 1) || !target(&l->t0, w[1], h[1], 1) || !target(&l->t1, w[1], h[1], 1)
-        || !target(&l->cn, 32, 18, 0) || !target(&l->ct, 1, 1, 1) || !target(&l->c[k].mf, w[1], h[1], 1)) return -1;
+    if (!target(&l->tn, 46, 24, 1) || !target(&l->mv32, w[3], h[3], 1) || !target(&l->mv16, w[2], h[2], 1) || !target(&l->t0, w[1], h[1], 1) || !target(&l->t1, w[1], h[1], 1)
+        || !target(&l->cn, 32, 18, 0) || !target(&l->c[k].mf, w[1], h[1], 1)) return -1;
     int pa = pyramid(l, ext, a, ida, w, h, -1), pb = pa < 0 ? -1 : pyramid(l, ext, b, idb, w, h, pa);
     if (pb < 0) return -1;
     struct rt *la = l->py[pa].l, *lb = l->py[pb].l;
     GLenum tgt = ext ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
-    GLuint p = begin(l, P_GAIN, &l->gk); tex2(p, "la", 0, &la[3]); tex2(p, "lb", 1, &lb[3]); tri();
-    p = begin(l, P_TURN, &l->tn); tex2(p, "la", 0, &la[3]); tex2(p, "lb", 1, &lb[3]); tex2(p, "gk", 2, &l->gk); size2(p, "lpx", w[3], h[3]); tri();
-    p = begin(l, P_TURNMIN, &l->tc); tex2(p, "cn", 0, &l->tn); glUniform2f(glGetUniformLocation(p, "st"), 0.0f, 1.0f / 24.0f); glUniform1f(glGetUniformLocation(p, "n"), 24.0f); tri();
-    p = begin(l, P_TURNMIN, &l->gl); tex2(p, "cn", 0, &l->tc); glUniform2f(glGetUniformLocation(p, "st"), 1.0f / 46.0f, 0.0f); glUniform1f(glGetUniformLocation(p, "n"), 46.0f); tri();
+    GLuint p = begin(l, P_TURN, &l->tn); tex2(p, "la", 0, &la[3]); tex2(p, "lb", 1, &lb[3]); size2(p, "lpx", w[3], h[3]); tri();
     match(l, P_SEARCH, &la[3], &lb[3], NULL, &l->mv32);
     match(l, P_REF, &la[2], &lb[2], &l->mv32, &l->mv16);
     match(l, P_REF, &la[1], &lb[1], &l->mv16, &l->t0);
-    p = begin(l, P_SMOOTH, &l->t1); tex2(p, "la", 0, &la[1]); tex2(p, "lb", 1, &lb[1]); tex2(p, "mv", 2, &l->t0); tex2(p, "gk", 3, &l->gk); glUniform1f(glGetUniformLocation(p, "sp"), 3.0f); tri();
-    p = begin(l, P_LK, &l->t0); tex2(p, "la", 0, &la[0]); tex2(p, "lb", 1, &lb[0]); tex2(p, "mv", 2, &l->t1); tex2(p, "gk", 3, &l->gk); tri();
-    p = begin(l, P_CUTN, &l->cn); tex2(p, "la", 0, &la[0]); tex2(p, "lb", 1, &lb[0]); tex2(p, "mv", 2, &l->t0); tex2(p, "gv", 3, &l->gl); size2(p, "lpx", w[0], h[0]); tri();
-    p = begin(l, P_CUT, &l->ct); tex2(p, "cn", 0, &l->cn); tex2(p, "gk", 1, &l->gk); tri();
-    p = begin(l, ext ? P_PACK1 : P_PACK0, &l->c[k].mf); tex(p, "texA", 0, tgt, a); tex(p, "texB", 1, tgt, b); tex2(p, "mv", 2, &l->t0); tex2(p, "ct", 3, &l->ct); size2(p, "opx", ow, oh); tri();
+    p = begin(l, P_SMOOTH, &l->t1); tex2(p, "la", 0, &la[1]); tex2(p, "lb", 1, &lb[1]); tex2(p, "mv", 2, &l->t0); glUniform1f(glGetUniformLocation(p, "sp"), 3.0f); tri();
+    p = begin(l, P_CUTN, &l->cn); tex2(p, "la", 0, &la[0]); tex2(p, "lb", 1, &lb[0]); tex2(p, "mv", 2, &l->t1); tex2(p, "tn", 3, &l->tn); size2(p, "lpx", w[0], h[0]); tri();
+    p = begin(l, ext ? P_PACK1 : P_PACK0, &l->c[k].mf); tex(p, "texA", 0, tgt, a); tex(p, "texB", 1, tgt, b); tex2(p, "mv", 2, &l->t1); tex2(p, "cn", 3, &l->cn);
+    tex2(p, "la", 4, &la[0]); tex2(p, "lb", 5, &lb[0]); size2(p, "opx", ow, oh); tri();
     l->c[k].a = ida; l->c[k].b = idb; l->c[k].ok = 1;
     return k;
 }
@@ -169,7 +168,7 @@ int sfeather_draw(struct sfeather *l, int ext, GLuint a, GLuint b, long long ida
 void sfeather_trim(struct sfeather *l)
 {
     if (!l) return;
-    struct rt *r[] = { &l->tn, &l->tc, &l->gl, &l->mv32, &l->mv16, &l->t0, &l->t1, &l->cn, &l->c[0].mf, &l->c[1].mf };
+    struct rt *r[] = { &l->tn, &l->mv32, &l->mv16, &l->t0, &l->t1, &l->cn, &l->c[0].mf, &l->c[1].mf };
     for (unsigned i = 0; i < sizeof r / sizeof *r; i++) rt_drop(r[i]);
     for (int i = 0; i < 3; i++) { l->py[i].id = -1; for (int j = 0; j < 4; j++) rt_drop(&l->py[i].l[j]); }
     l->c[0].ok = l->c[1].ok = 0;

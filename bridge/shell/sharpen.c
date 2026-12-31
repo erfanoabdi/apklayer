@@ -152,9 +152,9 @@ static GLuint program(const char *fs) { return program_vs(VS, fs); }
 
 /* A program whose build is only started, and the wait for it: a driver with compiler threads builds what was started side by side as long as nobody asks for a
  * result (NVIDIA, the motion pass's 34 programs with an empty shader cache: 2.6 -> 1.4 s) */
-static GLuint program_start(const char *fs)
+static GLuint program_start_vs(const char *vs, const char *fs)
 {
-    const char *src[2] = { VS, fs };
+    const char *src[2] = { vs, fs };
     GLuint p = glCreateProgram();
     for (int i = 0; i < 2; i++) {
         GLuint o = glCreateShader(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
@@ -167,6 +167,8 @@ static GLuint program_start(const char *fs)
     glLinkProgram(p);
     return p;
 }
+
+static GLuint program_start(const char *fs) { return program_start_vs(VS, fs); }
 
 GLuint sh_program_built(GLuint p)
 {
@@ -183,17 +185,23 @@ GLuint sh_program_built(GLuint p)
 
 /* a fragment shader changed before it is built: hp, its 16 bit math (mediump) in highp (RCAS, APKLAYER_SHARPEN_FP16=0); 2d: reading a plain 2D texture (the
  * external-image extension line dropped and the sampler type changed) */
-static GLuint program_by(GLuint (*build)(const char *), const char *fs, int hp, int is2d)
+static char *source_as(const char *fs, int hp, int is2d)
 {
     static const char ext[] = "#extension GL_OES_EGL_image_external : require\n", mp[] = "precision mediump float;", hpl[] = "precision highp float;  ";
     char *t = strdup(fs), *q;
-    if (!t) return 0;
+    if (!t) return NULL;
     if (hp && (q = strstr(t, mp))) memcpy(q, hpl, sizeof mp - 1);  /* the same length (two spaces more) */
     if (is2d) {
         if ((q = strstr(t, ext))) memmove(q, q + sizeof ext - 1, strlen(q + sizeof ext - 1) + 1);
         while ((q = strstr(t, "samplerExternalOES"))) { memcpy(q, "sampler2D", 9); memmove(q + 9, q + 18, strlen(q + 18) + 1); }
     }
-    GLuint g = build(t);
+    return t;
+}
+
+static GLuint program_by(GLuint (*build)(const char *), const char *fs, int hp, int is2d)
+{
+    char *t = source_as(fs, hp, is2d);
+    GLuint g = t ? build(t) : 0;
     free(t);
     return g;
 }
@@ -1084,6 +1092,13 @@ GLuint sh_program(const char *fs) { return program(fs); }
 GLuint sh_program_2d(const char *fs) { return program_2d(fs); }
 GLuint sh_program_start(const char *fs) { return program_start(fs); }
 GLuint sh_program_start_2d(const char *fs) { return program_by(program_start, fs, 0, 1); }
+GLuint sh_program_start_vs(const char *vs, const char *fs, int is2d)
+{
+    char *t = source_as(fs, 0, is2d);
+    GLuint g = t ? program_start_vs(vs, t) : 0;
+    free(t);
+    return g;
+}
 GLuint sh_rt_ensure(struct rt *r, int w, int h) { return rt_ensure(r, w, h); }
 int sh_pick_slot(struct sharpen *s, int ow, int oh, int *fresh) { return pick_slot(s, ow, oh, fresh); }
 int sh_slot_make(struct sharpen *s, struct slot *o, int w, int h) { return slot_make(s, o, w, h); }

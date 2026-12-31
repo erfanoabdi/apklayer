@@ -1,18 +1,16 @@
 /* Frame generation (apklayer patch): the present scheduler of the GLES pass (sharpen.c's framegen_render; the picture moves the content along the
- * pair's motion, sharpen_flow.c / ZeroFG). With a multiplier N (2, 4 or 6; the per-app setting or APKLAYER_FRAMEGEN) every refresh of the
+ * pair's motion, sharpen_flow.c / ZeroFG). Where it is on (the per-app setting or APKLAYER_FRAMEGEN) every refresh of the
  * window shows the picture at t between prev and cur, t being where that refresh's display time, one app frame and the margin back, falls between
  * prev's and cur's arrivals (each pair spans its own frames' arrivals: a long frame's motion is shown over its own length). The motion is spaced by time, not by a step count: a 30 fps app on 180 Hz gets six evenly spaced pictures, 50 fps on 180 Hz
  * (3.6 refreshes a frame) as well, and nothing is held for a leftover refresh or cut off when the next frame comes early (the stutter of the first,
  * step-count scheduler: 30 fps x4 on 180 Hz showed 1, 1, 1, 3 refreshes). Cost: one app frame of latency, as with every interpolating generator.
  *
- * N is a floor on the multiplier, met with even spacing: a new picture every `stride` refreshes, stride = floor(refreshes per app frame / N + 0.1)
- * (fgc_pick_stride), at least 1, counted on the refresh grid. 30 fps on 180 Hz: x4 shows 6 pictures a frame (every refresh),
- * x2 2 (every 3rd); an exact x4 (120 of 180 Hz: 1, 2, 1, 2 refreshes) would judder. Refreshes between new pictures re-commit the one on screen
+ * At least two pictures an app frame, evenly spaced: a new picture every `stride` refreshes, stride = floor(refreshes per app frame / 2 + 0.1)
+ * (fgc_pick_stride), at least 1, counted on the refresh grid: 30 fps on 180 Hz shows one every 3rd. (x4 and x6 were choices until 2026-12-31: too heavy for a phone's GPU.) Refreshes between new pictures re-commit the one on screen
  * (a damage-only commit, no draw) only while the refresh is being measured; else nothing is committed and the main loop's timeout wakes us at the refresh
  * before the next picture's (fgc_may_sleep, fgc_wake_us): the compositor does not repaint for nothing.
  *
- * Drawn ahead (2026-12-11): the pictures of a pair are drawn as soon as its frame is here, one per coming refresh up to the next frame (4 at 30 fps on
- * 120 Hz, 6 at 20 fps on 120 Hz, at most FG_AHEAD_MAX = 9), each with its own fence, and committed at their refreshes. Drawn one refresh ahead only,
+ * Drawn ahead (2026-12-11): the pictures of a pair are drawn as soon as its frame is here, one per stride up to the next frame (at most FG_AHEAD_MAX = 9), each with its own fence, and committed at their refreshes. Drawn one refresh ahead only,
  * a picture that waited behind the game's GPU work (Vega has no mid-job preemption) missed its refresh: Endfield on mp100 (30 fps, 120 Hz, max) got
  * 90 pictures a second, one refresh in four lost at each new pair. The display times do not move, so no latency is added. A new frame checks the
  * queue: a picture whose pair or t no longer fits the timeline is dropped (its slot goes back when its draw is done) and drawn again.
@@ -50,16 +48,13 @@
 #ifdef HAVE_SHARPEN
 #include "framegen_int.h"
 
-/* a multiplier as it is used: 0 (off), 2, 4 or 6. 3 and max are gone (2026-12-23): where one is still stored or asked for it is 4, never fewer pictures */
-static int whole_n(int n) { return n < 2 ? 0 : n == 2 || n == 6 ? n : 4; }
-
-/* the env multiplier, read once: 0 = not set (unset, "1", non-numeric, < 2) */
-static int framegen_n(void)
+/* APKLAYER_FRAMEGEN, read once: 1 on (2; an older setting's 3, 4, 6 or max too), 0 not set */
+static int framegen_env(void)
 {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("APKLAYER_FRAMEGEN");
-        v = whole_n(e ? (!strcmp(e, "max") ? 4 : atoi(e)) : 0);
+        v = e && (!strcmp(e, "max") || atoi(e) >= 2);
     }
     return v;
 }
@@ -594,14 +589,9 @@ static void free_mem(struct fgwin *fg, int off)
     fg->freed = off + 1;
 }
 
-static int want_n(const struct window *w)
-{
-    int n = framegen_n();
-    if (n < 2) n = w->framegen;                             /* the per-app setting (DMABUF_FRAME flags bits 14-16) */
-    return whole_n(n);
-}
+static int wanted(const struct window *w) { return framegen_env() || w->framegen >= 2; }  /* the per-app setting: DMABUF_FRAME flags bits 14-16 */
 
-int fgwin_want(const struct window *w) { return want_n(w) >= 2 && !(w->fg && w->fg->dead); }
+int fgwin_want(const struct window *w) { return wanted(w) && !(w->fg && w->fg->dead); }
 
 /* Frame generation at the game's size (2026-12-12): with a render filter on, the pictures are drawn at the app's buffer size (the raw path) and the filter
  * upscales each one after (framegen_up_render_async), instead of framegen working on the filter's window-sized pictures (mp100, Endfield 1376x576 in
@@ -613,22 +603,22 @@ int fgwin_upscales(const struct window *w)
     if (on < 0) { const char *e = getenv("APKLAYER_FRAMEGEN_AT_GAME_SIZE"); on = !(e && *e && atoi(e) <= 0); }
     return on && w->filter && !w->neural && fgwin_want(w) && !(w->fg && w->fg->fast == 1);
 }
-int fgwin_set(const struct window *w) { return want_n(w) >= 2; }  /* the setting alone (vsync.c: the app's vsync uncapped for the app's whole run) */
+int fgwin_set(const struct window *w) { return wanted(w); }  /* the setting alone (vsync.c: the app's vsync uncapped for the app's whole run) */
 
 /* the window's scheduler in the given picture kind (made at first use; a change of kind gives the other kind's pictures back first), NULL when off */
 static struct fgwin *get_fg(struct window *w, int slots, int keep)
 {
-    int n = want_n(w);
+    int on = wanted(w);
     struct fgwin *fg = w->fg;
-    if (n < 2 || (fg && fg->dead)) {  /* off (also switched off while it ran: the pictures it held go back) */
-        if (fg) { release_all(fg, fg->slots ? -1 : keep); free_mem(fg, n < 2); }  /* after a failure the Vulkan device stays: made anew at each try, it stopped the picture for up to 0.3 s */
+    if (!on || (fg && fg->dead)) {  /* off (also switched off while it ran: the pictures it held go back) */
+        if (fg) { release_all(fg, fg->slots ? -1 : keep); free_mem(fg, !on); }  /* after a failure the Vulkan device stays: made anew at each try, it stopped the picture for up to 0.3 s */
         return NULL;
     }
     if (!fg) {
         fg = w->fg = calloc(1, sizeof *fg);
         if (!fg) return NULL;
         fg->w = w; fg->pp = fg->prev = fg->cur = -1; fg->slots = slots; fg->dpa = fg->dpb = -2; fg->c_idx = fg->pic_idx = -1; fg->spa = fg->spb = fg->sfence = -1; fg->due_c = -1;
-        fprintf(stderr, "[shell] %s: frame generation on (at least x%d, evenly paced, drawn ahead)\n", w->title, n);
+        fprintf(stderr, "[shell] %s: frame generation on (at least two pictures a frame, evenly paced, drawn ahead)\n", w->title);
     }
     if (fg->slots != slots) {
         release_all(fg, fg->slots ? -1 : keep);
@@ -636,7 +626,6 @@ static struct fgwin *get_fg(struct window *w, int slots, int keep)
         fg->fast = 0; fg->fast_ms = 0; fg->fast_r = 0;
         fprintf(stderr, "[shell] %s: frame generation blends %s\n", w->title, slots ? "the render filter's pictures" : "the app's frames");
     }
-    fg->n = n;
     return fg;
 }
 

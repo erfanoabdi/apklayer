@@ -162,7 +162,7 @@ export global Backend {
     in property <string> app-resolution-text;  // the selected app's window pixels and the fullscreen render resolution at its scale
     in property <string> app-render-sharpness-setting;  // the selected app's sharpness (render-sharpness.<package>): "" the instance's, "off", "low", "medium", "high"
     in property <string> app-render-filter-setting;  // the selected app's render filter (render-filter.<package>): "" the instance's, "sgsr1", "feather", "neural", "off" the compositor's plain stretch
-    in property <string> app-framegen-setting;  // the selected app's frame generation (framegen.<package>): "" the instance's, "off", else the multiplier "2" / "4" / "6"
+    in property <string> app-framegen-setting;  // the selected app's frame generation (framegen.<package>): "" the instance's, "off", "on"
     in property <string> app-framegen-engine-setting;  // the selected app's frame generation engine (framegen-engine.<package>): "" the instance's, "zerofg", "feather"
     in property <string> app-render-scale-setting;  // the selected app's render scale (render-scale.<package>, percent): "" the instance's; a fullscreen game renders at that share of the window
     in-out property <float> app-render-scale-pct: 100;  // the render scale as a number for the slider
@@ -172,7 +172,7 @@ export global Backend {
     in property <bool> app-render-own;  // the selected app's render-own.<package>: false (the default), its own graphics values are not used and not offered
     in property <string> render-filter-setting: "off";  // render-filter: "sgsr1", "feather", "neural", "off" the compositor's plain stretch (also when nothing is stored)
     in property <string> render-sharpness-setting;  // render-sharpness: "" medium, "off", "low", "high"
-    in property <string> framegen-setting: "off";  // framegen: "off", else the multiplier "2" / "4" / "6"
+    in property <string> framegen-setting: "off";  // framegen: "off", "on"
     in property <string> framegen-engine-setting: "zerofg";  // framegen-engine: "zerofg" (also when nothing is stored), "feather"
     callback set-setting(string, string);  // key, value ("" unsets): applied at once in a running instance
     in property <[ConfigEntry]> config;         // the Settings page

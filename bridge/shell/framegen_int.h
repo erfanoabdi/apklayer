@@ -74,7 +74,6 @@ struct fgpic {
 struct fgwin {
     struct window *w;
     struct sharpen *s;        /* the window's sharpen instance (sharpen_win_ready) */
-    int n;                    /* the multiplier floor (2, 4 or 6) */
     int slots;                /* 0: the pictures are app buffers (no filter on them), 1: output slots the render filter drew (fgwin_picture) */
     int pp, prev, cur;        /* pictures retained for the blend, oldest first (-1 none) */
     long long seq, seqof[16]; /* arrival numbers (seqof[id]: the arrival of the picture in buffer/slot id): a pair's motion is estimated once (sharpen_flow.c) */
@@ -101,7 +100,7 @@ struct fgwin {
     int stride_k;             /* the stride in use: stride_b, or the back-off's where that is larger */
     double stride_r;          /* refreshes an app frame, smoothed, for the stride (fgc_pick_stride) */
     int stride_far, stride_slow;  /* how many refreshes in a row the frame time was far below it, far above it */
-    int stride_b, stride_new; /* the multiplier's stride, and how many refreshes in a row another one was asked for (fgc_pick_stride) */
+    int stride_b, stride_new; /* two pictures a frame's stride, and how many refreshes in a row another one was asked for (fgc_pick_stride) */
     int back;                 /* the back-off: at least this many refreshes a picture (0, 1: none), while the GPU cannot draw them in time (fgc_backoff) */
     int due, due_late, due_miss;  /* refreshes a picture was due for in this window, those whose picture was late or never came, and those that went by without it */
     int due_wins;             /* the seconds judged so far (fgc_backoff) */

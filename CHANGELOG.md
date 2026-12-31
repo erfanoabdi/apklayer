@@ -1,6 +1,14 @@
 ## 2026-12-30: release 0.5.32 (runtime 0.5.28)
 Tagged `v0.5.32`, `prebuilts-v0.5.32` = 48590d32 (as 0.5.31: the runtime is unchanged). New: Feather's better version (below).
 
+## 2026-12-31: Feather in fewer passes (learned on phones with Starling); frame generation is on or off
+- Starling's port of Feather, timed on a Mali-G57 there: a render pass costs about 1 ms however small, a loop in a vertex shader next to nothing. So here 7 passes a pair instead of 12: the gain, the turn's minimum and the cut verdict moved into vertex shaders, the least-squares steps into the cut's blocks and the last field pass. (Without those steps in the cut test a fast turn passed for a cut: `fgmoving` turn 25.4 -> 29.1; with them 25.4.)
+- The same pictures: footage score 14.553 / 22.899 / 29.408 (before 14.553 / 22.899 / 29.407), HUD 0.98 %, `fg-cuts.py` passes, `fgmoving` within 0.01 on CSGO and Fallout 4. RTX 5060 Ti: the same cost (0.186 / 0.108 / 0.082 ms a picture at 1 / 2 / 3 a pair); a pass is nearly free there. Not measured here on a phone or an integrated GPU. The shaders also build and draw right on Mesa's llvmpipe.
+- The picture is read at the pixel's own centre: an Adreno interpolates a hair off it (Starling's HDR test there).
+- `framegen[.<package>] off|on` instead of `off|2|4|6` (owner: 4x and 6x are too heavy on phones, and Starling has none): at least two pictures an app frame, what 2x was. A stored 2, 4 or 6 is on. CLI, manager (Graphics tab, an app's Upscale tab) and shell.
+- Not taken over: Starling's pause while frame generation shows fewer than 1.2x the frames (docs/PLAN.md; not tried in a game there yet), its present-thread and HDR work (nothing like it here).
+- Checked: the 26 shell tests, `framegen-window.py` off, feather-x2-30, feather-x2-15, sgsr1-x2-15 (hidden KWin, RTX 5060 Ti), the manager's Graphics tab with a stored 4. No real app or game run.
+
 ## 2026-12-30: Feather's weak spots: camera turns, small moving things, text (released in 0.5.32)
 - Fast camera turns: one vector for the whole picture from the 1/32 level (three small passes), offered to the search; the cut test skips blocks that such a turn moves off the picture. `fgmoving` turn, mean error: 27.0 -> 14.0 (ZeroFG 17.4).
 - Small moving things: the median keeps a vector that matches clearly better, neighbours further out are tried in the picture. Plates 17.0 -> 14.0 (ZeroFG 13.5), numbers 28.6 -> 22.2 (28.7), markers 24.9 -> 20.9 (26.6), swords 21.5 -> 18.4, dialog 35.2 -> 30.5. Worse: menu-fast 6.0 -> 7.8, menu-close-fast 18.0 -> 19.2. A second search at 1/16 and 8 neighbours were a bit better but cost 50 % and 8 % more.

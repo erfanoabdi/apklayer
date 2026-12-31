@@ -3,7 +3,7 @@
 no pass or fail (that is framegen-window.py, whose hidden KWin and test game this uses; the desktop is not touched, no Android). The load is real GPU work:
 of a process of its own (tests/hals/gpu-load.c: a share of the time, in long or short passes) and / or of the test game itself (framegen-client.c). Both ask for
 the low priority an app's GL context has (aosp/hals/graphics/GpuPriority.h). At most 45 s of load for one command.
-  BUILD=<meson build dir> framegen-load.py [--runs N] [--seconds S] [--fg N] [--fps N] [--filter F] [--size WxH] [--normal] [--no-trace] [--raw DIR] [--flush N] [--shell DIR] [--angle DIR] [--k K] [case ...]
+  BUILD=<meson build dir> framegen-load.py [--runs N] [--seconds S] [--fps N] [--filter F] [--size WxH] [--normal] [--no-trace] [--raw DIR] [--flush N] [--shell DIR] [--angle DIR] [--k K] [case ...]
     a case game<ms> (game16): the test game draws a real game's render passes (tests/hals/gpu-scene.h), so many ms of GPU work a frame, 15 % more or less over 4 s;
       --fps is then the game's own limit, and "held" counts against the frames it really gets done. vk<ms>: by Vulkan (gpu-scene-vk.h: one vkQueueSubmit a frame). +load behind it: with the load process of "half" beside it
     --shell DIR: the shell of another build dir (old against new under the very same game)   --k K: the scene's amount of work, not measured anew
@@ -69,7 +69,7 @@ def pct(v, p): return sorted(v)[min(len(v) - 1, int(len(v) * p))] if v else floa
 def ms(v): return [x / 1000 for x in v]
 
 
-def analyse(trace, client, t0, t1, per, fps, fg):
+def analyse(trace, client, t0, t1, per, fps):
     """The figures of the time t0..t1 (us)."""
     cb, app, pics, ends, dropped = [], [], [], [], 0
     for line in trace.splitlines():
@@ -89,7 +89,7 @@ def analyse(trace, client, t0, t1, per, fps, fg):
     iv = ms([b[0] - a[0] for a, b in zip(shown, shown[1:])])
     secs = (t1 - t0) / 1e6
     r = {'pictures': len(shown) / secs, 'app': sum(t0 <= a < t1 for a in app) / secs, 'avg': st.mean(iv), 'sd': st.pstdev(iv), 'p95': pct(iv, .95), 'worst': max(iv)}
-    want = 1000 / min(HZ, (fps or r['app']) * fg)
+    want = 1000 / min(HZ, (fps or r['app']) * 2)
     r['held'] = 100 * sum(i > 1.5 * want for i in iv) / len(iv)
     # by the refreshes the shell meant, whatever the compositor's callbacks did behind the GPU (a virtual KWin calls back when it has drawn): how far the motion between two
     # pictures is from the time between them, and the share of pictures over 1.5 x their distance after the one before
@@ -146,7 +146,7 @@ def run(name, a, rate, keep, scene):
     trace = keep / 'trace'
     trace.unlink(missing_ok=True)
     env = {k: v for k, v in os.environ.items() if k.startswith('APKLAYER_')}
-    session = headless.Session(a.shell or BUILD, W, H, 'fgload', dict(env, APKLAYER_TEST_HZ=str(HZ), APKLAYER_FRAMEGEN=str(a.fg), APKLAYER_FRAMEGEN_TRACE='' if a.no_trace else str(trace), __GL_SHADER_DISK_CACHE_PATH=str(keep), MESA_SHADER_CACHE_DIR=str(keep)))
+    session = headless.Session(a.shell or BUILD, W, H, 'fgload', dict(env, APKLAYER_TEST_HZ=str(HZ), APKLAYER_FRAMEGEN='2', APKLAYER_FRAMEGEN_TRACE='' if a.no_trace else str(trace), __GL_SHADER_DISK_CACHE_PATH=str(keep), MESA_SHADER_CACHE_DIR=str(keep)))
     client = burner = None
     busy = ''
     try:
@@ -172,7 +172,7 @@ def run(name, a, rate, keep, scene):
         if client.poll() is not None or session.shell.poll() is not None: print('%s: the client (%s) or the shell (%s) ended' % (name, client.poll(), session.shell.poll()))
         if burner: burner.terminate(); burner.wait(5); busy = (session.run / 'load.log').read_text().split('\n')[1]
         text = (session.run / 'client.log').read_text()
-        r = None if a.no_trace else analyse(trace.read_text(), text, t0 * 1e6, t1 * 1e6, 1e6 / HZ, 0 if game else a.fps, a.fg)
+        r = None if a.no_trace else analyse(trace.read_text(), text, t0 * 1e6, t1 * 1e6, 1e6 / HZ, 0 if game else a.fps)
         if r: show(name, r)
         elif not a.no_trace: print('%s: no pictures\n%s' % (name, session.log()[-1500:]))
         beats = session.run / 'vblanks'
@@ -196,7 +196,7 @@ def run(name, a, rate, keep, scene):
 
 
 ap = argparse.ArgumentParser()
-ap.add_argument('--runs', type=int, default=1); ap.add_argument('--seconds', type=float, default=8); ap.add_argument('--fg', type=int, default=2)
+ap.add_argument('--runs', type=int, default=1); ap.add_argument('--seconds', type=float, default=8)
 ap.add_argument('--fps', type=float, default=30); ap.add_argument('--filter', default='sgsr1'); ap.add_argument('--size', default='1280x720')
 ap.add_argument('--hz', type=int, default=60); ap.add_argument('--normal', action='store_true'); ap.add_argument('--no-trace', action='store_true'); ap.add_argument('--raw'); ap.add_argument('--flush', type=int, default=0); ap.add_argument('--shell'); ap.add_argument('--angle'); ap.add_argument('--k'); ap.add_argument('case', nargs='*')
 a = ap.parse_args()
@@ -218,7 +218,7 @@ for kind, mode in ('game', 'scene'), ('vk', 'scene-vk'):
     print(out, end='')
     scene.update({kind + m: k for m, k in ([(m, a.k) for m in sizes] if a.k else re.findall(r'^scene (\d+) ([\d.]+)', out, re.M))})
 print('CPU load %.1f; ' % os.getloadavg()[0], end='')
-print('the GPU does %.0f iterations a ms; game %g fps %s, x%d, %s, %dx%d at %d Hz' % (rate, a.fps, a.size, a.fg, a.filter, W, H, HZ))
+print('the GPU does %.0f iterations a ms; game %g fps %s, %s, %dx%d at %d Hz' % (rate, a.fps, a.size, a.filter, W, H, HZ))
 with tempfile.TemporaryDirectory(prefix='apklayer-fgload-') as keep:
     for c in wanted:
         rs = [r for r in (run(c, a, rate, Path(keep), scene) for _ in range(a.runs)) if r]

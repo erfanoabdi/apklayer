@@ -40,7 +40,7 @@ namespace {
 
 
 // a stored render-filter value as the buttons name it: "neural", "sgsr1" (also for its old name, fast, and the removed filters sharp, nis, sgsr, lanczos, anime4k, auto) or "off" (also when unset: the default)
-std::string framegenName(const std::string& v) { return v.empty() ? "off" : v == "3" || v == "max" ? "4" : v; }  // 3 and max are gone (2026-12-23): where stored they run as 4
+std::string framegenName(const std::string& v) { return v.empty() || v == "off" ? "off" : "on"; }  // a multiplier stored before 2026-12-31 (2, 4, 6) is on
 std::string filterName(const std::string& v) { return v.empty() ? "off" : v == "off" || v == "neural" || v == "feather" ? v : "sgsr1"; }
 std::string engineName(const std::string& v) { return v == "feather" ? v : "zerofg"; }  // framegen-engine: unset is ZeroFG
 
@@ -284,7 +284,7 @@ public:
     std::map<std::string, std::string> appFilters_;  // render-filter.<package>
     std::map<std::string, std::string> appSharp_;    // render-sharpness.<package>
     std::map<std::string, std::string> appEngine_;   // framegen-engine.<package> ("" the instance's, "zerofg", "feather")
-    std::map<std::string, std::string> appFramegen_; // framegen.<package> ("" the instance's, "off", "2"/"4"/"6"; an old "3"/"max" is shown as "4")
+    std::map<std::string, std::string> appFramegen_; // framegen.<package> ("" the instance's, "off", "on")
     std::map<std::string, std::string> appOwn_;      // render-own.<package> ("on": the app's own values above are used)
     int globalScale_ = 100;  // the instance's render-scale
     std::map<std::string, std::pair<int, int>> windowPx_;  // the app's window pixels at its last start (`app <package> resolution`)
